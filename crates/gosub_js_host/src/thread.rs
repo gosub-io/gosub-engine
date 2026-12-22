@@ -44,7 +44,9 @@ pub type Task = Box<dyn FnOnce(&mut Slot) + Send>;
 /// A [`Task`] that also reaches the page's scripts.
 pub type ScriptTask = Box<dyn FnOnce(&mut Slot, &mut Scripts<'_>) + Send>;
 /// Lends a script that is not the parse's what the page keeps on its script thread: calls the
-/// runner it is given once, with the page's document and interaction state, or with nothing.
+/// runner it is given once, with the page's document and interaction state, or with nothing. One
+/// that does not call it leaves the script unrun, which then fails, and the due timers unrun
+/// until the next work.
 pub type Lender = Box<dyn Fn(&mut Slot, &mut dyn FnMut(Lent<'_>)) + Send>;
 
 /// What [`run_script`] runs.
@@ -155,9 +157,6 @@ struct Shared {
     /// Makes the host, on the thread, for the first script or the parse's first readiness
     /// step (the realm claims the document then). Taken then.
     make: Mutex<Option<HostFactory>>,
-    /// A lender set since the last script, which the thread takes for it: nothing is lent
-    /// without one.
-    lender: Mutex<Option<Lender>>,
 }
 
 impl Shared {
@@ -214,8 +213,8 @@ impl Shared {
 }
 
 enum Queue {
-    /// No thread: nothing queued yet.
-    Idle,
+    /// No thread: nothing queued yet. Holds the lender the thread starts with.
+    Idle(Lender),
     Started(mpsc::Sender<Work>),
 }
 
@@ -232,29 +231,18 @@ pub struct ScriptThread {
 
 impl ScriptThread {
     /// `make` runs on the script thread. If it fails, every script fails with its error.
-    /// `origin` is kept at the URL of the script that is running.
-    pub fn new(make: HostFactory, origin: Arc<Mutex<String>>) -> Self {
+    /// `lender` lends each script that is not the parse's, and the page's timers, what the page
+    /// keeps on the thread. `origin` is kept at the URL of the script that is running.
+    pub fn new(make: HostFactory, lender: Lender, origin: Arc<Mutex<String>>) -> Self {
         Self {
-            queue: Mutex::new(Queue::Idle),
+            queue: Mutex::new(Queue::Idle(lender)),
             shared: Arc::new(Shared {
                 running: Mutex::new(None),
                 terminator: std::sync::OnceLock::new(),
                 origin,
                 next_id: std::sync::atomic::AtomicU64::new(1),
                 make: Mutex::new(Some(make)),
-                lender: Mutex::new(None),
             }),
-        }
-    }
-
-    /// Lends the scripts queued with [`submit`](Self::submit) from here on what `lender` finds
-    /// in the page's [`Slot`].
-    pub fn lend_with(&self, lender: Lender) {
-        *self.shared.lender.lock() = Some(lender);
-        // The thread takes the lender with its next work and checks the page's timers after
-        // it. A timer that came due while there was no lender waits for that, so give it one.
-        if let Queue::Started(jobs) = &*self.queue.lock() {
-            let _ = jobs.send(Work::Task(Box::new(|_| {})));
         }
     }
 
@@ -345,14 +333,23 @@ impl ScriptThread {
 
     fn queue(&self, work: Work) -> Result<(), ScriptError> {
         let mut queue = self.queue.lock();
-        if let Queue::Idle = &*queue {
+        if let Queue::Idle(_) = &*queue {
             let (jobs, incoming) = mpsc::channel::<Work>();
+            // the lender goes to the thread once it has started: a start that failed leaves it
+            // here, for the next work to try again with
+            let (hand, handed) = mpsc::sync_channel::<Lender>(1);
             let shared = Arc::clone(&self.shared);
             std::thread::Builder::new()
                 .name("gosub-script".to_owned())
-                .spawn(move || run_jobs(&incoming, &shared))
+                .spawn(move || {
+                    if let Ok(lender) = handed.recv() {
+                        run_jobs(&incoming, &shared, &lender);
+                    }
+                })
                 .map_err(|e| unavailable(&format!("no script thread: {e}")))?;
-            *queue = Queue::Started(jobs);
+            if let Queue::Idle(lender) = std::mem::replace(&mut *queue, Queue::Started(jobs)) {
+                let _ = hand.send(lender);
+            }
         }
 
         match &*queue {
@@ -470,14 +467,12 @@ pub fn fire_event(event: &DomEvent, lent: Lent<'_>) -> bool {
     }
 }
 
-fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
+fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>, lender: &Lender) {
     let host = Rc::new(RefCell::new(Host { made: None }));
     PAGE.with(|page| *page.borrow_mut() = Some((Rc::clone(&host), Arc::clone(shared))));
     // Declared after the host, so dropped before it: what the page keeps may hold values of the
     // host's engine, which have to go before the engine does.
     let mut slot: Slot = None;
-    // taken out of `shared`, so that setting one does not wait for a script that runs
-    let mut lender: Option<Lender> = None;
     // when the next timer of the page's scripts is due
     let mut wake: Option<Instant> = None;
 
@@ -490,7 +485,7 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
             Some(at) => match incoming.recv_timeout(at.saturating_duration_since(Instant::now())) {
                 Ok(work) => work,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    wake = run_timers(&host, shared, &mut slot, &mut lender);
+                    wake = run_timers(&host, shared, &mut slot, lender);
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -511,13 +506,7 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
                         lent,
                     ));
                 };
-                if let Some(newer) = shared.lender.lock().take() {
-                    lender = Some(newer);
-                }
-                match &lender {
-                    Some(lender) => lender(&mut slot, &mut runner),
-                    None => runner(Lent::default()),
-                }
+                lender(&mut slot, &mut runner);
                 // a lender that did not call the runner leaves the script unrun
                 let result =
                     result.unwrap_or_else(|| Err(unavailable("the page did not lend the script its document")));
@@ -538,7 +527,7 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
                 task(&mut slot, &mut scripts);
             }
         }
-        wake = run_timers(&host, shared, &mut slot, &mut lender);
+        wake = run_timers(&host, shared, &mut slot, lender);
     }
     // the slot and then the host go with this call, in that order
     PAGE.with(|page| page.borrow_mut().take());
@@ -546,15 +535,13 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
 
 /// Runs the timers of the page's scripts that are due, lent what the page keeps on the thread,
 /// and returns when the next one is due. Not before the page is kept here, nor without a host:
-/// the parse's scripts set timers before there is a page to lend them.
-fn run_timers(host: &RefCell<Host>, shared: &Shared, slot: &mut Slot, lender: &mut Option<Lender>) -> Option<Instant> {
+/// the parse's scripts set timers before there is a page to lend them. Timers the lender did not
+/// lend anything to are left until the next work: they are still due, and would wake the thread
+/// at once, for nothing.
+fn run_timers(host: &RefCell<Host>, shared: &Shared, slot: &mut Slot, lender: &Lender) -> Option<Instant> {
     if slot.is_none() {
         return None;
     }
-    if let Some(newer) = shared.lender.lock().take() {
-        *lender = Some(newer);
-    }
-    let lender = lender.as_ref()?;
     let mut kept = host.borrow_mut();
     let host = kept.made.as_mut()?.as_mut().ok()?;
     if host.next_timer()?.is_zero() {
@@ -564,14 +551,19 @@ fn run_timers(host: &RefCell<Host>, shared: &Shared, slot: &mut Slot, lender: &m
             by_parse: false,
             by_task: true,
         };
+        let mut lent = false;
         shared.running(host.as_mut(), running, |host| {
-            lender(slot, &mut |lent| {
-                if let Err(e) = host.run_timers_with(lent) {
+            lender(slot, &mut |given| {
+                lent = true;
+                if let Err(e) = host.run_timers_with(given) {
                     log::debug!("the page's timers were ended: {e}");
                 }
             });
         });
         kept.end_if_out_of_memory();
+        if !lent {
+            return None;
+        }
     }
     let host = kept.made.as_mut()?.as_mut().ok()?;
     host.next_timer().map(|wait| Instant::now() + wait)
@@ -864,6 +856,11 @@ mod tests {
         while_running: AtomicUsize,
     }
 
+    /// A lender for a thread with no page: each script and timer is lent nothing.
+    fn lend_nothing() -> Lender {
+        Box::new(|_, run| run(Lent::default()))
+    }
+
     fn stub_thread() -> (ScriptThread, Arc<AtomicUsize>) {
         let (thread, checkpoints, _) = stub_thread_with_forgets();
         (thread, checkpoints)
@@ -882,6 +879,7 @@ mod tests {
                     forgets: seen,
                 }) as Box<dyn ScriptHost>)
             }),
+            lend_nothing(),
             Arc::default(),
         );
         let _ = forgets.shared.set(Arc::downgrade(&thread.shared));
@@ -1058,7 +1056,11 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_host_every_script_fails_with_the_reason() {
-        let thread = ScriptThread::new(Box::new(|| Err(unavailable("no engine"))), Arc::default());
+        let thread = ScriptThread::new(
+            Box::new(|| Err(unavailable("no engine"))),
+            lend_nothing(),
+            Arc::default(),
+        );
 
         for _ in 0..2 {
             let error = thread
@@ -1125,6 +1127,7 @@ mod tests {
                 crate::JsHost::<gosub_js_v8::V8>::new(limits, Arc::new(|_, _| {}))
                     .map(|host| Box::new(host) as Box<dyn ScriptHost>)
             }),
+            lend_nothing(),
             Arc::default(),
         )
     }
@@ -1281,6 +1284,7 @@ mod tests {
                     dropped: flag,
                 }) as Box<dyn ScriptHost>)
             }),
+            lend_nothing(),
             Arc::default(),
         );
         (thread, dropped)
@@ -1342,7 +1346,6 @@ mod tests {
     #[tokio::test]
     async fn a_timer_that_reaches_the_heap_limit_ends_the_pages_scripts_for_good() {
         let (thread, dropped) = hog_thread();
-        thread.lend_with(Box::new(|_, run| run(Lent::default())));
         thread.run_task(Box::new(|slot| *slot = Some(Box::new(())))).unwrap();
         // makes the host; its timer is due at once
         let first = thread.execute("1".to_owned(), ScriptOrigin::default(), LONG).await;
@@ -1350,10 +1353,10 @@ mod tests {
         ended_for_good(&thread, &dropped).await;
     }
 
-    /// A timer that came due while the thread had no lender fires once one is set, with no
-    /// other work to wake the thread.
+    /// A timer a script of the parse set before the page was kept on the thread fires once the
+    /// task that keeps it there has run, with no other work to wake the thread.
     #[tokio::test]
-    async fn on_v8_a_due_timer_fires_once_a_lender_is_set() {
+    async fn on_v8_a_due_timer_fires_once_the_page_is_kept() {
         let (said, heard) = std::sync::mpsc::channel();
         let thread = ScriptThread::new(
             Box::new(move || {
@@ -1366,9 +1369,9 @@ mod tests {
                 });
                 crate::JsHost::<gosub_js_v8::V8>::new(limits, sink).map(|host| Box::new(host) as Box<dyn ScriptHost>)
             }),
+            lend_nothing(),
             Arc::default(),
         );
-        thread.run_task(Box::new(|slot| *slot = Some(Box::new(())))).unwrap();
         let set = thread
             .execute(
                 "setTimeout(() => console.log('fired'), 0); 1".to_owned(),
@@ -1377,19 +1380,78 @@ mod tests {
             )
             .await;
         assert_eq!(set, Ok(ScriptValue::Number(1.0)));
-        // nothing lends the timer the page yet
+        // no page to lend the timer yet
         assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
 
-        thread.lend_with(Box::new(|_, run| run(Lent::default())));
+        thread.run_task(Box::new(|slot| *slot = Some(Box::new(())))).unwrap();
 
         assert_eq!(heard.recv_timeout(LONG).as_deref(), Ok("fired"));
+    }
+
+    /// Answers every script; its timers are always due. Counts the looks at them.
+    struct DueHost(Arc<AtomicUsize>);
+
+    impl ScriptHost for DueHost {
+        fn execute_with(&mut self, _source: &str, _origin: &ScriptOrigin, _lent: Lent<'_>) -> ScriptResult {
+            Ok(ScriptValue::Null)
+        }
+        fn microtask_checkpoint_with(&mut self, _lent: Lent<'_>) -> Result<(), ScriptError> {
+            Ok(())
+        }
+        fn next_timer(&mut self) -> Option<Duration> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Some(Duration::ZERO)
+        }
+        fn terminator(&self) -> ScriptTerminator {
+            ScriptTerminator::noop()
+        }
+    }
+
+    /// A lender that finds nothing it can lend the due timers leaves them until the next work:
+    /// the thread does not wake for them again and again.
+    #[test]
+    fn due_timers_the_lender_lends_nothing_to_leave_the_thread_asleep() {
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&looks);
+        let thread = ScriptThread::new(
+            Box::new(move || Ok(Box::new(DueHost(counted)) as Box<dyn ScriptHost>)),
+            // lends to a page that has nothing kept yet, and to no other
+            Box::new(|slot, run| {
+                if slot.is_none() {
+                    run(Lent::default());
+                }
+            }),
+            Arc::default(),
+        );
+        let (reply, result) = mpsc::channel();
+        thread
+            .submit(
+                "1".to_owned(),
+                ScriptOrigin::default(),
+                Box::new(move |result| {
+                    let _ = reply.send(result);
+                }),
+            )
+            .unwrap();
+        assert_eq!(result.recv_timeout(LONG), Ok(Ok(ScriptValue::Null)), "the host is made");
+        let (kept, done) = mpsc::channel();
+        thread
+            .run_task(Box::new(move |slot| {
+                *slot = Some(Box::new(()));
+                let _ = kept.send(());
+            }))
+            .unwrap();
+        done.recv_timeout(LONG).unwrap();
+
+        std::thread::sleep(Duration::from_millis(200));
+        let looked = looks.load(Ordering::SeqCst);
+        assert!(looked < 10, "the timers were looked at {looked} times");
     }
 
     /// A thread with a page kept on it (an empty one) and a lender that lends nothing, after a
     /// parse with `limit` that runs nothing.
     async fn v8_page_thread(limit: Duration) -> ScriptThread {
         let thread = v8_thread();
-        thread.lend_with(Box::new(|_, run| run(Lent::default())));
         let parsed = thread
             .parse_on_thread(Box::new(|_| {}), limit, Arc::new(|_| {}))
             .unwrap();
@@ -1582,6 +1644,7 @@ mod tests {
                 *seen.lock() = Some(std::thread::current().id());
                 Err(unavailable("unused"))
             }),
+            lend_nothing(),
             Arc::default(),
         );
         let (source, _) = document_scripts(thread, LONG);
@@ -1770,10 +1833,11 @@ mod tests {
                 seen.store(true, Ordering::SeqCst);
                 Err(unavailable("unused"))
             }),
+            lend_nothing(),
             Arc::default(),
         );
 
-        assert!(matches!(&*thread.queue.lock(), Queue::Idle));
+        assert!(matches!(&*thread.queue.lock(), Queue::Idle(_)));
         let (reply, result) = mpsc::channel();
         thread
             .submit(
@@ -1814,6 +1878,7 @@ mod tests {
         let flag = Arc::clone(&dropped);
         let thread = ScriptThread::new(
             Box::new(move || Ok(Box::new(DropHost(flag)) as Box<dyn ScriptHost>)),
+            lend_nothing(),
             Arc::default(),
         );
 
@@ -1971,6 +2036,7 @@ mod tests {
                 flag.store(true, Ordering::SeqCst);
                 Err(unavailable("not asked for"))
             }),
+            lend_nothing(),
             Arc::default(),
         );
         let (ran, done) = mpsc::channel();
@@ -1990,7 +2056,7 @@ mod tests {
     fn lending_v8_thread() -> ScriptThread {
         use crate::host::tests::lent::{lending, to_change, Doc};
 
-        let thread = ScriptThread::new(
+        ScriptThread::new(
             Box::new(|| {
                 let limits = crate::ScriptLimits {
                     heap_bytes: 32 * 1024 * 1024,
@@ -1999,17 +2065,16 @@ mod tests {
                 crate::JsHost::<gosub_js_v8::V8>::new(limits, Arc::new(|_, _| {}))
                     .map(|host| Box::new(host.lends(lending())) as Box<dyn ScriptHost>)
             }),
+            Box::new(|slot, run| {
+                let Some(kept) = slot.as_mut() else {
+                    return run(Lent::default());
+                };
+                if let Some(doc) = kept.downcast_mut::<Doc>() {
+                    run(to_change(doc));
+                }
+            }),
             Arc::default(),
-        );
-        thread.lend_with(Box::new(|slot, run| {
-            let Some(kept) = slot.as_mut() else {
-                return run(Lent::default());
-            };
-            if let Some(doc) = kept.downcast_mut::<Doc>() {
-                run(to_change(doc));
-            }
-        }));
-        thread
+        )
     }
 
     #[tokio::test]

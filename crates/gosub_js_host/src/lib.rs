@@ -16,6 +16,6 @@ pub use console::ConsoleSink;
 pub use gosub_js_dom::Lending;
 pub use host::{JsHost, ScriptLimits};
 pub use thread::{
-    fire_event, page_listens, unavailable, DocumentParse, ErrorSink, HostFactory, ScriptTask, ScriptThread, Scripts,
-    Slot, Task,
+    fire_event, page_listens, unavailable, DocumentParse, ErrorSink, HostFactory, Lender, ScriptTask, ScriptThread,
+    Scripts, Slot, Task,
 };
