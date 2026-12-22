@@ -94,6 +94,9 @@ pub mod security;
 mod shared_body;
 pub mod ssrf;
 pub mod tab_identity;
+/// What the net tests share.
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod types;
 mod utils;
 

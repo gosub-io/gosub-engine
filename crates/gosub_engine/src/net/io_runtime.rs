@@ -1482,6 +1482,7 @@ mod tests {
     use super::*;
     use crate::engine::events::{EngineEvent, TabCommand};
     use crate::net::dns_config::{engine_dns_config_with, proxy_in_use};
+    use crate::net::testing::closed_port;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
 
@@ -1883,12 +1884,8 @@ mod tests {
         let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
         let router = IoRouter::with_resolver(test_engine_ctx(), dns.clone());
         let fetchers = router.get_or_spawn_zone_fetchers(ZoneId::new()).unwrap();
-        // A port nothing listens on any more: whether the connection is made does not matter.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Whether the connection is made does not matter.
+        let (_closed, port) = closed_port();
         let url = url::Url::parse(&format!("http://a.test:{port}/")).unwrap();
         for reach in [AddressSpace::Loopback, AddressSpace::Public] {
             let before = dns.asked().len();
@@ -2335,9 +2332,8 @@ mod tests {
 
     /// `doh` mode at a port that refuses the connection, with `dns.remote.fallback = ask`.
     fn ask_mode(ctx: &EngineContext) -> tokio::net::TcpSocket {
-        let closed = tokio::net::TcpSocket::new_v4().unwrap();
-        closed.bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        let url = format!("https://dns.test:{}/q", closed.local_addr().unwrap().port());
+        let (closed, port) = closed_port();
+        let url = format!("https://dns.test:{port}/q");
         let string = |value: &str| gosub_config::settings::Setting::String(value.into());
         for (key, value) in [
             ("dns.mode", "doh"),
@@ -2394,8 +2390,9 @@ mod tests {
         });
         let zone = ZoneId::new();
         let http = format!("http://page.test:{port}/");
+        let (_closed, closed) = closed_port();
         let schemes: Vec<String> = if cfg!(feature = "gemini") {
-            vec![http.clone(), format!("gemini://Gem.Test:{}/", closed_port())]
+            vec![http.clone(), format!("gemini://Gem.Test:{closed}/")]
         } else {
             vec![http.clone()]
         };
@@ -2458,7 +2455,8 @@ mod tests {
             let system = system.clone();
             move |ctx| IoRouter::with_system(ctx, system)
         });
-        let failed = get(&io, ZoneId::new(), &format!("http://page.test:{}/", closed_port()))
+        let (_closed, port) = closed_port();
+        let failed = get(&io, ZoneId::new(), &format!("http://page.test:{port}/"))
             .await
             .unwrap_err();
         assert!(
@@ -2480,7 +2478,8 @@ mod tests {
         let io = spawn_io_thread_with(ctx.clone(), |ctx| {
             IoRouter::with_system(ctx, crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System))
         });
-        let url = format!("http://page.test:{}/", closed_port());
+        let (_closed, port) = closed_port();
+        let url = format!("http://page.test:{port}/");
         assert!(!get(&io, ZoneId::new(), &url)
             .await
             .unwrap_err()
@@ -2527,16 +2526,6 @@ mod tests {
         assert_eq!(dns.flushed(), 1);
     }
 
-    /// A port nothing listens on any more: a fetch to it looks its name up and fails, and
-    /// leaves no pooled connection that would skip the next lookup.
-    fn closed_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
     /// Through the I/O thread: a zone registered without the DNS cache asks the upstream for
     /// every fetch and leaves nothing for a zone with the cache, which asks once, and again
     /// after the cache is cleared. A zone never registered keeps nothing, and one shut down
@@ -2561,7 +2550,8 @@ mod tests {
                     .send(IoCommand::RegisterZone { zone_id, dns_cache })
                     .unwrap();
             }
-            let url = format!("{scheme}://a.test:{}/", closed_port());
+            let (_closed, port) = closed_port();
+            let url = format!("{scheme}://a.test:{port}/");
             let mut asked = Vec::new();
             for zone in [off, off, shared, shared, unregistered, unregistered] {
                 let before = dns.asked().len();
@@ -2603,7 +2593,8 @@ mod tests {
             let dns = dns.clone();
             move |ctx| IoRouter::with_upstream(ctx, dns)
         });
-        let (zone, url) = (ZoneId::new(), format!("http://a.test:{}/", closed_port()));
+        let (_closed, port) = closed_port();
+        let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
         let register = |dns_cache| {
             io.subscribe()
                 .send(IoCommand::RegisterZone {
@@ -2648,7 +2639,8 @@ mod tests {
                 .unwrap();
         }
         io.shutdown_zone(closed).await.unwrap();
-        let (http, data) = (format!("http://a.test:{}/", closed_port()), "data:text/plain,hi");
+        let (_closed, port) = closed_port();
+        let (http, data) = (format!("http://a.test:{port}/"), "data:text/plain,hi");
         for url in [http.as_str(), data] {
             let before = dns.asked().len();
             let got = get(&io, closed, url).await;
@@ -2679,7 +2671,8 @@ mod tests {
             })
             .unwrap();
         io.shutdown_zone(zone).await.unwrap();
-        let http = format!("http://127.0.0.1:{}/", closed_port());
+        let (_closed, port) = closed_port();
+        let http = format!("http://127.0.0.1:{port}/");
         for url in [http.as_str(), "data:text/plain,hi"] {
             let nav = NavigationId::new();
             let req = FetchRequest::builder(http::Method::GET, url::Url::parse(url).unwrap())
@@ -2726,7 +2719,8 @@ mod tests {
             .unwrap();
         // Warmed on a closed port: no connection is kept there that a request could reuse
         // without a lookup.
-        let closed = format!("http://a.test:{}/", closed_port());
+        let (_closed, port) = closed_port();
+        let closed = format!("http://a.test:{port}/");
         for _ in 0..2 {
             let _ = get(&io, zone, &closed).await;
         }
