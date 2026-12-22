@@ -1239,6 +1239,7 @@ mod tests {
         let host_seen = Arc::clone(&seen);
         let thread = Arc::new(ScriptThread::new(
             Box::new(move || Ok(Box::new(Recording(host_seen)) as Box<dyn ScriptHost>)),
+            crate::engine::page_lender::<DefaultRenderConfig>(),
             Arc::default(),
         ));
         let cfg = HtmlParseConfig {
@@ -1322,6 +1323,7 @@ mod tests {
                 seen.store(true, Ordering::SeqCst);
                 Err(crate::engine::script::unavailable("JavaScript is disabled"))
             }),
+            crate::engine::page_lender::<DefaultRenderConfig>(),
             Arc::default(),
         ));
         let parsed_on = Arc::default();

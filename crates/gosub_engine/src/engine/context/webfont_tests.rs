@@ -123,3 +123,23 @@ async fn a_face_landing_for_the_document_half_on_its_thread_comes_back_with_the_
     assert!(!ctx.poll_deferred_fonts(), "once");
     assert!(!ctx.page_replies_due());
 }
+
+/// A face landing for the document half on its thread while a render is owed already: the reply
+/// still wakes the frame loop, though the page needed a render before it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_face_landing_on_the_thread_while_a_render_is_owed_wakes_the_frame_loop() {
+    use crate::engine::context::tests::{ask, script_thread, settle};
+    let (mut ctx, registered) = page_at(900, false);
+    ctx.rebuild_pipeline_cache_if_needed();
+    ctx.move_page_to_thread(script_thread()).unwrap();
+    ask(&mut ctx, |page| page.damage.rebuild()).await;
+    assert!(ctx.page_needs_render());
+    ctx.take_page_notes();
+
+    ask(&mut ctx, |page| page.deferred_fonts.land_for_test()).await;
+    assert!(!ctx.take_page_notes().dirty, "nothing new yet");
+    assert!(!ctx.poll_deferred_fonts(), "the answer comes with the reply");
+    settle(&mut ctx).await;
+    assert!(ctx.take_page_notes().dirty, "the landing wakes the frame loop");
+    assert_eq!(*registered.lock(), ["Wide"]);
+}

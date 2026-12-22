@@ -2475,6 +2475,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
         let thread = Arc::new(script::ScriptThread::new(
             Box::new(move || script::page_host::<C>(limits, &navigator, console, Some(storage), Some(navigate))),
+            crate::engine::page_lender::<C>(),
             origin,
         ));
         let _ = ran_on.set(Arc::downgrade(&thread));

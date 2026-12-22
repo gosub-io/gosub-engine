@@ -3540,6 +3540,23 @@ mod on_thread {
         assert_eq!(value.as_deref(), Some("ab"));
     }
 
+    /// A form a page's script submits with the document half on its thread: the request
+    /// comes back with the reply, as a navigation the pointer did not ask for.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_form_a_script_submits_on_the_thread_navigates_with_the_reply() {
+        let mut ctx = page(r#"<form id="f" action="/sent" method="post"><input name="q" value="x"></form>"#);
+        let form = by_id(&ctx, "f");
+        move_to_thread(&mut ctx);
+
+        ctx.submit_form(form, None);
+        assert!(ctx.take_input_effects().is_empty(), "nothing back yet");
+        settle(&mut ctx).await;
+        let effects = ctx.take_input_effects();
+        assert!(effects.iter().all(|(provenance, _)| !provenance.pointer));
+        let effects: Vec<_> = effects.into_iter().map(|(_, effect)| effect).collect();
+        assert_eq!(navigations(&effects), [("http://test.local/sent".to_owned(), true)]);
+    }
+
     /// `a_press_toggles_here_and_reports_the_focus` with the document half on its thread.
     #[tokio::test(flavor = "current_thread")]
     async fn a_press_toggles_there_and_reports_the_focus_with_the_reply() {
