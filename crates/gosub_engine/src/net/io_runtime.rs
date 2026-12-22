@@ -532,10 +532,10 @@ fn start_net_process(
     // them. In-process, each zone reads the store when it first fetches. The DNS configuration
     // is the router's, and goes to the process again when it changes (`reconfigure_dns`).
     let settings = crate::net::FetcherSettings::with_dns(&engine_ctx.config_store, for_net_process(dns));
-    match crate::net::process::client::NetProcess::spawn(vault_line, settings) {
+    let dns_fallback = Some((Arc::clone(&engine_ctx.dns_fallback), engine_ctx.event_tx.clone()));
+    match crate::net::process::client::NetProcess::spawn_asking(vault_line, settings, dns_fallback) {
         Ok(net) => {
             log::info!("network stack running in a separate, sandboxed process");
-            net.on_dns_fallback(Arc::clone(&engine_ctx.dns_fallback), engine_ctx.event_tx.clone());
             let net = Arc::new(net);
             // A respawned vault hands this process a new line through here,
             // and a respawned network process hands the vault its end. Weak

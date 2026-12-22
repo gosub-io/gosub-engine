@@ -597,7 +597,7 @@ pub struct NetProcess {
 
 /// The engine's DNS fallback prompt, and the bus its question goes out on; `None` answers
 /// every question no.
-type DnsFallback = Arc<Mutex<Option<(Arc<DnsFallbackPrompt>, crate::engine::types::EventChannel)>>>;
+type DnsFallback = Option<(Arc<DnsFallbackPrompt>, crate::engine::types::EventChannel)>;
 
 /// How many of the network process's DNS fallback questions may be out at once. Its resolver
 /// asks one at a time, and takes back the one it no longer waits for before it asks again
@@ -899,9 +899,8 @@ fn start_reader(
                             alive: Arc::clone(&alive),
                             open: Arc::clone(&fallback_questions),
                         });
-                        let prompt = dns_fallback.lock().clone();
-                        let refused = match prompt {
-                            Some((prompt, events)) => prompt.ask(question, reply, &events).err(),
+                        let refused = match &dns_fallback {
+                            Some((prompt, events)) => prompt.ask(question, reply, events).err(),
                             None => Some(reply),
                         };
                         if let Some(reply) = refused {
@@ -914,7 +913,7 @@ fn start_reader(
                         fallback_questions.lock().remove(&id);
                     }
                     FromNet::DnsFallbackPending { host } => {
-                        if let Some((prompt, _)) = dns_fallback.lock().as_ref() {
+                        if let Some((prompt, _)) = &dns_fallback {
                             prompt.note_pending(&cut_string(host, MAX_EVENT_STRING));
                         }
                     }
@@ -1026,15 +1025,24 @@ fn start_reader(
 impl NetProcess {
     /// Re-exec this binary as the network process and connect to it. Its
     /// fetchers are built from `settings`. With `vault`, the child also
-    /// inherits its line to the cookie vault.
+    /// inherits its line to the cookie vault. Its DNS fallback questions are
+    /// answered no.
     pub fn spawn(vault: Option<VaultLine>, settings: FetcherSettings) -> anyhow::Result<Self> {
+        Self::spawn_asking(vault, settings, None)
+    }
+
+    /// [`NetProcess::spawn`], with the process's DNS fallback questions put to `dns_fallback`.
+    pub(crate) fn spawn_asking(
+        vault: Option<VaultLine>,
+        settings: FetcherSettings,
+        dns_fallback: DnsFallback,
+    ) -> anyhow::Result<Self> {
         let launched = launch(vault, &settings)?;
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let askers: Askers = Arc::new(Mutex::new(HashMap::new()));
         let reported: Reported = Arc::new(Mutex::new(HashMap::new()));
         let audit_waiter: AuditWaiter = Arc::new(Mutex::new(HashMap::new()));
         let declared = Arc::new(Declared::default());
-        let dns_fallback: DnsFallback = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let tx = Arc::new(Mutex::new(launched.tx));
@@ -1046,7 +1054,7 @@ impl NetProcess {
             Arc::clone(&reported),
             Arc::clone(&audit_waiter),
             Arc::clone(&declared),
-            Arc::clone(&dns_fallback),
+            dns_fallback.clone(),
             ready_tx,
             Arc::clone(&alive),
         )?;
@@ -1110,12 +1118,6 @@ impl NetProcess {
         *self.relink.lock() = Some(relink);
     }
 
-    /// Put the process's DNS fallback questions to `prompt`, which tells the embedder on
-    /// `events`. Until then every one is answered no.
-    pub(crate) fn on_dns_fallback(&self, prompt: Arc<DnsFallbackPrompt>, events: crate::engine::types::EventChannel) {
-        *self.dns_fallback.lock() = Some((prompt, events));
-    }
-
     /// Respawn a dead network process: a new one, with a new line to the
     /// vault when this one had one, in place of the old. At most once per
     /// [`RESPAWN_COOLDOWN`]; until it is back, requests fail. Blocking, up to
@@ -1173,7 +1175,7 @@ impl NetProcess {
             Arc::clone(&self.reported),
             Arc::clone(&self.audit_waiter),
             Arc::clone(&self.declared),
-            Arc::clone(&self.dns_fallback),
+            self.dns_fallback.clone(),
             ready_tx,
             Arc::clone(&alive),
         ) {
@@ -2096,7 +2098,7 @@ mod tests {
             mut child_tx,
             child_rx,
             alive,
-        } = reader_link(Arc::default());
+        } = reader_link(None);
         // The writer is held, as by an answer stuck on a child that does not read.
         let held = tx.lock();
         // No prompt: each question is answered no by the broker.
@@ -2125,7 +2127,7 @@ mod tests {
             mut child_tx,
             mut child_rx,
             ..
-        } = reader_link(Arc::new(Mutex::new(Some((prompt, events)))));
+        } = reader_link(Some((prompt, events)));
         let (answers_tx, answers) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             while let Ok(msg) = child_rx.recv::<ToNet>() {
