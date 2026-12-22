@@ -11,6 +11,7 @@
 //!
 //! Design: `design/dns-resolver-2026-12-14.md` in the gosub-docs repository.
 
+mod build;
 mod cache;
 mod config;
 mod hickory;
@@ -20,9 +21,8 @@ mod secure;
 mod swappable;
 mod system;
 
-pub use config::{
-    build, build_asking, build_asking_with, build_over, Chains, DnsConfig, Mode, SettingError, SystemFiles,
-};
+pub use build::{build, build_asking, build_asking_with, build_over, Chains};
+pub use config::{DnsConfig, Mode, SettingError, SystemFiles};
 pub use hickory::Hickory;
 pub use host::{parse_ip_literal, Host, Name};
 pub use overrides::{OverrideTable, Overrides};
