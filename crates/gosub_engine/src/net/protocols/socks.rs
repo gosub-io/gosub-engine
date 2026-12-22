@@ -651,7 +651,7 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{proxy, Asked, Behaviour};
     use super::*;
-    use crate::net::testing::closed_port;
+    use gosub_dns::test_server::closed_port;
     use std::collections::HashMap;
 
     /// Where a test proxy is: its host is always an address.
@@ -790,7 +790,7 @@ mod tests {
     async fn the_next_address_of_the_proxy_is_tried_when_one_refuses() {
         let server = echo_server(b"second").await;
         let (port, _) = proxy(Behaviour::Open, Some(server)).await;
-        let (_closed, closed) = closed_port();
+        let (_closed, closed) = closed_port().unwrap();
         let closed = SocketAddr::from((Ipv4Addr::LOCALHOST, closed));
         let mut stream = connect(&socks(port), &[closed, at(&socks(port))[0]], "gopher.invalid", 70)
             .await

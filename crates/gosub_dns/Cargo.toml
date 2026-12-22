@@ -19,11 +19,12 @@ rustls-platform-verifier = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 url = { workspace = true }
-# The DoH server of `test_server`, with the `testing` feature.
+# The DoH server and closed port of `test_server`, with the `testing` feature.
 bytes = { workspace = true, optional = true }
 h2 = { version = "0.4.17", optional = true }
 http = { workspace = true, optional = true }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "crypto"], optional = true }
+socket2 = { version = "0.6.4", optional = true }
 tokio-rustls = { version = "0.26.6", default-features = false, optional = true }
 
 [dev-dependencies]
@@ -31,14 +32,15 @@ bytes = { workspace = true }
 h2 = "0.4.17"
 http = { workspace = true }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "crypto"] }
+socket2 = "0.6.4"
 tokio-rustls = { version = "0.26.6", default-features = false }
 tokio = { workspace = true, features = ["net", "macros", "rt", "time", "io-util", "test-util"] }
 
 [features]
 # What tests outside this crate use: chains built over a resolver of the test's, settings read
-# without the system files, a test CA to trust, and a DoH server (`test_server`). The engine
-# turns it on for its tests and its isolation harness.
-testing = ["dep:bytes", "dep:h2", "dep:http", "dep:rcgen", "dep:tokio-rustls"]
+# without the system files, a test CA to trust, a DoH server and a closed port (`test_server`).
+# The engine turns it on for its tests and its isolation harness.
+testing = ["dep:bytes", "dep:h2", "dep:http", "dep:rcgen", "dep:socket2", "dep:tokio-rustls"]
 
 [lints]
 workspace = true

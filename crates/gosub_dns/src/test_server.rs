@@ -1,5 +1,5 @@
-//! A DoH server and its certificates, for tests: this crate's, and with the `testing` feature
-//! the engine's.
+//! A DoH server and its certificates, and a port that refuses connections, for tests: this
+//! crate's, and with the `testing` feature the engine's.
 
 #![allow(clippy::unwrap_used)] // a server that cannot start must fail the test
 
@@ -89,5 +89,54 @@ pub async fn serve_doh(
                 });
             }
         });
+    }
+}
+
+/// Holds the port [`closed_port`] gives.
+pub struct ClosedPort {
+    _client: std::net::TcpStream,
+    _server: std::net::TcpStream,
+}
+
+/// A loopback port nothing listens on, while the [`ClosedPort`] is held: the local end of a
+/// connection of the test's own. A connection to it is refused, and the port is in use, so
+/// nothing else is given it. The client binds before it connects: a port a connect picked for
+/// itself can be picked again by another connect, which then reaches itself. A socket bound
+/// and not listening would hold the port too, but macOS drops a connection to that instead of
+/// refusing it, and the connect waits for its timeout.
+pub fn closed_port() -> std::io::Result<(ClosedPort, u16)> {
+    use socket2::{Domain, Socket, Type};
+    let loopback = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    let listener = std::net::TcpListener::bind(loopback)?;
+    let client = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    client.bind(&loopback.into())?;
+    client.connect(&listener.local_addr()?.into())?;
+    let client = std::net::TcpStream::from(client);
+    let (server, _) = listener.accept()?;
+    let port = client.local_addr()?.port();
+    Ok((
+        ClosedPort {
+            _client: client,
+            _server: server,
+        },
+        port,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    /// The port refuses a connection, and nothing else can bind it while it is held.
+    #[test]
+    fn a_closed_port_refuses_and_stays_taken() {
+        let (_closed, port) = closed_port().unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let err = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+        let other = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        assert!(other.bind(&addr.into()).is_err(), "another socket took the port");
     }
 }

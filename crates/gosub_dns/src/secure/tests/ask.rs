@@ -73,7 +73,7 @@ fn asking(remote: &Remote, doh: bool, probe_every: Duration, proxy: bool) -> (Se
 async fn ask_fails_at_once_and_asks_once_per_outage() {
     for doh in [true, false] {
         let silent = serve(doh, &["dns.test"], Behaviour::Silent).await;
-        let (_closed, closed_port) = closed_port();
+        let (_closed, closed_port) = closed_port().unwrap();
         for (port, what) in [(silent.port, "silent"), (closed_port, "closed")] {
             let (dns, fallback, asker) = asking(
                 &remote(port, &silent.ca, doh, LOOPBACK, Fallback::Off),
@@ -115,7 +115,7 @@ async fn ask_fails_at_once_and_asks_once_per_outage() {
 /// another question.
 #[tokio::test]
 async fn until_recovered_lets_every_name_go_to_the_system_resolver() {
-    let (_closed, port) = closed_port();
+    let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], true);
     let (dns, fallback, asker) = asking(
         &remote(port, &ca, true, LOOPBACK, Fallback::Off),
@@ -144,7 +144,7 @@ async fn until_recovered_lets_every_name_go_to_the_system_resolver() {
 /// fails with `FallbackPending` while that question is open.
 #[tokio::test]
 async fn this_name_lets_that_name_through_and_another_asks_again() {
-    let (_closed, port) = closed_port();
+    let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], false);
     let (dns, fallback, asker) = asking(
         &remote(port, &ca, false, LOOPBACK, Fallback::Off),
@@ -182,7 +182,7 @@ async fn this_name_lets_that_name_through_and_another_asks_again() {
 /// Denied: the lookups of the outage fail as with `off`, and nothing is asked again.
 #[tokio::test]
 async fn deny_fails_the_rest_of_the_outage_without_asking_again() {
-    let (_closed, port) = closed_port();
+    let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], true);
     let (dns, fallback, asker) = asking(
         &remote(port, &ca, true, LOOPBACK, Fallback::Off),
@@ -322,7 +322,7 @@ async fn an_error_answer_asks_nothing() {
 /// `ask` with no one to ask fails as `off` does.
 #[tokio::test]
 async fn ask_without_an_asker_fails_like_off() {
-    let (_closed, port) = closed_port();
+    let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], true);
     let (dns, fallback) = secure(&remote(port, &ca, true, LOOPBACK, Fallback::Ask), true, PROBE_EVERY);
     for _ in 0..2 {
@@ -401,7 +401,7 @@ async fn a_server_that_never_finishes_the_handshake_is_an_outage_within_the_time
 /// answer, and an answer that comes anyway changes nothing.
 #[tokio::test]
 async fn a_dropped_resolver_no_longer_wants_its_answer() {
-    let (_closed, port) = closed_port();
+    let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], true);
     let (dns, fallback, asker) = asking(
         &remote(port, &ca, true, LOOPBACK, Fallback::Off),
@@ -427,7 +427,7 @@ async fn a_dropped_resolver_no_longer_wants_its_answer() {
 /// waited again right after.
 #[tokio::test]
 async fn an_answer_is_taken_at_once() {
-    let (_closed, port) = closed_port();
+    let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], false);
     let (dns, fallback, asker) = asking(
         &remote(port, &ca, false, LOOPBACK, Fallback::Off),
@@ -451,7 +451,7 @@ async fn an_answer_is_taken_at_once() {
 /// nobody is left to ask.
 #[tokio::test]
 async fn a_reply_dropped_unanswered_is_a_no() {
-    let (_closed, port) = closed_port();
+    let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], false);
     let (dns, fallback, asker) = asking(
         &remote(port, &ca, false, LOOPBACK, Fallback::Off),
@@ -474,7 +474,7 @@ async fn a_reply_dropped_unanswered_is_a_no() {
 /// is over, so it fails with its error and asks nothing.
 #[tokio::test]
 async fn a_failure_read_after_the_server_answered_asks_nothing() {
-    let (_closed, port) = closed_port();
+    let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], false);
     let (dns, fallback, asker) = asking(
         &remote(port, &ca, false, LOOPBACK, Fallback::Off),
@@ -511,7 +511,7 @@ async fn an_answer_given_at_once_is_the_lookups_answer() {
         FallbackAnswer::UntilRecovered,
         FallbackAnswer::ThisName,
     ] {
-        let (_closed, port) = closed_port();
+        let (_closed, port) = closed_port().unwrap();
         let (ca, _) = certificates(&["dns.test"], false);
         let (dns, fallback, asker) = asking(
             &remote(port, &ca, false, LOOPBACK, Fallback::Off),
@@ -536,7 +536,7 @@ async fn an_answer_given_at_once_is_the_lookups_answer() {
 /// started (a probe): the outage is over, so it fails with its error and asks nothing.
 #[tokio::test]
 async fn a_known_outage_read_after_the_server_answered_asks_nothing() {
-    let (_closed, port) = closed_port();
+    let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], false);
     let (dns, fallback, asker) = asking(
         &remote(port, &ca, false, LOOPBACK, Fallback::Off),
@@ -563,7 +563,7 @@ async fn a_known_outage_read_after_the_server_answered_asks_nothing() {
 /// outage; the name allowed before stays allowed.
 #[tokio::test]
 async fn deny_after_this_name_keeps_the_allowed_name() {
-    let (_closed, port) = closed_port();
+    let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], false);
     let (dns, _fallback, asker) = asking(
         &remote(port, &ca, false, LOOPBACK, Fallback::Off),
@@ -595,7 +595,7 @@ async fn deny_after_this_name_keeps_the_allowed_name() {
 /// ask about it. One already waiting still waits.
 #[tokio::test]
 async fn a_name_past_the_waiting_ones_fails_at_once() {
-    let (_closed, port) = closed_port();
+    let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], false);
     let (dns, _fallback, asker) = asking(
         &remote(port, &ca, false, LOOPBACK, Fallback::Off),
@@ -628,7 +628,10 @@ async fn a_name_past_the_waiting_ones_fails_at_once() {
 /// once it can, and that is rejected: that asks again, with its own reason.
 #[tokio::test]
 async fn an_allow_while_unreachable_does_not_cover_a_rejected_certificate() {
-    let (closed, port) = closed_port();
+    // Bound and not listening, so the server can listen on it later.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let port = closed.local_addr().unwrap().port();
     let (stranger, _) = certificates(&["dns.test"], false);
     let (dns, _fallback, asker) = asking(
         &remote(port, &stranger, false, LOOPBACK, Fallback::Off),
@@ -661,7 +664,7 @@ async fn an_allow_while_unreachable_does_not_cover_a_rejected_certificate() {
 /// The question says whether a proxy is in use.
 #[tokio::test]
 async fn the_question_says_a_proxy_is_in_use() {
-    let (_closed, port) = closed_port();
+    let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], true);
     for proxy in [true, false] {
         let (dns, _, asker) = asking(

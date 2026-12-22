@@ -4,7 +4,7 @@ use crate::{Answer, Host, Name, Purpose, ResolveError, Resolver, Resolving, Sour
 use hickory_resolver::proto::op::{Message, Query};
 use hickory_resolver::proto::rr::rdata::opt::EdnsCode;
 use parking_lot::Mutex;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -34,15 +34,6 @@ pub(crate) fn response_to(request: &Message, query: &Query) -> Message {
 
 pub(crate) fn ips(answer: &Answer) -> Vec<IpAddr> {
     answer.addrs.iter().map(SocketAddr::ip).collect()
-}
-
-/// A port nothing listens on: it refuses connections, and no other test can take it while the
-/// socket is held.
-pub(crate) fn closed_port() -> (tokio::net::TcpSocket, u16) {
-    let closed = tokio::net::TcpSocket::new_v4().unwrap();
-    closed.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-    let port = closed.local_addr().unwrap().port();
-    (closed, port)
 }
 
 /// A resolver that answers every name with the same addresses, or fails; records what it was

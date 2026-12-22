@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gosub_config::settings::Setting;
+use gosub_dns::test_server::{closed_port, ClosedPort};
 use gosub_engine::cookies::DefaultCookieJar;
 use gosub_engine::events::{DnsFallbackAnswer, DnsFallbackReason, EngineEvent, NavigationEvent, TabCommand};
 use gosub_engine::tab::TabId;
@@ -24,13 +25,11 @@ fn services() -> ZoneServices {
     }
 }
 
-/// An engine in `doh` mode, with `ask`, at a server whose port refuses the connection. The
-/// socket holds the port.
-fn engine() -> (GosubEngine, tokio::net::TcpSocket) {
-    let closed = tokio::net::TcpSocket::new_v4().unwrap();
-    closed.bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-    let engine = engine_at(closed.local_addr().unwrap().port());
-    (engine, closed)
+/// An engine in `doh` mode, with `ask`, at a server whose port refuses the connection, held
+/// by the `ClosedPort`.
+fn engine() -> (GosubEngine, ClosedPort) {
+    let (closed, port) = closed_port().unwrap();
+    (engine_at(port), closed)
 }
 
 /// An engine in `doh` mode, with `ask`, at a server on `port` on loopback.
@@ -67,7 +66,7 @@ struct Asking {
     events: Receiver<EngineEvent>,
     zone: gosub_engine::zone::Zone,
     /// Holds the port the DoH server is at.
-    _closed: Option<tokio::net::TcpSocket>,
+    _closed: Option<ClosedPort>,
 }
 
 impl Asking {
@@ -84,7 +83,7 @@ async fn asking() -> Asking {
 }
 
 /// Starts `engine`, with the prompt on if `prompt`, and makes a zone.
-async fn started(mut engine: GosubEngine, closed: Option<tokio::net::TcpSocket>, prompt: bool) -> Asking {
+async fn started(mut engine: GosubEngine, closed: Option<ClosedPort>, prompt: bool) -> Asking {
     let task = tokio::spawn(engine.start().expect("engine start"));
     if prompt {
         engine.set_dns_fallback_prompt(true).await;

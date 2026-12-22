@@ -2,8 +2,8 @@ mod ask;
 mod outage;
 
 use super::*;
-use crate::test_server::{certificates, issue, serve_doh, server_config};
-use crate::testing::{closed_port, ips, padded, response_to, Fake};
+use crate::test_server::{certificates, closed_port, issue, serve_doh, server_config};
+use crate::testing::{ips, padded, response_to, Fake};
 use hickory_resolver::proto::op::{Message, ResponseCode};
 use hickory_resolver::proto::rr::rdata::{A, AAAA};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};

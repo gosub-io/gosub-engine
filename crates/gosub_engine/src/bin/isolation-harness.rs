@@ -1030,15 +1030,6 @@ fn engine_dns_live() -> i32 {
     2
 }
 
-/// A loopback port nothing listens on: bound and not listening, so it refuses connections
-/// while the socket is held, and nothing else can take it.
-fn closed_port() -> std::io::Result<(tokio::net::TcpSocket, u16)> {
-    let closed = tokio::net::TcpSocket::new_v4()?;
-    closed.bind((std::net::Ipv4Addr::LOCALHOST, 0).into())?;
-    let port = closed.local_addr()?.port();
-    Ok((closed, port))
-}
-
 /// The engine's DNS cache, with the network process on (`net`) or off (`in-process`): a zone
 /// built with `DnsCache::Off` asks the nameserver for every navigation and leaves nothing for
 /// a zone with the cache, which asks once, and again after `clear_dns_cache`. Over http and,
@@ -1062,7 +1053,7 @@ fn engine_dns_cache() -> i32 {
         eprintln!("could not start the DNS server");
         return 1;
     };
-    let Ok((_closed, port)) = closed_port() else {
+    let Ok((_closed, port)) = gosub_dns::test_server::closed_port() else {
         eprintln!("could not hold a closed port");
         return 1;
     };
@@ -1318,7 +1309,8 @@ fn engine_dns_ask() -> i32 {
         }
     };
     exit_code(runtime.block_on(async move {
-        let (_closed, dns_port) = closed_port().map_err(|e| format!("could not hold a closed port: {e}"))?;
+        let (_closed, dns_port) =
+            gosub_dns::test_server::closed_port().map_err(|e| format!("could not hold a closed port: {e}"))?;
         let (mut engine, mut events) = start_engine([
             ("security.network_process", Setting::Bool(true)),
             ("dns.mode", Setting::String("doh".into())),

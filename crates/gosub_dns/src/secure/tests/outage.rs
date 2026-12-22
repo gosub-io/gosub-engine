@@ -146,7 +146,7 @@ async fn a_rejected_certificate_does_not_fall_back() {
 async fn an_unreachable_server_falls_back_only_with_silent() {
     for doh in [true, false] {
         let silent = serve(doh, &["dns.test"], Behaviour::Silent).await;
-        let (_closed, closed_port) = closed_port();
+        let (_closed, closed_port) = closed_port().unwrap();
         for (port, what) in [(silent.port, "silent"), (closed_port, "closed")] {
             let (dns, fallback) = secure(
                 &remote(port, &silent.ca, doh, LOOPBACK, Fallback::Silent),

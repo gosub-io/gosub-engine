@@ -112,7 +112,8 @@ mod tests {
     use super::*;
     use crate::config::tests::{server_of, Settings};
     use crate::config::Fallback;
-    use crate::testing::{closed_port, Fake};
+    use crate::test_server::closed_port;
+    use crate::testing::Fake;
     use crate::{lookup, OverrideTable, Source};
     use parking_lot::Mutex;
     use std::net::{IpAddr, Ipv4Addr};
@@ -220,7 +221,7 @@ mod tests {
     #[tokio::test]
     async fn ask_asks_only_with_a_prompt() {
         // The DoH server refuses the connection.
-        let (_closed, port) = closed_port();
+        let (_closed, port) = closed_port().unwrap();
         let url: &'static str = format!("https://dns.test:{port}/q").leak();
         let settings = Settings::new(&[
             ("dns.mode", "doh"),

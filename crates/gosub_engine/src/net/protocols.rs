@@ -886,7 +886,7 @@ mod tests {
 mod resolver_tests {
     use super::*;
     use crate::net::fake_dns::FakeDns;
-    use crate::net::testing::closed_port;
+    use gosub_dns::test_server::closed_port;
     use gosub_dns::Source;
 
     /// The schemes of this module this build has.
@@ -935,7 +935,7 @@ mod resolver_tests {
     async fn every_protocol_asks_the_resolver() {
         for scheme in schemes() {
             let fake = FakeDns::loopback(Source::System);
-            let (_closed, port) = closed_port();
+            let (_closed, port) = closed_port().unwrap();
             let url = format!("{scheme}://A.Test.:{port}/");
             let result = fetch(&url, AddressSpace::Loopback, fake.clone()).await;
             assert!(!refused_by_policy(&result), "{url}: {result:?}");
@@ -951,7 +951,7 @@ mod resolver_tests {
             for source in [Source::Override, Source::Doh, Source::System] {
                 for reach in [AddressSpace::Public, AddressSpace::Local] {
                     let fake = FakeDns::loopback(source);
-                    let (_closed, port) = closed_port();
+                    let (_closed, port) = closed_port().unwrap();
                     let url = format!("{scheme}://a.test:{port}/");
                     let result = fetch(&url, reach, fake.clone()).await;
                     assert!(refused_by_policy(&result), "{url} {source:?} {reach:?}: {result:?}");
