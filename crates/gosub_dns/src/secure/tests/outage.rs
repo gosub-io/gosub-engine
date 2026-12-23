@@ -1107,7 +1107,10 @@ async fn a_late_failure_does_not_drop_a_newer_client() {
     let new = build().await;
     assert_eq!(bootstrap.asked().len(), 2);
     dns.inner.forget_addresses(&old);
-    assert!(dns.inner.started(Instant::now(), &ResolveError::Timeout, Some(&old)));
+    let flushes = dns.inner.flushes.load(Ordering::SeqCst);
+    assert!(dns
+        .inner
+        .started(Instant::now(), flushes, &ResolveError::Timeout, Some(&old)));
     assert!(Arc::ptr_eq(&build().await, &new), "the newer client was dropped");
     dns.inner.forget_addresses(&new);
     build().await;
@@ -1166,6 +1169,41 @@ async fn a_lookup_after_a_flush_asks_again() {
         let looked_up = if bootstrap_ips.is_empty() { 2 } else { 0 };
         assert_eq!(bootstrap.asked().len(), looked_up);
         first.abort();
+    }
+}
+
+/// A lookup after a flush tries the server again, in an outage and when a try from before the
+/// flush fails after it.
+#[tokio::test]
+async fn a_flush_ends_an_outage() {
+    for fallback in [Fallback::Off, Fallback::Silent] {
+        for known in [true, false] {
+            let case = format!("{fallback:?}, known {known}");
+            let server = serve(false, &["dns.test"], Behaviour::Silent).await;
+            let mut settings = remote(server.port, &server.ca, false, LOOPBACK, fallback);
+            settings.timeout = Duration::from_millis(500);
+            let (dns, _) = secure(&settings, false, PROBE_EVERY);
+            let dns = Arc::new(dns);
+            let first = {
+                let dns = Arc::clone(&dns);
+                tokio::spawn(async move { lookup(&*dns, "a.test", Purpose::Page).await })
+            };
+            while server.asked().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if !known {
+                dns.flush();
+            }
+            let failed = first.await.unwrap();
+            assert_eq!(failed.is_ok(), fallback == Fallback::Silent, "{case}: {failed:?}");
+            assert_eq!(dns.inner.outage.lock().is_some(), known, "{case}");
+            if known {
+                dns.flush();
+            }
+            server.set(Behaviour::Answer);
+            let answer = lookup(&*dns, "a.test", Purpose::Page).await;
+            assert_eq!(answer.map(|a| a.source), Ok(Source::Dot), "{case}");
+        }
     }
 }
 

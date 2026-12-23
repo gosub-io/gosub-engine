@@ -67,7 +67,7 @@ struct Inner {
     /// Built from the bootstrap addresses, or once the server's name resolved.
     client: Mutex<Option<Arc<Client>>>,
     /// Goes up with each flush, under the lock of `client`: a client whose server name lookup
-    /// started before it is not kept.
+    /// started before it is not kept, and a try from before it starts no outage.
     flushes: AtomicUsize,
     /// Held while the server's name is looked up, so lookups that come in together build one
     /// client. Holds when the last lookup of the name failed, and how.
@@ -235,9 +235,12 @@ impl Resolver for Secure {
     }
 
     /// Keeps no answers, but a lookup joins a query that runs already: one after a flush asks
-    /// again. With a client of its own, as hickory joins queries for one name too.
+    /// again. With a client of its own, as hickory joins queries for one name too, and the
+    /// server is tried again in an outage. What the user said about the fallback stays.
     fn flush(&self) {
         self.inner.renew_client();
+        // After the count of flushes went up: a try from before cannot start one again.
+        *self.inner.outage.lock() = None;
         let running = std::mem::take(&mut *self.inner.asking.lock());
         // Outside the lock.
         drop(running);
@@ -337,10 +340,11 @@ impl Inner {
     /// An outage it finds is started here.
     async fn ask(&self, query_name: hickory_resolver::proto::rr::Name) -> Result<Answer, Failure> {
         let sent = Instant::now();
+        let flushes = self.flushes.load(Ordering::SeqCst);
         let client = match self.client().await {
             Ok(client) => client,
             Err(failure) => {
-                let outage = self.started(sent, &failure.error, None);
+                let outage = self.started(sent, flushes, &failure.error, None);
                 return Err(Failure { outage, ..failure });
             }
         };
@@ -371,7 +375,7 @@ impl Inner {
             self.forget_addresses(&client);
             return Err(failure);
         }
-        let outage = self.started(sent, &failure.error, Some(&client));
+        let outage = self.started(sent, flushes, &failure.error, Some(&client));
         Err(Failure { outage, ..failure })
     }
 
@@ -472,13 +476,14 @@ impl Inner {
     /// Starts an outage for a try sent at `sent` through `client` that got no answer, unless
     /// the server answered anything since: then it is there, and slow for that name only.
     /// Decided under the outage's lock, so an answer that ends it is not overtaken by an older
-    /// verdict.
-    fn started(&self, sent: Instant, error: &ResolveError, client: Option<&Arc<Client>>) -> bool {
+    /// verdict. After a flush since (`flushes` is the count at the start of the try) it is an
+    /// outage for that try only.
+    fn started(&self, sent: Instant, flushes: usize, error: &ResolveError, client: Option<&Arc<Client>>) -> bool {
         let mut outage = self.outage.lock();
         if self.answered.lock().is_some_and(|at| at >= sent) {
             return false;
         }
-        if outage.is_none() {
+        if outage.is_none() && self.flushes.load(Ordering::SeqCst) == flushes {
             let then = match self.server.fallback {
                 Fallback::Off => "lookups fail",
                 Fallback::Ask if self.ask.is_none() => "lookups fail, as no one can be asked about the fallback,",
