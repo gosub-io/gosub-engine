@@ -47,6 +47,14 @@ pub(crate) struct Secure {
     inner: Arc<Inner>,
 }
 
+/// A lookup of the server's name that failed.
+struct BuildFailure {
+    at: Instant,
+    /// `Inner::flushes` when it started.
+    flushes: usize,
+    error: ResolveError,
+}
+
 struct Inner {
     server: Server,
     doh: bool,
@@ -63,7 +71,7 @@ struct Inner {
     flushes: AtomicUsize,
     /// Held while the server's name is looked up, so lookups that come in together build one
     /// client. Holds when the last lookup of the name failed, and how.
-    building: tokio::sync::Mutex<Option<(Instant, ResolveError)>>,
+    building: tokio::sync::Mutex<Option<BuildFailure>>,
     /// The tries running now, by name. A lookup of a name that is being asked waits for that
     /// try and takes its result: hickory sends one query for both, so only the first can see
     /// what happened to it.
@@ -379,19 +387,24 @@ impl Inner {
         }
         // Offline at start: an outage that ends once the name resolves.
         let failed = Failure::outage;
-        // The lookup this one waited for failed: that is the answer for this one too.
-        if let Some((at, error)) = building.as_ref() {
-            if *at >= waited {
-                return Err(failed(error.clone()));
+        let flushes = self.flushes.load(Ordering::SeqCst);
+        // The lookup this one waited for failed: that is the answer for this one too, unless it
+        // is from before a flush.
+        if let Some(last) = building.as_ref() {
+            if last.at >= waited && last.flushes == flushes {
+                return Err(failed(last.error.clone()));
             }
         }
-        let flushes = self.flushes.load(Ordering::SeqCst);
         // The system resolver does not look at the purpose.
         let answer = match lookup(&*self.bootstrap, &self.server.name, Purpose::Page).await {
             Ok(answer) => answer,
             Err(e) => {
                 let error = ResolveError::Upstream(format!("the DNS server {} cannot be found: {e}", self.server.name));
-                *building = Some((Instant::now(), error.clone()));
+                *building = Some(BuildFailure {
+                    at: Instant::now(),
+                    flushes,
+                    error: error.clone(),
+                });
                 return Err(failed(error));
             }
         };

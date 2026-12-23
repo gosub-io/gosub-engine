@@ -1207,6 +1207,33 @@ async fn a_flush_while_the_server_name_is_looked_up_counts() {
     assert_eq!(server.asked().len(), 4, "A and AAAA, twice");
 }
 
+/// A lookup of the server's name that fails after a flush, but started before it, is not the
+/// answer for a lookup after the flush.
+#[tokio::test]
+async fn a_failed_server_name_lookup_is_not_shared_across_a_flush() {
+    let bootstrap = Arc::new(SlowFailing {
+        delay: Duration::from_millis(300),
+        asked: AtomicUsize::new(0),
+    });
+    let (ca, _) = certificates(&["dns.test"], false);
+    let settings = remote(1, &ca, false, &[], Fallback::Off);
+    let dns = Arc::new(secure_over(&settings, false, bootstrap.clone(), PROBE_EVERY).0);
+    let start = || {
+        let dns = Arc::clone(&dns);
+        tokio::spawn(async move { lookup(&*dns, "a.test", Purpose::Page).await })
+    };
+    let first = start();
+    while bootstrap.asked.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    dns.flush();
+    let second = start();
+    for lookup in [first, second] {
+        assert!(lookup.await.unwrap().is_err());
+    }
+    assert_eq!(bootstrap.asked.load(Ordering::SeqCst), 2);
+}
+
 /// The end of a try from before a flush leaves the newer one for its name on the list.
 #[tokio::test]
 async fn an_old_try_does_not_take_a_newer_one_off_the_list() {
