@@ -333,6 +333,7 @@ impl Inner {
             // The server was reached, so this ends an outage as a reply does: the lookups after
             // it fail on the certificate instead of falling back.
             heard(&self.answered, &self.outage, &self.server.name);
+            self.forget_addresses();
             let reason = self.verifier.last.lock().clone();
             return Err(Failure::rejected(ResolveError::Upstream(format!(
                 "the certificate of {} was rejected: {reason}",
@@ -340,6 +341,7 @@ impl Inner {
             ))));
         }
         if !failure.outage {
+            self.forget_addresses();
             return Err(failure);
         }
         let outage = self.started(sent, &failure.error);
@@ -452,8 +454,8 @@ impl Inner {
         true
     }
 
-    /// The server's addresses may be what stopped working: without bootstrap addresses its
-    /// name is looked up again next time.
+    /// The server's addresses may be what stopped working, or a captive portal's: without
+    /// bootstrap addresses its name is looked up again next time.
     fn forget_addresses(&self) {
         if self.server.bootstrap.is_empty() {
             *self.client.lock() = None;

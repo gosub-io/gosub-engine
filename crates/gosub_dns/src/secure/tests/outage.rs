@@ -335,6 +335,85 @@ async fn the_server_name_is_looked_up_again_after_an_outage() {
     assert!(bootstrap.asked().len() >= 3, "{:?}", bootstrap.asked());
 }
 
+/// Without a bootstrap address the server's name is looked up again after its certificate was
+/// rejected: a captive portal gave its own address for it, and is gone.
+#[tokio::test]
+async fn the_server_name_is_looked_up_again_after_a_rejected_certificate() {
+    for doh in [true, false] {
+        let Some((v4, v6)) = both_loopbacks().await else { return };
+        let _portal = serve_on(v4, doh, &["portal.test"], Behaviour::Answer);
+        let server = serve_on(v6, doh, &["dns.test"], Behaviour::Answer);
+        let bootstrap = Fake::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (dns, fallback) = secure_over(
+            &remote(server.port, &server.ca, doh, &[], Fallback::Silent),
+            doh,
+            bootstrap.clone(),
+            PROBE_EVERY,
+        );
+        let failed = lookup(&dns, "a.test", Purpose::Page).await;
+        assert!(
+            matches!(&failed, Err(ResolveError::Upstream(e)) if e.starts_with("the certificate of dns.test was rejected")),
+            "doh {doh}: {failed:?}"
+        );
+        *bootstrap.ips.lock() = vec![IpAddr::V6(Ipv6Addr::LOCALHOST)];
+        let source = if doh { Source::Doh } else { Source::Dot };
+        for host in ["a.test", "v4.test"] {
+            let answer = lookup(&dns, host, Purpose::Page).await;
+            assert_eq!(answer.map(|a| a.source), Ok(source), "doh {doh}, {host}");
+        }
+        assert_eq!(bootstrap.asked(), ["dns.test", "dns.test"], "doh {doh}");
+        assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
+    }
+}
+
+/// The same when what answers at the old address does not speak TLS.
+#[tokio::test]
+async fn the_server_name_is_looked_up_again_after_a_failed_handshake() {
+    for doh in [true, false] {
+        let Some((v4, v6)) = both_loopbacks().await else { return };
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = v4.accept().await {
+                let mut hello = [0; 1024];
+                let _ = tcp.read(&mut hello).await;
+                let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            }
+        });
+        let server = serve_on(v6, doh, &["dns.test"], Behaviour::Answer);
+        let bootstrap = Fake::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (dns, _) = secure_over(
+            &remote(server.port, &server.ca, doh, &[], Fallback::Off),
+            doh,
+            bootstrap.clone(),
+            PROBE_EVERY,
+        );
+        assert!(lookup(&dns, "a.test", Purpose::Page).await.is_err());
+        assert!(dns.inner.outage.lock().is_none(), "doh {doh}: an outage");
+        *bootstrap.ips.lock() = vec![IpAddr::V6(Ipv6Addr::LOCALHOST)];
+        let answer = lookup(&dns, "a.test", Purpose::Page).await;
+        let source = if doh { Source::Doh } else { Source::Dot };
+        assert_eq!(answer.map(|a| a.source), Ok(source), "doh {doh}");
+    }
+}
+
+/// Bootstrap addresses are the user's: a rejected certificate does not make the name looked
+/// up.
+#[tokio::test]
+async fn bootstrap_addresses_stay_after_a_rejected_certificate() {
+    let server = serve(true, &["dns.test"], Behaviour::Answer).await;
+    let (stranger, _) = certificates(&["dns.test"], true);
+    let bootstrap = Fake::new(SYSTEM_IP);
+    let (dns, _) = secure_over(
+        &remote(server.port, &stranger, true, LOOPBACK, Fallback::Off),
+        true,
+        bootstrap.clone(),
+        PROBE_EVERY,
+    );
+    for _ in 0..2 {
+        assert!(lookup(&dns, "a.test", Purpose::Page).await.is_err());
+    }
+    assert!(bootstrap.asked().is_empty(), "{:?}", bootstrap.asked());
+}
+
 /// A listener on 127.0.0.1 and one on ::1, on the same port: a server has one port. `None`
 /// without IPv6 loopback.
 async fn both_loopbacks() -> Option<(TcpListener, TcpListener)> {
