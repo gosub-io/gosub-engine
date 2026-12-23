@@ -1188,3 +1188,18 @@ async fn an_old_try_does_not_take_a_newer_one_off_the_list() {
     drop(started(&new));
     assert!(dns.inner.asking.lock().is_empty());
 }
+
+/// An A record in the answer to an AAAA query is not an address of the name.
+#[tokio::test]
+async fn a_record_of_another_type_is_not_used() {
+    for doh in [true, false] {
+        let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+        let (dns, _) = secure(
+            &remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Off),
+            doh,
+            PROBE_EVERY,
+        );
+        let answer = lookup(&dns, "wrong.test", Purpose::Page).await.unwrap();
+        assert_eq!(ips(&answer), [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))], "doh {doh}");
+    }
+}

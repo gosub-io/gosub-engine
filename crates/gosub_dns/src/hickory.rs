@@ -438,7 +438,7 @@ async fn addresses(
         let records: Vec<_> = response
             .answers
             .iter()
-            .filter(|record| record.name.eq_ignore_root(&target))
+            .filter(|record| record.record_type() == kind && record.name.eq_ignore_root(&target))
             .filter_map(|record| ip(&record.data).map(|ip| (ip, record.ttl)))
             .collect();
         if records.is_empty() {
