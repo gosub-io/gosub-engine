@@ -1136,3 +1136,55 @@ async fn a_failed_fallback_is_not_kept() {
         assert_eq!(fallback.asked(), ["a.test", "a.test"], "not found {not_found}");
     }
 }
+
+/// A lookup after a flush does not join a query from before it, and that query's end does not
+/// take the newer one off the list. Without a bootstrap address the server's name is looked up
+/// again too.
+#[tokio::test]
+async fn a_lookup_after_a_flush_asks_again() {
+    for bootstrap_ips in [LOOPBACK, &[]] {
+        let server = serve(false, &["dns.test"], Behaviour::Silent).await;
+        let mut settings = remote(server.port, &server.ca, false, bootstrap_ips, Fallback::Off);
+        settings.timeout = Duration::from_secs(3);
+        let bootstrap = Fake::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (dns, _) = secure_over(&settings, false, bootstrap.clone(), PROBE_EVERY);
+        let dns = Arc::new(dns);
+        let start = || {
+            let dns = Arc::clone(&dns);
+            tokio::spawn(async move { lookup(&*dns, "a.test", Purpose::Page).await })
+        };
+        let queries = || server.asked().len();
+        let first = start();
+        while queries() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        dns.flush();
+        server.set(Behaviour::Answer);
+        let answer = lookup(&*dns, "a.test", Purpose::Page).await;
+        assert_eq!(answer.map(|a| a.source), Ok(Source::Dot));
+        assert_eq!(queries(), 4, "A and AAAA, twice");
+        let looked_up = if bootstrap_ips.is_empty() { 2 } else { 0 };
+        assert_eq!(bootstrap.asked().len(), looked_up);
+        first.abort();
+    }
+}
+
+/// The end of a try from before a flush leaves the newer one for its name on the list.
+#[tokio::test]
+async fn an_old_try_does_not_take_a_newer_one_off_the_list() {
+    let (_closed, port) = closed_port().unwrap();
+    let (ca, _) = certificates(&["dns.test"], false);
+    let (dns, _) = secure(&remote(port, &ca, false, LOOPBACK, Fallback::Off), false, PROBE_EVERY);
+    let attempt = || -> Attempt { async { Err(Failure::outage(ResolveError::Timeout)) }.boxed().shared() };
+    let (old, new) = (attempt(), attempt());
+    let started = |attempt: &Attempt| Asking {
+        inner: Arc::clone(&dns.inner),
+        key: "a.test".to_string(),
+        attempt: attempt.clone(),
+    };
+    dns.inner.asking.lock().insert("a.test".to_string(), new.clone());
+    drop(started(&old));
+    assert_eq!(dns.inner.asking.lock().len(), 1);
+    drop(started(&new));
+    assert!(dns.inner.asking.lock().is_empty());
+}

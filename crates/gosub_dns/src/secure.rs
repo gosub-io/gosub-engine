@@ -89,11 +89,19 @@ struct Inner {
 struct Asking {
     inner: Arc<Inner>,
     key: String,
+    attempt: Attempt,
 }
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        self.inner.asking.lock().remove(&self.key);
+        let mut asking = self.inner.asking.lock();
+        // Not a newer try, started for the name after a flush.
+        if asking
+            .get(&self.key)
+            .is_some_and(|running| running.ptr_eq(&self.attempt))
+        {
+            asking.remove(&self.key);
+        }
     }
 }
 
@@ -199,10 +207,7 @@ impl Secure {
             #[cfg(test)]
             logged: AtomicUsize::new(0),
         };
-        if !inner.server.bootstrap.is_empty() {
-            let client = inner.client_for(&inner.server.bootstrap);
-            *inner.client.lock() = Some(Arc::new(client));
-        }
+        inner.renew_client();
         Ok(Secure { inner: Arc::new(inner) })
     }
 }
@@ -215,7 +220,14 @@ impl Resolver for Secure {
         spawned(async move { inner.resolve(&name, purpose).await })
     }
 
-    fn flush(&self) {}
+    /// Keeps no answers, but a lookup joins a query that runs already: one after a flush asks
+    /// again. With a client of its own, as hickory joins queries for one name too.
+    fn flush(&self) {
+        self.inner.renew_client();
+        let running = std::mem::take(&mut *self.inner.asking.lock());
+        // Outside the lock.
+        drop(running);
+    }
 }
 
 impl Inner {
@@ -295,6 +307,7 @@ impl Inner {
                     started = Some(Asking {
                         inner: Arc::clone(self),
                         key,
+                        attempt: attempt.clone(),
                     });
                     attempt
                 }
@@ -379,6 +392,12 @@ impl Inner {
         let client = Arc::new(self.client_for(&ips));
         *self.client.lock() = Some(client.clone());
         Ok(client)
+    }
+
+    /// A new client for the bootstrap addresses; without them the next lookup builds it.
+    fn renew_client(&self) {
+        let bootstrap = &self.server.bootstrap;
+        *self.client.lock() = (!bootstrap.is_empty()).then(|| Arc::new(self.client_for(bootstrap)));
     }
 
     fn client_for(&self, ips: &[IpAddr]) -> Client {
