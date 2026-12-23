@@ -74,7 +74,7 @@ mod zoom_tiles;
 
 use document::{DocumentSetup, DocumentState, FallbackFontSystem, Frame, FrameContent, PageFacts};
 use page_thread::PageThread;
-use page_update::PageUpdate;
+use page_update::{PageUpdate, Repaint};
 
 /// GPU-scene cache: the layer list (for hit-testing) plus the whole-page paint command list
 /// (for the backend to render). The GPU equivalent of [`PipelineCache`] - it skips tiling,
@@ -199,6 +199,15 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// A frame came back from the document half on its thread after the render list was built
     /// from the one before: the list is behind it.
     list_behind: bool,
+    /// The number of the last command to the document half (its `seq`): moved on by each
+    /// `page_task` (here and on its thread), input posted to its thread, and a new document.
+    /// Direct calls into a document half here (`page_task_here`) answer at once and do not.
+    seq: u64,
+    /// The `seq` of the last command the document half had taken in the answer applied last.
+    /// `seq` while it is here, which answers at once.
+    acked: u64,
+    /// The `seq` the current document was set up at.
+    document_seq: u64,
     /// Storage handles for local and session storage
     storage: Option<StorageHandles>,
 
@@ -226,9 +235,10 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// Current scroll offset in CSS pixels.
     scroll_x: f64,
     scroll_y: f64,
-    /// Bumped by each scroll this half makes: an answer of the document half on its thread
-    /// about the scroll applies only if none came after the call it answers.
-    scroll_moves: u64,
+    /// The number of the first command to the document half whose answer may move the scroll:
+    /// a scroll of this half makes it the next one, so an answer to a command from before the
+    /// scroll does not undo it (see [`Self::apply_update`]).
+    scroll_from: u64,
     /// True when only the scroll offset changed (no full re-layout needed).
     scroll_dirty: bool,
     /// True when the scroll moved far enough that the raster window must be extended.
@@ -375,8 +385,9 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     input_effects: Vec<(InputProvenance, crate::fork_server::protocol::Effect)>,
     /// What the replies of the document half on its thread asked of the tab worker.
     page_notes: PageNotes,
-    /// An autofocus flush is posted to the document half on its thread and not answered yet.
-    autofocus_posted: bool,
+    /// The `seq` of the last autofocus flush posted to the document half on its thread: one is
+    /// out until it is acked.
+    autofocus_asked: u64,
     /// The zoom tile fills of the document half on its thread (see [`Self::update_zoom_tiles`]).
     zoom_fill: ZoomFill,
     /// The last render posted to the document half on its thread (see `render_page`).
@@ -389,8 +400,8 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     document_scripting: bool,
     /// The diagnostics the document half on its thread gathered (see [`Self::page_diagnostics`]).
     page_diagnostics: Option<crate::engine::diagnostics::PageDiagnostics>,
-    /// They were asked for: once per document.
-    diagnostics_asked: bool,
+    /// The `seq` they were asked for at: once per document, so after `document_seq`.
+    diagnostics_asked: u64,
     /// The limits the renderer runs this tab's scripts under; `None` when it runs none.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     remote_scripts: Option<crate::fork_server::protocol::ScriptSettings>,
@@ -520,6 +531,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             facts: None,
             page_epoch: 0,
             list_behind: false,
+            seq: 0,
+            acked: 0,
+            document_seq: 0,
             storage: None,
             render_list: RenderList::new(),
             damage: Damage::none(),
@@ -530,7 +544,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             timing_scope: None,
             scroll_x: 0.0,
             scroll_y: 0.0,
-            scroll_moves: 0,
+            scroll_from: 0,
             scroll_dirty: false,
             scroll_clamped: false,
             raster_dirty: false,
@@ -582,13 +596,13 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             remote_input_queue: std::collections::VecDeque::new(),
             input_effects: Vec::new(),
             page_notes: PageNotes::default(),
-            autofocus_posted: false,
+            autofocus_asked: 0,
             zoom_fill: ZoomFill::default(),
             render_post: None,
             fonts_landed: None,
             document_scripting: false,
             page_diagnostics: None,
-            diagnostics_asked: false,
+            diagnostics_asked: 0,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             remote_scripts: None,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -787,8 +801,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         if landed {
             self.page_task(move |page| {
                 follow_screen(page);
-                let done = page.register_landed_fonts();
-                PageUpdate::FontsRegistered { done, shown }
+                if page.register_landed_fonts() {
+                    PageUpdate::FontsLanded { shown }
+                } else {
+                    PageUpdate::Nothing
+                }
             });
         }
         false
@@ -839,8 +856,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             return page.page_diagnostics();
         }
         if matches!(self.page, Some(PageHandle::Thread(_))) {
-            if !self.diagnostics_asked {
-                self.diagnostics_asked = self.page_task(|page| PageUpdate::Diagnostics(page.page_diagnostics()));
+            if self.diagnostics_asked <= self.document_seq {
+                self.page_task(|page| PageUpdate::Diagnostics(page.page_diagnostics()));
+                // a thread that refused it is gone: it is not asked again
+                self.diagnostics_asked = self.seq.max(self.document_seq + 1);
             }
             return self.page_diagnostics.clone();
         }
@@ -876,12 +895,13 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // nor what the answers of its document half on a thread asked for.
         self.input_effects.clear();
         self.page_notes = PageNotes::default();
-        self.autofocus_posted = false;
         self.zoom_fill = ZoomFill::default();
-        self.render_post = None;
         self.fonts_landed = None;
         self.page_diagnostics = None;
-        self.diagnostics_asked = false;
+        // A new document is a command of its own: whatever was asked of the last one is older.
+        self.seq += 1;
+        self.acked = self.seq;
+        self.document_seq = self.seq;
         self.document_scripting = doc.as_ref().is_some_and(|doc| doc.scripting_enabled());
         // Nothing the last document loaded answers for this one: whether a URL loads at all is
         // the document's call.
@@ -1001,12 +1021,16 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             Some(PageHandle::Here(page)) => {
                 let update = call(page);
                 self.facts = Some(page.facts());
+                self.seq += 1;
+                self.acked = self.seq;
                 self.apply_update(update);
                 true
             }
             Some(PageHandle::Thread(thread)) => {
                 // a thread that is gone says so when the replies are taken
-                let _ = thread.post(call);
+                if let Ok(seq) = thread.post(call) {
+                    self.seq = seq;
+                }
                 true
             }
         }
@@ -1044,7 +1068,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 // document half holds, which a fill answers for only when they change.
                 let zoom = page.current_zoom_tiles().cloned();
                 let generation = page.content_generation;
-                match PageThread::install(thread, page) {
+                match PageThread::install(thread, page, self.seq) {
                     Ok(handle) => {
                         self.page = Some(PageHandle::Thread(handle));
                         if let Some(Frame {
@@ -1080,8 +1104,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.apply_page_replies_through(u64::MAX)
     }
 
-    /// Apply what the document half on its thread has answered to the posts up to the one
-    /// numbered `through` ([`Self::page_posts`] after it), in the order posted; the answers to
+    /// Apply what the document half on its thread has answered to the commands up to the one
+    /// numbered `through` ([`Self::page_seq`] after it), in the order posted; the answers to
     /// later ones stay due.
     pub(crate) fn apply_page_replies_through(&mut self, through: u64) -> Result<(), PageGone> {
         let Some(PageHandle::Thread(thread)) = self.page.as_mut() else {
@@ -1091,13 +1115,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.apply_replies(replies)
     }
 
-    /// The number of the last post to the document half on its thread whose answer was
-    /// applied; 0 while it is here.
+    /// The number of the last command to the document half whose answer was applied: all of
+    /// them while it is here.
     pub(crate) fn page_answered(&self) -> u64 {
-        match self.page.as_ref() {
-            Some(PageHandle::Thread(thread)) => thread.handed(),
-            _ => 0,
-        }
+        self.acked
     }
 
     /// Wait for the answer to everything posted to the document half on its thread, and apply
@@ -1121,6 +1142,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         };
         for reply in replies {
             let owed = self.page_needs_render();
+            self.acked = reply.acked;
             self.facts = Some(reply.facts);
             if let Some((epoch, frame)) = reply.frame {
                 if self.new_frame(epoch) {
@@ -1243,12 +1265,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         });
     }
 
-    /// How many tasks were posted to the document half on its thread; 0 while it is here.
-    pub(crate) fn page_posts(&self) -> u64 {
-        match self.page.as_ref() {
-            Some(PageHandle::Thread(thread)) => thread.posts(),
-            _ => 0,
-        }
+    /// The number of the last command to the document half: one more for each.
+    pub(crate) fn page_seq(&self) -> u64 {
+        self.seq
     }
 
     #[cfg(test)]
@@ -1517,7 +1536,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         }
         self.scroll_x = x;
         self.scroll_y = y;
-        self.scroll_moves += 1;
+        self.scroll_from = self.seq + 1;
         self.scroll_dirty = true;
         // Compositing cannot conjure up tiles that were never rastered or were evicted, so ask
         // for a window extension rather than a full (re-laying-out) render.
@@ -1528,13 +1547,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // its thread it may hold a shorter page than the frame here (a render posted before
         // this): it clamps to that, and the tab takes where it put the page.
         if self.page_shown() {
-            let moves = self.scroll_moves;
             self.page_task(move |page| {
                 page.set_scroll(x, y);
-                PageUpdate::Scrolled {
-                    moves,
-                    at: page.scroll_xy(),
-                }
+                PageUpdate::Clamped(page.scroll_xy())
             });
         }
     }
@@ -1596,10 +1611,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
     /// Reset scroll to the top (called on navigation).
     pub fn reset_scroll(&mut self) {
+        self.scroll_from = self.seq + 1;
         self.page_do(DocumentState::reset_scroll);
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
-        self.scroll_moves += 1;
     }
 
     #[inline]
@@ -1756,6 +1771,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.hover_probe = None;
         let hover_rerenders = !matches!(self.remote_renderer, Some(RemoteRenderer::Resident { .. }));
         let (screen, scroll) = (self.device_viewport, (self.scroll_x, self.scroll_y));
+        // the page is where the tab has it now, whatever a scroll posted before answers
+        self.scroll_from = self.seq + 1;
         let shown = self.page_do(move |page| {
             page.hover_rerenders = hover_rerenders;
             page.set_viewport(screen);
@@ -1765,8 +1782,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         if shown {
             self.local_fallback = true;
             self.handovers += 1;
-            // the page is where the tab has it now, whatever a scroll posted before answers
-            self.scroll_moves += 1;
         }
     }
 
@@ -1781,9 +1796,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         }
         // The answer of a document half on its thread comes later: what the tab did since is
         // newer than it. A full render sent since covers the damage owed, a scroll of the tab
-        // since is where the page is, and a fall back since gave the document half what the
-        // tab had then.
-        let (moves, renders_at) = (self.scroll_moves, self.remote_epoch());
+        // since is where the page is (`scroll_from`), and a fall back since gave the document
+        // half what the tab had then.
+        let renders_at = self.remote_epoch();
         self.handovers += 1;
         let handover = self.handovers;
         let asked = self.page_task(move |page| {
@@ -1791,7 +1806,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             PageUpdate::HandedBack {
                 handover,
                 renders_at,
-                moves,
                 scroll: page.scroll_xy(),
                 owed: page.damage.level(),
             }
@@ -2600,15 +2614,17 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             let take = move |page: &mut DocumentState<C>, scripts: &mut crate::engine::script::Scripts<'_>| {
                 let before = page.damage.reports();
                 let effects = page.input_with_scripts(event, scripts);
-                PageUpdate::Input {
+                let changed = page.damage.reports() != before;
+                PageUpdate::Effects {
                     provenance,
-                    paced,
                     effects,
-                    changed: page.damage.reports() != before,
+                    changed: changed.then_some(if paced { Repaint::Paced } else { Repaint::Now }),
                 }
             };
             // a thread that is gone says so when the replies are taken
-            let _ = thread.post_with_scripts(take);
+            if let Ok(seq) = thread.post_with_scripts(take) {
+                self.seq = seq;
+            }
             return Some(InputTaken::Posted);
         }
         let take = move |page: &mut DocumentState<C>| {
@@ -2637,7 +2653,25 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             let base = doc.url()?;
             crate::engine::form::submission(&doc, &page.interaction_snapshot(), form, submitter, &base)
         };
-        self.page_task(move |page| PageUpdate::Submitted(request(page)));
+        // asked for by no input the user made
+        let provenance = InputProvenance {
+            pointer: false,
+            chord: ClipboardChord::None,
+            scroll_key: None,
+        };
+        self.page_task(move |page| PageUpdate::Effects {
+            provenance,
+            effects: request(page)
+                .map(|submission| crate::fork_server::protocol::Effect::Navigate {
+                    url: submission.url.to_string(),
+                    post: submission.post,
+                    body: submission.body,
+                    referrer_policy: submission.referrer_policy.map(Into::into),
+                })
+                .into_iter()
+                .collect(),
+            changed: None,
+        });
     }
 
     /// The document moved from `old_url` to another entry of its own, at `new_url`, without a
@@ -2669,8 +2703,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                     EventDetail::HashChange { old_url, new_url },
                 ));
             }
-            PageUpdate::Fired {
-                changed: page.damage.reports() != before,
+            if page.damage.reports() != before {
+                PageUpdate::Changed(Repaint::Now)
+            } else {
+                PageUpdate::Nothing
             }
         };
         self.page_task(fire);
@@ -2821,7 +2857,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// posted again behind one with nothing posted between them. A relayout that left the
     /// page shorter than the scroll offset comes back with it, and the tab follows the offset.
     fn render_page(&mut self, render: fn(&mut DocumentState<C>)) -> bool {
-        let Some(PageHandle::Thread(thread)) = self.page.as_ref() else {
+        if !matches!(self.page, Some(PageHandle::Thread(_))) {
             let render = move |page: &mut DocumentState<C>| {
                 render(page);
                 page.take_scroll_clamped()
@@ -2830,41 +2866,34 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 self.follow_page_clamp(at);
             }
             return self.sync_frame();
-        };
-        let posts = thread.posts();
+        }
         // Nothing posted since the last render: it covers what there is to render, unless its
         // answer says it left some.
         if let Some(last) = self.render_post {
-            if last.covers == posts && (!last.answered || !self.page_needs_render()) {
+            let answered = self.acked >= last.seq;
+            if last.covers == self.seq && (!answered || !self.page_needs_render()) {
                 return false;
             }
         }
-        let id = posts + 1;
-        let moves = self.scroll_moves;
         self.page_task(move |page| {
             render(page);
-            PageUpdate::Rendered {
-                id,
-                moves,
-                clamped: page.take_scroll_clamped(),
-            }
+            page.take_scroll_clamped()
+                .map_or(PageUpdate::Nothing, PageUpdate::Clamped)
         });
         self.render_post = Some(RenderPost {
-            id,
-            covers: id,
-            answered: false,
+            seq: self.seq,
+            covers: self.seq,
         });
         false
     }
 
-    /// The document half pulled the scroll offset to `at`, onto a page a relayout made shorter:
-    /// the tab takes it, as from `clamp_scroll_to`.
+    /// The document half here pulled the scroll offset to `at`, onto a page a relayout made
+    /// shorter: the tab takes it, as from `clamp_scroll_to`.
     fn follow_page_clamp(&mut self, at: (f64, f64)) {
         if at == (self.scroll_x, self.scroll_y) {
             return;
         }
         (self.scroll_x, self.scroll_y) = at;
-        self.scroll_moves += 1;
         self.scroll_dirty = true;
         self.scroll_clamped = true;
     }
@@ -3133,7 +3162,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 .shown_page_task_here(|page| page.update_zoom_tiles(view, settled, false))
                 .unwrap_or(false);
         }
-        if self.zoom_fill.posted {
+        if self.zoom_fill_out() {
             self.zoom_fill.next = Some((*view, settled));
         } else {
             self.post_zoom_fill(*view, settled);
@@ -3141,17 +3170,25 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         std::mem::take(&mut self.zoom_fill.landed)
     }
 
+    /// Whether a zoom tile fill is posted to the document half on its thread and not answered.
+    fn zoom_fill_out(&self) -> bool {
+        self.acked < self.zoom_fill.asked
+    }
+
     /// Post a zoom tile fill for `view` to the document half on its thread.
     fn post_zoom_fill(&mut self, view: CompositeView, settled: bool) {
-        let before = self.page_posts();
-        self.zoom_fill.posted = self.page_task(move |page| {
+        let before = self.seq;
+        self.page_task(move |page| {
             let changed = page.update_zoom_tiles(&view, settled, true);
-            PageUpdate::ZoomFilled(changed.then(|| (page.content_generation, page.zoom_tiles.clone())))
+            PageUpdate::ZoomTiles(changed.then(|| (page.content_generation, page.zoom_tiles.clone())))
         });
-        // A fill changes no content: a render covered by the post before it covers this one.
-        let after = self.page_posts();
+        if self.seq == before {
+            return;
+        }
+        self.zoom_fill.asked = self.seq;
+        // A fill changes no content: a render covered by the command before it covers this one.
         if let Some(last) = self.render_post.as_mut().filter(|last| last.covers == before) {
-            last.covers = after;
+            last.covers = self.seq;
         }
     }
 
@@ -3232,10 +3269,12 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         if self.here().is_some() {
             return self.page_task_here(DocumentState::flush_autofocus).unwrap_or(false);
         }
-        if self.autofocus_posted || !self.facts.is_some_and(|facts| facts.autofocus_pending) {
+        if self.acked < self.autofocus_asked || !self.facts.is_some_and(|facts| facts.autofocus_pending) {
             return false;
         }
-        self.autofocus_posted = self.page_task(|page| PageUpdate::Autofocused(page.flush_autofocus()));
+        self.page_task(|page| PageUpdate::Autofocused(page.flush_autofocus()));
+        // a thread that refused it is gone: it is not posted again
+        self.autofocus_asked = self.seq.max(self.acked + 1);
         false
     }
 
@@ -3292,9 +3331,12 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 .unwrap_or(false)
                 .then_some(InputTaken::Document { changed: true });
         }
-        self.page_task(move |page| PageUpdate::Wheel {
-            wheel,
-            taken: turn(page),
+        self.page_task(move |page| {
+            if turn(page) {
+                PageUpdate::Changed(Repaint::Now)
+            } else {
+                PageUpdate::WheelNotTaken(wheel)
+            }
         })
         .then_some(InputTaken::Posted)
     }
@@ -3405,8 +3447,12 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let link = hover.link.clone();
         if self.here().is_none() {
             // on its thread: a repaint it asks for comes with the reply
-            self.page_task(move |page| PageUpdate::Hovered {
-                repaint: page.hover(hover),
+            self.page_task(move |page| {
+                if page.hover(hover) {
+                    PageUpdate::Changed(Repaint::Paced)
+                } else {
+                    PageUpdate::Nothing
+                }
             });
             return (false, url_changed, link);
         }
@@ -4051,24 +4097,22 @@ pub enum InputTaken {
     Posted,
 }
 
-/// A render posted to the document half on its thread, by the numbers of its posts
-/// (`PageThread::posts`).
+/// A render posted to the document half on its thread, by the numbers of the commands
+/// (`seq`). It is answered once a reply acks `seq`.
 #[derive(Clone, Copy)]
 struct RenderPost {
-    /// The render's own post.
-    id: u64,
-    /// The last post it covers: its own, or one after it that changes nothing a render draws
-    /// (a zoom tile fill).
+    /// The render's own command.
+    seq: u64,
+    /// The last command it covers: its own, or one after it that changes nothing a render
+    /// draws (a zoom tile fill).
     covers: u64,
-    /// Its reply is applied.
-    answered: bool,
 }
 
 /// Where the zoom tile fills posted to the document half on its thread stand.
 #[derive(Default)]
 struct ZoomFill {
-    /// One is posted and not answered yet.
-    posted: bool,
+    /// The `seq` of the last one posted: it is out until a reply acks it.
+    asked: u64,
     /// The view to fill for once it is.
     next: Option<(CompositeView, bool)>,
     /// One changed the tiles since the tab worker last asked.
@@ -5103,6 +5147,29 @@ mod tests {
             settle(&mut ctx).await;
 
             assert_eq!(ctx.scroll_xy(), (0.0, 200.0));
+        }
+
+        /// A scroll the document half answers late, after the renderer took the page back and
+        /// fell back to the document half again: that hand-over gave it where the tab stood,
+        /// which is newer than the answer.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_scroll_answered_after_falling_back_again_is_dropped() {
+            let mut ctx = internal(LINK);
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert!(ctx.local_fallback);
+
+            ctx.set_scroll(0.0, 900.0);
+            land(&mut ctx, PassKind::Media, remote_page(1000.0));
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            assert_eq!(ctx.scroll_xy(), (0.0, 400.0), "clamped to the renderer's page");
+            ctx.invalidate_render();
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.local_fallback, "fell back again");
+            settle(&mut ctx).await;
+
+            assert_eq!(ctx.scroll_xy(), (0.0, 400.0), "where the tab stood");
         }
 
         /// The same, with the tab scrolled away and back to where it stood when the renderer
@@ -9502,6 +9569,7 @@ mod tests {
             let there = page_scroll(&mut ctx).await;
             assert!(there.1 < 1800.0, "clamped there: {there:?}");
             assert_eq!(ctx.scroll_xy(), there, "the tab half took it");
+            assert!(!ctx.take_scroll_clamped(), "told once, as a scroll answered");
             assert!(ctx.take_page_notes().scroll_moved, "the tab worker is told");
         }
 
@@ -9534,6 +9602,90 @@ mod tests {
             settle(&mut ctx).await;
             assert_eq!(ctx.scroll_xy(), (0.0, 100.0));
             assert!(!ctx.take_page_notes().scroll_moved);
+        }
+
+        /// `context` with "word" 3000 times on a thread, laid out 300 px wide (tall) and
+        /// rendered, the render answered.
+        async fn narrow_words_on_thread() -> Ctx {
+            let words = "word ".repeat(3000);
+            let mut ctx = context(&words);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 600,
+            });
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+            ctx
+        }
+
+        fn screen_width(ctx: &mut Ctx, width: u32) {
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width,
+                height: 600,
+            });
+        }
+
+        /// A scroll of the tab while a render that shortens the page is out: the render's clamp
+        /// answers a command from before the scroll, and the scroll stays.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_scroll_during_a_render_wins_over_its_clamp() {
+            let mut ctx = narrow_words_on_thread().await;
+            ctx.set_scroll(0.0, 1800.0);
+            settle(&mut ctx).await;
+            assert_eq!(ctx.scroll_xy(), (0.0, 1800.0));
+            ctx.take_page_notes();
+
+            // wider, so shorter: its render pulls the document half's scroll back
+            screen_width(&mut ctx, 1600);
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 100.0);
+            settle(&mut ctx).await;
+
+            assert!(
+                ctx.page_height() - 600.0 < 1800.0,
+                "the render shortened it past the scroll: {}",
+                ctx.page_height()
+            );
+            assert_eq!(ctx.scroll_xy(), (0.0, 100.0));
+            assert!(!ctx.take_scroll_clamped(), "the render's clamp was not taken");
+            assert!(!ctx.take_page_notes().scroll_moved);
+            assert_eq!(
+                page_scroll(&mut ctx).await,
+                (0.0, 100.0),
+                "where the document half has it"
+            );
+        }
+
+        /// The tab took where the document half put a scroll; a render posted after that scroll
+        /// lays the page out shorter still and clamps again: the tab follows that too. Taking a
+        /// clamp is no command, so the answers after it still count.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_render_after_a_taken_clamp_still_clamps() {
+            let mut ctx = narrow_words_on_thread().await;
+            // wider, so shorter; its render is out
+            screen_width(&mut ctx, 1600);
+            ctx.rebuild_pipeline_cache_if_needed();
+            // allowed by the tall frame held, clamped there to the page that render makes
+            ctx.set_scroll(0.0, 1800.0);
+            // wider still, so shorter still; its render after the scroll
+            screen_width(&mut ctx, 3200);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+
+            let there = page_scroll(&mut ctx).await;
+            assert!(there.1 < 1800.0, "clamped there: {there:?}");
+            assert_eq!(ctx.scroll_xy(), there, "the tab half follows the last clamp");
+            assert!(
+                ctx.page_height() <= there.1 + 600.0 + 1.0,
+                "on the page: {}",
+                ctx.page_height()
+            );
         }
 
         /// A page left for another (its scroll reset) after a scroll the document half clamped
@@ -9589,17 +9741,17 @@ mod tests {
         async fn a_render_is_not_posted_behind_one_that_covers_it() {
             let (mut ctx, _thread) = on_thread(TALL);
             ctx.rebuild_pipeline_cache_if_needed();
-            let first = ctx.page_posts();
+            let first = ctx.page_seq();
             ctx.rebuild_pipeline_cache_if_needed();
-            assert_eq!(ctx.page_posts(), first, "one is out");
+            assert_eq!(ctx.page_seq(), first, "one is out");
             settle(&mut ctx).await;
             ctx.rebuild_pipeline_cache_if_needed();
-            assert_eq!(ctx.page_posts(), first, "it left nothing to do");
+            assert_eq!(ctx.page_seq(), first, "it left nothing to do");
 
             ctx.set_scroll(0.0, 100.0);
-            let scrolled = ctx.page_posts();
+            let scrolled = ctx.page_seq();
             ctx.rebuild_pipeline_cache_if_needed();
-            assert_eq!(ctx.page_posts(), scrolled + 1, "a render after what was posted since");
+            assert_eq!(ctx.page_seq(), scrolled + 1, "a render after what was posted since");
             settle(&mut ctx).await;
         }
 
@@ -9941,12 +10093,12 @@ mod tests {
                     draw(ctx);
                     settle(ctx).await;
                 }
-                let before = ctx.page_posts();
+                let before = ctx.page_seq();
                 for _ in 0..3 {
                     draw(ctx);
                     settle(ctx).await;
                 }
-                ctx.page_posts() - before
+                ctx.page_seq() - before
             }
 
             // in the order the tab worker's draw makes them, `apply_viewport` included
@@ -9999,15 +10151,15 @@ mod tests {
             let (mut ctx, _thread) = on_thread(TALL);
             ctx.rebuild_pipeline_cache_if_needed();
             settle(&mut ctx).await;
-            let posts = ctx.page_posts();
+            let posts = ctx.page_seq();
             ctx.set_viewport(screen);
-            assert_eq!(ctx.page_posts(), posts, "told already");
+            assert_eq!(ctx.page_seq(), posts, "told already");
 
             ctx.config_store
                 .set_transient("useragent.viewport.mobile", gosub_config::settings::Setting::Bool(true))
                 .expect("the setting is known");
             ctx.set_viewport(screen);
-            assert_eq!(ctx.page_posts(), posts + 1);
+            assert_eq!(ctx.page_seq(), posts + 1);
             settle(&mut ctx).await;
             assert_eq!(ctx.viewport().width, 980);
         }
@@ -10114,13 +10266,13 @@ mod tests {
             ctx.update_zoom_tiles(&ZOOMED, true);
             ctx.update_zoom_tiles(&panned, true);
             ctx.update_zoom_tiles(&further, true);
-            assert!(ctx.zoom_fill.posted);
+            assert!(ctx.zoom_fill_out());
             assert!(ctx.zoom_fill.next == Some((further, true)), "the last view waits");
             settle(&mut ctx).await;
-            assert!(ctx.zoom_fill.posted, "the last view, posted with the answer");
+            assert!(ctx.zoom_fill_out(), "the last view, posted with the answer");
             assert!(ctx.zoom_fill.next.is_none());
             settle(&mut ctx).await;
-            assert!(!ctx.zoom_fill.posted);
+            assert!(!ctx.zoom_fill_out());
             assert!(ctx.update_zoom_tiles(&further, true));
             assert!(sharp(&ctx.placed_gpu_tiles(&further)) > 0);
             assert_eq!(

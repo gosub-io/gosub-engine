@@ -3721,11 +3721,33 @@ mod on_thread {
         move_to_thread(&mut ctx);
 
         assert!(!ctx.flush_autofocus());
-        let posts = ctx.page_posts();
+        let posts = ctx.page_seq();
         assert!(!ctx.flush_autofocus());
-        assert_eq!(ctx.page_posts(), posts, "one out");
+        assert_eq!(ctx.page_seq(), posts, "one out");
         settle(&mut ctx).await;
         assert!(ctx.take_page_notes().focus_moved);
+    }
+
+    /// A flush out for a document that is replaced does not hold up the next one's: it is
+    /// flushed on its own thread, and its focus comes back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn autofocus_of_the_next_document_is_flushed_while_the_last_ones_is_out() {
+        let mut ctx = page(r#"<input id="a" autofocus>"#);
+        move_to_thread(&mut ctx);
+        assert!(!ctx.flush_autofocus());
+        assert!(ctx.page_replies_due(), "out, not answered");
+
+        let next = page(r#"<input id="b" autofocus>"#);
+        let node = by_id(&next, "b");
+        ctx.set_document(Arc::clone(next.page().document().expect("parsed")), None);
+        ctx.rebuild_pipeline_cache_if_needed();
+        move_to_thread(&mut ctx);
+        let before = ctx.page_seq();
+        assert!(!ctx.flush_autofocus());
+        assert_eq!(ctx.page_seq(), before + 1, "posted");
+        settle(&mut ctx).await;
+        assert!(ctx.take_page_notes().focus_moved);
+        assert_eq!(ctx.focused_node(), Some(node));
     }
 
     /// A hover repaint answered while a textarea is resized is drawn at the tick, as the moves
