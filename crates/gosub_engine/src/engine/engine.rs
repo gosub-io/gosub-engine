@@ -136,6 +136,8 @@ pub struct EngineContext {
     /// whose local store lives there.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     pub storage_services: Arc<Mutex<StorageServices>>,
+    /// The DNS fallback question (`dns.remote.fallback = ask`), one for the engine.
+    pub(crate) dns_fallback: Arc<crate::net::dns_fallback::DnsFallbackPrompt>,
 }
 
 /// Storage service per directory, with how many open zones use it.
@@ -166,6 +168,7 @@ impl Default for EngineContext {
             net_vault_link: Arc::new(Mutex::new(None)),
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             storage_services: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            dns_fallback: Arc::default(),
         }
     }
 }
@@ -232,6 +235,7 @@ impl<C: RenderConfiguration> GosubEngine<C> {
                 net_vault_link: Arc::new(Mutex::new(None)),
                 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
                 storage_services: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                dns_fallback: Arc::default(),
             }),
             render_backend: backend,
             compositor,
@@ -612,6 +616,41 @@ impl<C: RenderConfiguration> GosubEngine<C> {
     #[cfg(feature = "process-isolation")]
     pub async fn net_process_pid(&self) -> Option<u32> {
         self.io_handle.as_ref()?.net_pid().await
+    }
+
+    /// Drop the cached DNS answers, in this process and in the network process, so the next
+    /// lookup of every name asks again. Nothing to do before `start()`.
+    pub async fn clear_dns_cache(&self) {
+        if let Some(io) = &self.io_handle {
+            io.clear_dns_cache().await;
+        }
+    }
+
+    /// Whether this embedder answers the DNS fallback question
+    /// ([`EngineEvent::DnsFallbackAsked`](crate::events::EngineEvent::DnsFallbackAsked)). Off at
+    /// first: with `dns.remote.fallback = ask` and no one to answer, lookups fail while the DoH
+    /// or DoT server cannot be used, as with `off`. Returns once the resolvers know.
+    pub async fn set_dns_fallback_prompt(&self, enabled: bool) {
+        self.context.dns_fallback.set_enabled(enabled);
+        if let Some(io) = &self.io_handle {
+            io.dns_prompt_changed().await;
+        }
+    }
+
+    /// The answer to the DNS fallback question with `token`
+    /// ([`EngineEvent::DnsFallbackAsked`](crate::events::EngineEvent::DnsFallbackAsked)). An
+    /// allow is in force when this returns, and starts each navigation that failed waiting for
+    /// it again; for `ThisName`, those that failed on its host. A failed form submission is
+    /// not sent again. For a question that is no longer out it does nothing.
+    pub fn answer_dns_fallback(&self, token: u64, answer: crate::net::dns_fallback::DnsFallbackAnswer) {
+        self.context.dns_fallback.answer(token, answer, &self.context.event_tx);
+    }
+
+    /// The DNS fallback question out, as the last
+    /// [`EngineEvent::DnsFallbackAsked`](crate::events::EngineEvent::DnsFallbackAsked) told it,
+    /// for an embedder that missed the event.
+    pub fn dns_fallback_question(&self) -> Option<crate::net::dns_fallback::DnsFallbackQuestion> {
+        self.context.dns_fallback.question(&self.context.event_tx)
     }
 
     /// The cookie vault, when one runs (tools and tests).
@@ -1058,6 +1097,11 @@ impl<C: RenderConfiguration> GosubEngine<C> {
 
         let zone_id = zone.id;
         self.zones.insert(zone.id, zone.sink.clone());
+        // Through the queue its fetches take, so the first of them already finds it.
+        let _ = zone.context.io_tx.send(crate::engine::events::IoCommand::RegisterZone {
+            zone_id,
+            dns_cache: zone.context.services.dns_cache,
+        });
         if let Some(store) = cookie_store {
             self.cookie_stores.insert(zone_id, store);
         }
@@ -1185,6 +1229,13 @@ impl<C: RenderConfiguration> ZoneBuilder<'_, C> {
         self
     }
 
+    /// Whether the zone's lookups are kept in the engine's DNS cache. `Shared` (the default)
+    /// keeps them; `Off` keeps nothing, as a private profile would.
+    pub fn dns_cache(mut self, dns_cache: crate::zone::DnsCache) -> Self {
+        self.services.dns_cache = dns_cache;
+        self
+    }
+
     /// Where the zone keeps the certificates it trusted on first use (`gemini://`). The
     /// default keeps them in memory for the zone's life, so every run trusts anew; pass a
     /// persistent store for a profile. Never share one between a private zone and others.
@@ -1236,7 +1287,62 @@ mod tests {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: crate::zone::DnsCache::Shared,
         }
+    }
+
+    /// A tab closed while its failed navigation waits for the DNS fallback answer leaves nothing
+    /// behind, whether it closes alone or with its zone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closed_tab_no_longer_waits_for_the_dns_fallback() {
+        use crate::net::dns_fallback::{DnsFallbackAnswer, DnsFallbackReason, Reply};
+
+        struct Waits;
+        impl Reply for Waits {
+            fn wanted(&self) -> bool {
+                true
+            }
+            fn answer(self: Box<Self>, _: DnsFallbackAnswer) {}
+        }
+
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        let _ = engine
+            .settings()
+            .set_transient("security.network_process", gosub_config::settings::Setting::Bool(false));
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let context = Arc::clone(&engine.context);
+        let prompt = &context.dns_fallback;
+        prompt.set_enabled(true);
+        let question = gosub_dns::FallbackQuestion {
+            server: "dns.test".into(),
+            host: "a.test".into(),
+            reason: DnsFallbackReason::Unreachable,
+            proxy: false,
+        };
+        assert!(prompt.ask(question, Box::new(Waits), &context.event_tx).is_ok());
+        prompt.note_pending("a.test");
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let error = format!(
+            "host a.test did not resolve: {}",
+            gosub_dns::ResolveError::FallbackPending
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut tabs = Vec::new();
+        for _ in 0..2 {
+            let tab = zone.tab_builder().create().await.expect("tab");
+            assert!(prompt.note_failed(tab.tab_id, &error, tx.downgrade()));
+            tabs.push(tab);
+        }
+        assert_eq!(prompt.waiting_tabs(), 2);
+        assert!(zone.close_tab(tabs[0].tab_id).await);
+        assert_eq!(prompt.waiting_tabs(), 1);
+        engine.close_zone(zone).await;
+        assert_eq!(prompt.waiting_tabs(), 0);
+        let _ = engine.shutdown().await;
     }
 
     /// A shared bus would drop the oldest event - possibly `TabCrashed` - once more than

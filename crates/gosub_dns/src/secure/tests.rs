@@ -1,0 +1,228 @@
+mod ask;
+mod outage;
+
+use super::*;
+use crate::cache::{Cache, CacheRules};
+use crate::test_server::{certificates, closed_port, issue, serve_doh, server_config};
+use crate::testing::{ips, padded, response_to, Fake};
+use hickory_resolver::proto::op::{Message, ResponseCode};
+use hickory_resolver::proto::rr::rdata::{A, AAAA};
+use hickory_resolver::proto::rr::{RData, Record, RecordType};
+use rcgen::KeyPair;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::AtomicBool;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// What a test server does with a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Behaviour {
+    Answer,
+    /// Takes the query and never answers.
+    Silent,
+    /// DoH only: 503 with a long body.
+    Unavailable,
+}
+
+/// A query a test server got.
+#[derive(Debug, Clone)]
+struct Asked {
+    name: String,
+    /// The size of the DNS message, without the DoT length or the HTTP framing.
+    size: usize,
+    /// It carries the EDNS padding option.
+    padded: bool,
+}
+
+/// A DoH or DoT server on loopback.
+struct TestServer {
+    port: u16,
+    /// The CA that signed its certificate, to trust.
+    ca: Vec<u8>,
+    /// The queries it got.
+    asked: Arc<Mutex<Vec<Asked>>>,
+    behaviour: Arc<Mutex<Behaviour>>,
+}
+
+impl TestServer {
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().iter().map(|asked| asked.name.clone()).collect()
+    }
+
+    fn set(&self, behaviour: Behaviour) {
+        *self.behaviour.lock() = behaviour;
+    }
+}
+
+async fn serve(doh: bool, names: &[&str], behaviour: Behaviour) -> TestServer {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    serve_on(listener, doh, names, behaviour)
+}
+
+fn serve_on(listener: TcpListener, doh: bool, names: &[&str], behaviour: Behaviour) -> TestServer {
+    let (ca, config) = certificates(names, doh);
+    let server = TestServer {
+        port: listener.local_addr().unwrap().port(),
+        ca,
+        asked: Arc::default(),
+        behaviour: Arc::new(Mutex::new(behaviour)),
+    };
+    let asked = Arc::clone(&server.asked);
+    let behaviour = Arc::clone(&server.behaviour);
+    if doh {
+        tokio::spawn(serve_doh(listener, config, move |query| {
+            let reply = reply(query, &asked)?;
+            match *behaviour.lock() {
+                Behaviour::Silent => None,
+                Behaviour::Answer => Some((200, reply)),
+                Behaviour::Unavailable => Some((503, "x".repeat(300).into_bytes())),
+            }
+        }));
+        return server;
+    }
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let asked = Arc::clone(&asked);
+            let behaviour = Arc::clone(&behaviour);
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else { return };
+                serve_dot(tls, asked, behaviour).await;
+            });
+        }
+    });
+    server
+}
+
+async fn serve_dot(
+    tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    asked: Arc<Mutex<Vec<Asked>>>,
+    behaviour: Arc<Mutex<Behaviour>>,
+) {
+    // Each query on its own: hickory sends the next before the last is answered.
+    let (mut reader, writer) = tokio::io::split(tls);
+    let writer = Arc::new(tokio::sync::Mutex::new(writer));
+    loop {
+        let Ok(len) = reader.read_u16().await else { return };
+        let mut query = vec![0; usize::from(len)];
+        if reader.read_exact(&mut query).await.is_err() {
+            return;
+        }
+        let silent = *behaviour.lock() == Behaviour::Silent;
+        let Some(reply) = reply(&query, &asked).filter(|_| !silent) else {
+            continue;
+        };
+        let writer = Arc::clone(&writer);
+        tokio::spawn(async move {
+            let mut writer = writer.lock().await;
+            let len = u16::try_from(reply.len()).unwrap();
+            let _ = writer.write_u16(len).await;
+            let _ = writer.write_all(&reply).await;
+        });
+    }
+}
+
+/// The test server's answer to `query`, by the name asked; `None` is no answer at all.
+fn reply(query: &[u8], asked: &Mutex<Vec<Asked>>) -> Option<Vec<u8>> {
+    let size = query.len();
+    let request = Message::from_vec(query).ok()?;
+    let query = request.queries.first()?.clone();
+    let name = query.name().to_ascii();
+    let name = name.trim_end_matches('.').to_string();
+    let padded = padded(&request);
+    let times = {
+        let mut asked = asked.lock();
+        asked.push(Asked {
+            name: name.clone(),
+            size,
+            padded,
+        });
+        asked.iter().filter(|asked| asked.name == name).count()
+    };
+    let mut response = response_to(&request, &query);
+    let kind = query.query_type();
+    match (name.as_str(), kind) {
+        (slow, _) if slow.starts_with("slow") => return None,
+        // One address each, and no answer for the other family.
+        ("v4.test", RecordType::AAAA) | ("v6.test", RecordType::A) => return None,
+        ("v4.test" | "v6.test", _) => {
+            let data = match kind {
+                RecordType::A => RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
+                _ => RData::AAAA(AAAA(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))),
+            };
+            response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
+        }
+        // One family not answered, the other a SERVFAIL (mixed) or no records (half).
+        ("mixed.test" | "half.test", RecordType::AAAA) | ("mixed2.test", RecordType::A) => return None,
+        ("mixed.test" | "mixed2.test", _) => response.metadata.response_code = ResponseCode::ServFail,
+        // Exists, without addresses.
+        ("half.test" | "empty.test", _) => {}
+        // No DNS message.
+        ("garbage.test", _) => return Some(vec![1, 2, 3]),
+        // A SERVFAIL the first time (both queries), then no answer.
+        ("once.test", _) if times > 2 => return None,
+        ("once.test", _) => response.metadata.response_code = ResponseCode::ServFail,
+        // An IPv4 and an IPv6 address.
+        ("a.test", _) => {
+            let data = match query.query_type() {
+                RecordType::A => RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
+                RecordType::AAAA => RData::AAAA(AAAA(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))),
+                _ => return response.to_vec().ok(),
+            };
+            response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
+        }
+        // An IPv4 address, whatever was asked.
+        ("wrong.test", _) => {
+            let data = RData::A(A(Ipv4Addr::new(192, 0, 2, 1)));
+            response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
+        }
+        ("fail.test", _) => response.metadata.response_code = ResponseCode::ServFail,
+        // Only an alias, to a.test and slow.test.
+        (alias @ ("alias.test" | "toslow.test"), _) => {
+            let target = if alias == "alias.test" { "a.test." } else { "slow.test." };
+            let target = hickory_resolver::proto::rr::Name::from_ascii(target).unwrap();
+            let data = RData::CNAME(hickory_resolver::proto::rr::rdata::CNAME(target));
+            response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
+        }
+        // nx.test and any other name do not exist.
+        _ => response.metadata.response_code = ResponseCode::NXDomain,
+    }
+    response.to_vec().ok()
+}
+
+const SYSTEM_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+
+/// The settings for `server`, trusting its CA, with a short timeout and no retries.
+fn remote(port: u16, ca: &[u8], doh: bool, bootstrap: &[IpAddr], fallback: Fallback) -> Remote {
+    Remote {
+        timeout: Duration::from_millis(500),
+        retries: 0,
+        server: Some(Server {
+            name: "dns.test".to_string(),
+            port,
+            path: doh.then(|| "/dns-query".to_string()),
+            bootstrap: bootstrap.to_vec(),
+            fallback,
+        }),
+        test_roots: vec![ca.to_vec()],
+        ..Remote::default()
+    }
+}
+
+const LOOPBACK: &[IpAddr] = &[IpAddr::V4(Ipv4Addr::LOCALHOST)];
+
+/// Both loopback addresses, for a server on each (`both_loopbacks`).
+const BOTH_LOOPBACKS: &[IpAddr] = &[IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
+
+/// `remote` with a fake system resolver behind it, and no probe until `probe_every`.
+fn secure(remote: &Remote, doh: bool, probe_every: Duration) -> (Secure, Arc<Fake>) {
+    secure_over(remote, doh, Fake::new(SYSTEM_IP), probe_every)
+}
+
+/// [`secure`], with `bootstrap` looking the server's name up.
+fn secure_over(remote: &Remote, doh: bool, bootstrap: Arc<dyn Resolver>, probe_every: Duration) -> (Secure, Arc<Fake>) {
+    let fallback = Fake::new(SYSTEM_IP);
+    let secure = Secure::with(remote, doh, fallback.clone(), bootstrap, probe_every, None, false).unwrap();
+    (secure, fallback)
+}

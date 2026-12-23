@@ -15,6 +15,7 @@ gosub-sonar = { version = "0.19.0", features = ["socks"] }
 sys-locale = "0.3"
 gosub_shared = { version = "0.1.1", path = "../gosub_shared" }
 gosub_config = { version = "0.1.1", path = "../gosub_config" }
+gosub_dns = { version = "0.1.0", path = "../gosub_dns" }
 gosub_html5 = { version = "0.1.1", path = "../gosub_html5" }
 gosub_css3 = { version = "0.1.2", path = "../gosub_css3" }
 gosub_interface = { version = "0.1.2", path = "../gosub_interface" }
@@ -83,6 +84,9 @@ brotli-decompressor = "6"
 flate2 = "1"
 # Download bodies are spooled to a temp file while the embedder decides (see net::router).
 tempfile = { workspace = true }
+# Watches /etc/resolv.conf and the hosts file, so a VPN or a new network applies without a
+# restart (see net::dns_watch).
+notify = { workspace = true }
 
 # Exercises the isolated components from a binary that dispatches child roles the
 # way an embedder must; `tests/process_isolation.rs` runs it. Pointless without
@@ -98,14 +102,20 @@ time = { version = "0.3.41", features = ["wasm-bindgen"] }
 [[bin]]
 name = "isolation-harness"
 path = "src/bin/isolation-harness.rs"
-required-features = ["process-isolation"]
+required-features = ["process-isolation", "testing"]
 
 [dev-dependencies]
+testing_logger = "0.1.1"
 # Builds small Brotli bombs for the web-font size-cap tests.
 brotli = "9"
+# Turns `testing` on for the tests and the isolation harness they run.
+gosub_engine = { path = ".", default-features = false, features = ["testing"] }
 
 [features]
 default = ["sqlite_cookie_store", "process-isolation", "gopher", "finger", "gemini"]
+# gosub_dns's test API, for the tests and the isolation harness. The self dev-dependency
+# above turns it on in the workspace's tests.
+testing = ["gosub_dns/testing"]
 sqlite_cookie_store = ["r2d2", "rusqlite"]
 sqlite_places = ["r2d2", "rusqlite"]
 sqlite_known_hosts = ["r2d2", "rusqlite"]

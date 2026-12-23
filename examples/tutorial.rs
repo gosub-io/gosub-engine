@@ -12,7 +12,6 @@
 
 use gosub_engine::{
     events::{EngineEvent, NavigationEvent, TabCommand},
-    storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService},
     zone::ZoneServices,
     DefaultRenderConfig, EngineConfig, EngineError, GosubEngine,
 };
@@ -54,16 +53,7 @@ async fn run() -> Result<(), EngineError> {
     // A Zone is an isolated browsing profile: it owns cookies, local/session
     // storage, and a set of tabs. Think of it like a browser profile or a
     // private window. Multiple zones can coexist within one engine instance.
-    let services = ZoneServices {
-        storage: Arc::new(StorageService::new(
-            Arc::new(InMemoryLocalStore::new()),
-            Arc::new(InMemorySessionStore::new()),
-        )),
-        cookie_store: None,
-        cookie_jar: None,
-        partition_policy: PartitionPolicy::None,
-        places: None,
-    };
+    let services = ZoneServices::default();
     let mut zone = engine.zone_builder().services(services).create()?;
 
     // ── Step 3: Open a tab ───────────────────────────────────────────────────────

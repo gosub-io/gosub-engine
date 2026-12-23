@@ -13,7 +13,7 @@
 extern "C" {}
 
 use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
-use gosub_engine::storage::{InMemorySessionStore, PartitionPolicy, SqliteLocalStore, StorageService};
+use gosub_engine::storage::{InMemorySessionStore, SqliteLocalStore, StorageService};
 use gosub_engine::tab::TabId;
 use gosub_engine::zone::{ZoneConfig, ZoneId, ZoneServices};
 use gosub_engine::DefaultRenderConfig;
@@ -120,10 +120,7 @@ fn main() {
                 Arc::new(SqliteLocalStore::new(":memory:").expect("local store")),
                 Arc::new(InMemorySessionStore::new()),
             )),
-            cookie_store: None,
-            cookie_jar: None,
-            partition_policy: PartitionPolicy::None,
-            places: None,
+            ..ZoneServices::default()
         };
 
         let zone = Rc::new(RefCell::new(

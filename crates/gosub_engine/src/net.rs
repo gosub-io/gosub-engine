@@ -62,10 +62,17 @@
 mod data_url;
 mod decision;
 pub mod detail;
+pub(crate) mod dns_chains;
+pub(crate) mod dns_config;
+pub mod dns_fallback;
+pub(crate) mod dns_watch;
 pub(crate) mod emitter;
 pub use data_url::decode as decode_data_url;
 pub mod brokered_loader;
 pub mod events;
+/// A resolver for tests that says what it was asked.
+#[cfg(test)]
+pub(crate) mod fake_dns;
 mod fetcher;
 mod file_loader;
 #[cfg(feature = "finger")]

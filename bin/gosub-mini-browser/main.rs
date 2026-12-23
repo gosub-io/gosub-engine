@@ -12,7 +12,7 @@ use gosub_engine::cookies::SqliteCookieStore;
 use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
 use gosub_engine::storage::{InMemorySessionStore, PartitionPolicy, SqliteLocalStore, StorageService};
 use gosub_engine::tab::TabId;
-use gosub_engine::zone::{ZoneConfig, ZoneId, ZoneServices};
+use gosub_engine::zone::{DnsCache, ZoneConfig, ZoneId, ZoneServices};
 use gosub_engine::DefaultRenderConfig;
 use gosub_engine::GosubEngine;
 use gosub_render_pipeline::render::backend::{
@@ -137,6 +137,7 @@ fn main() {
             places: None,
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
+            dns_cache: DnsCache::Shared,
         };
 
         let zone = Rc::new(RefCell::new(

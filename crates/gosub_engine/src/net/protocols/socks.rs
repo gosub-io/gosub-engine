@@ -27,7 +27,7 @@ use crate::net::ssrf::parse_ip_literal;
 use cow_utils::CowUtils;
 use percent_encoding::percent_decode_str;
 use std::io::{Error, ErrorKind};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::LazyLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -299,9 +299,10 @@ fn in_net(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
 }
 
 /// A connection to `host` on `port` through `proxy`, ready for the protocol's first byte. The
-/// proxy gets `host` as it is, a name or an address, and resolves a name itself. No deadline
-/// of its own: the caller's connect timeout covers the handshake.
-pub async fn connect(proxy: &Proxy, host: &str, port: u16) -> std::io::Result<TcpStream> {
+/// proxy gets `host` as it is, a name or an address, and resolves a name itself. `at` is where
+/// the proxy is: its own host, resolved by the caller through the engine's resolver, tried in
+/// order. No deadline of its own: the caller's connect timeout covers the handshake.
+pub async fn connect(proxy: &Proxy, at: &[SocketAddr], host: &str, port: u16) -> std::io::Result<TcpStream> {
     let target = match parse_ip_literal(host) {
         Some(ip) => Target::Ip(ip),
         None => Target::Name(host),
@@ -312,12 +313,23 @@ pub async fn connect(proxy: &Proxy, host: &str, port: u16) -> std::io::Result<Tc
             format!("SOCKS4 proxy {proxy} cannot reach the IPv6 address {target}"),
         ));
     }
-    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
+    let mut stream = reach_proxy(proxy, at).await?;
     match proxy.version {
         Version::Socks5 => socks5(&mut stream, proxy, &target, port).await?,
         Version::Socks4a => socks4a(&mut stream, proxy, &target, port).await?,
     }
     Ok(stream)
+}
+
+/// A connection to the first of `at` that answers.
+async fn reach_proxy(proxy: &Proxy, at: &[SocketAddr]) -> std::io::Result<TcpStream> {
+    if at.is_empty() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("the proxy {proxy} has no address"),
+        ));
+    }
+    super::socket::connect_first(at).await
 }
 
 /// Where the proxy is asked to connect: an address, sent in its canonical form whatever the
@@ -523,6 +535,7 @@ pub(crate) mod testing {
                 _ => return None,
             };
             if let Some(relay) = relay_to {
+                #[allow(clippy::disallowed_methods)] // the test relay connects to an address
                 let mut upstream = TcpStream::connect(("127.0.0.1", relay)).await.unwrap();
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             }
@@ -638,7 +651,13 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{proxy, Asked, Behaviour};
     use super::*;
+    use gosub_dns::test_server::closed_port;
     use std::collections::HashMap;
+
+    /// Where a test proxy is: its host is always an address.
+    fn at(proxy: &Proxy) -> Vec<SocketAddr> {
+        vec![SocketAddr::new(parse_ip_literal(&proxy.host).unwrap(), proxy.port)]
+    }
 
     fn env(vars: &[(&str, &str)]) -> Proxies {
         let vars: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
@@ -765,11 +784,32 @@ mod tests {
         assert!(!bypassed("", "example.org", 70));
     }
 
+    /// The proxy's addresses are tried in order: a proxy named `localhost` that listens on
+    /// 127.0.0.1 only is reached after `::1` refuses.
+    #[tokio::test]
+    async fn the_next_address_of_the_proxy_is_tried_when_one_refuses() {
+        let server = echo_server(b"second").await;
+        let (port, _) = proxy(Behaviour::Open, Some(server)).await;
+        let (_closed, closed) = closed_port().unwrap();
+        let closed = SocketAddr::from((Ipv4Addr::LOCALHOST, closed));
+        let mut stream = connect(&socks(port), &[closed, at(&socks(port))[0]], "gopher.invalid", 70)
+            .await
+            .unwrap();
+        stream.write_all(b"\r\n").await.unwrap();
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, b"second");
+        let err = connect(&socks(port), &[], "gopher.invalid", 70).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
     #[tokio::test]
     async fn socks5_without_credentials_connects_and_relays() {
         let server = echo_server(b"hello").await;
         let (port, asked) = proxy(Behaviour::Open, Some(server)).await;
-        let mut stream = connect(&socks(port), "gopher.invalid", 70).await.unwrap();
+        let mut stream = connect(&socks(port), &at(&socks(port)), "gopher.invalid", 70)
+            .await
+            .unwrap();
         stream.write_all(b"\r\n").await.unwrap();
         let mut body = Vec::new();
         stream.read_to_end(&mut body).await.unwrap();
@@ -796,7 +836,7 @@ mod tests {
         let p = Proxy::parse(&format!("socks5h://user:pass@127.0.0.1:{port}"))
             .unwrap()
             .unwrap();
-        connect(&p, "gopher.invalid", 70).await.unwrap();
+        connect(&p, &at(&p), "gopher.invalid", 70).await.unwrap();
         let asked = asked.await.unwrap().unwrap();
         assert_eq!(asked.username.as_deref(), Some("user"));
         assert_eq!(asked.password.as_deref(), Some("pass"));
@@ -808,24 +848,30 @@ mod tests {
         let p = Proxy::parse(&format!("socks5h://user:wrong@127.0.0.1:{port}"))
             .unwrap()
             .unwrap();
-        let err = connect(&p, "gopher.invalid", 70).await.unwrap_err();
+        let err = connect(&p, &at(&p), "gopher.invalid", 70).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
         assert!(err.to_string().contains("username and password"), "{err}");
 
         let (port, _) = proxy(Behaviour::Credentials, None).await;
-        let err = connect(&socks(port), "gopher.invalid", 70).await.unwrap_err();
+        let err = connect(&socks(port), &at(&socks(port)), "gopher.invalid", 70)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("wants credentials"), "{err}");
     }
 
     #[tokio::test]
     async fn socks5_sends_an_address_in_its_canonical_form() {
         let (port, asked) = proxy(Behaviour::Open, None).await;
-        connect(&socks(port), "0x5db8d70e", 70).await.unwrap();
+        connect(&socks(port), &at(&socks(port)), "0x5db8d70e", 70)
+            .await
+            .unwrap();
         let asked = asked.await.unwrap().unwrap();
         assert_eq!((asked.kind, asked.host.as_str()), (1, "93.184.215.14"));
 
         let (port, asked) = proxy(Behaviour::Open, None).await;
-        connect(&socks(port), "2001:db8::1", 70).await.unwrap();
+        connect(&socks(port), &at(&socks(port)), "2001:db8::1", 70)
+            .await
+            .unwrap();
         let asked = asked.await.unwrap().unwrap();
         assert_eq!((asked.kind, asked.host.as_str()), (4, "2001:db8::1"));
     }
@@ -833,7 +879,9 @@ mod tests {
     #[tokio::test]
     async fn a_refused_connect_is_a_clean_error_naming_the_proxy() {
         let (port, _) = proxy(Behaviour::Refuse, None).await;
-        let err = connect(&socks(port), "gopher.invalid", 70).await.unwrap_err();
+        let err = connect(&socks(port), &at(&socks(port)), "gopher.invalid", 70)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
         let message = err.to_string();
         assert!(message.contains(&format!("127.0.0.1:{port}")), "{message}");
@@ -841,7 +889,7 @@ mod tests {
 
         let (port, _) = proxy(Behaviour::Refuse, None).await;
         let p = Proxy::parse(&format!("socks4a://127.0.0.1:{port}")).unwrap().unwrap();
-        let err = connect(&p, "gopher.invalid", 70).await.unwrap_err();
+        let err = connect(&p, &at(&p), "gopher.invalid", 70).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
     }
 
@@ -852,7 +900,7 @@ mod tests {
         let p = Proxy::parse(&format!("socks4://user@127.0.0.1:{port}"))
             .unwrap()
             .unwrap();
-        let mut stream = connect(&p, "gopher.invalid", 7070).await.unwrap();
+        let mut stream = connect(&p, &at(&p), "gopher.invalid", 7070).await.unwrap();
         stream.write_all(b"\r\n").await.unwrap();
         let mut body = Vec::new();
         stream.read_to_end(&mut body).await.unwrap();
@@ -875,11 +923,11 @@ mod tests {
     async fn socks4a_sends_an_ipv4_address_as_is_and_refuses_ipv6() {
         let (port, asked) = proxy(Behaviour::Open, None).await;
         let p = Proxy::parse(&format!("socks4a://127.0.0.1:{port}")).unwrap().unwrap();
-        connect(&p, "93.184.215.14", 70).await.unwrap();
+        connect(&p, &at(&p), "93.184.215.14", 70).await.unwrap();
         let asked = asked.await.unwrap().unwrap();
         assert_eq!((asked.kind, asked.host.as_str()), (1, "93.184.215.14"));
 
-        let err = connect(&p, "2001:db8::1", 70).await.unwrap_err();
+        let err = connect(&p, &at(&p), "2001:db8::1", 70).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 }

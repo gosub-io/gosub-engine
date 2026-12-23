@@ -6,14 +6,14 @@
       "label": "DNS cache size",
       "values": "0-1000000",
       "default": "u:1000",
-      "description": "This setting defines the maximum number of entries that may be stored in the DNS cache before the oldest entry is evicted."
+      "description": "The most names the DNS cache keeps; past it, the name stored first goes. 0 keeps nothing. The cache works the same in every mode. In system mode the operating system may keep lookups in a cache of its own."
     },
     {
       "key": "cache.ttl.override.enabled",
       "type": "b",
       "label": "Override DNS TTL",
       "default": "b:false",
-      "description": "When enabled, the TTL of each entry will be overridden with the value defined in resolve.ttl.override."
+      "description": "When enabled, every answer is kept in the DNS cache for dns.cache.ttl.override.seconds instead of its own TTL, in every mode. Without it an answer is kept for its TTL, or 60 seconds when the mode gives none (system mode). A name that does not exist or has no addresses is kept 30 seconds either way; an answer that has expired when it comes in (a TTL of 0, or one address family failed) is not kept."
     },
     {
       "key": "cache.ttl.override.seconds",
@@ -22,50 +22,105 @@
       "unit": "s",
       "values": "0-86400",
       "default": "u:0",
-      "description": "Number of seconds to override the TTL with. When set to 0, the TTL will expire directly"
+      "description": "How long every answer is kept in the DNS cache when dns.cache.ttl.override.enabled is on. 0 keeps no answer; a name that does not exist or has no addresses is still kept 30 seconds, and an answer that has expired when it comes in is not kept at all."
     },
     {
       "key": "local.enabled",
       "type": "b",
       "label": "Local DNS table",
       "default": "b:true",
-      "description": "This setting enables the local DNS override table. When enabled, Gosub will return any IP address that is defined in the local DNS override table."
+      "description": "Answer the names in the local DNS table from the table, before any resolver and in every mode. Off, the table is kept but not used."
     },
     {
       "key": "local.table",
       "type": "m",
       "label": "Local DNS entries",
       "default": "m:",
-      "description": "This setting defines the local DNS override table."
+      "description": "Names pointed at fixed addresses, one name=address per entry; repeat the name for more addresses (a.test=127.0.0.1, a.test=::1). name= blocks the name. *.example.test covers the names under example.test, not example.test itself. An entry replaces the resolver's answer. Entries for localhost or an IP address, with a port, or for 0.0.0.0 or :: are left out, as is everything past 100000 entries. A proxy that resolves names itself does not see this table."
     },
     {
-      "key": "remote.doh.enabled",
-      "type": "b",
-      "label": "DNS over HTTPS",
-      "default": "b:false",
-      "description": "This setting enabled DNS over HTTPS. A secure way of communicating with DNS servers."
+      "key": "mode",
+      "type": "s",
+      "label": "DNS resolver",
+      "values": "system,nameservers,doh,dot",
+      "default": "s:system",
+      "description": "Where host names are looked up that the local DNS table does not answer; the table is asked first in every mode. Each mode reads only its own settings: system reads none of the remote ones.",
+      "choices": {
+        "system": {
+          "label": "System",
+          "description": "The operating system's resolver, as other programs on this machine use it: mDNS names and a VPN's own DNS work. The remote settings are not used."
+        },
+        "nameservers": {
+          "label": "Name servers",
+          "description": "The servers in Name servers, asked directly over UDP, with TCP for long answers. They are taken as equals: their order does not count, two are asked at once and the first answer is used, so list only servers that give the same answers. This skips the system's name services, so mDNS .local names and a VPN's own DNS may stop working. The queries are not encrypted."
+        },
+        "doh": {
+          "label": "DNS over HTTPS",
+          "description": "The server in DoH URL, asked over HTTPS: the network sees that a DNS server is asked, not which names. The server sees every name. This skips the system's name services, so mDNS .local names and a VPN's own DNS may stop working. The queries do not go through a proxy yet."
+        },
+        "dot": {
+          "label": "DNS over TLS",
+          "description": "The server in DoT server, asked over TLS on port 853: the network sees that a DNS server is asked, not which names. The server sees every name. Port 853 is blocked on some networks, where DNS over HTTPS still works. This skips the system's name services, so mDNS .local names and a VPN's own DNS may stop working. The queries do not go through a proxy yet."
+        }
+      }
     },
     {
-      "key": "remote.dot.enabled",
-      "type": "b",
-      "label": "DNS over TLS",
-      "default": "b:false",
-      "description": "This setting enabled DNS over TLS. A secure way of communicating with DNS servers."
+      "key": "remote.bootstrap",
+      "type": "m",
+      "label": "DNS server addresses",
+      "default": "m:",
+      "description": "IP addresses of the DoH or DoT server (192.0.2.1, 2001:db8::1), so its name does not have to be looked up first. Empty means the server's name is looked up with the system's resolver when it is first needed, which tells the network which DNS server is used. The certificate is checked against the server's name, never against these addresses. doh and dot modes only."
+    },
+    {
+      "key": "remote.doh.url",
+      "type": "s",
+      "label": "DoH URL",
+      "default": "s:",
+      "description": "The https URL of the DNS over HTTPS server (https://dns.example/dns-query): its name, an optional port and the path. With a port other than 443 the request names the server without the port, which some servers refuse. Give the server by name, not as an IPv6 address, and its addresses in DNS server addresses. Gosub picks no server: the one chosen here sees every name looked up. doh mode only."
+    },
+    {
+      "key": "remote.dot.server",
+      "type": "s",
+      "label": "DoT server",
+      "default": "s:",
+      "description": "The name of the DNS over TLS server (dns.example), asked on port 853; an IP address works if the server's certificate names it. Gosub picks no server: the one chosen here sees every name looked up. dot mode only."
+    },
+    {
+      "key": "remote.fallback",
+      "type": "s",
+      "label": "DNS fallback",
+      "values": "off,ask,silent",
+      "default": "s:off",
+      "description": "What happens while the DoH or DoT server cannot be reached (no answer, connection refused). A server that answers with an error never falls back; one whose certificate is rejected only with ask. The server is tried again every 30 seconds. ask acts as off in a browser that does not ask. doh and dot modes only.",
+      "choices": {
+        "off": {
+          "label": "Off",
+          "description": "The lookup fails until the server can be reached again."
+        },
+        "ask": {
+          "label": "Ask",
+          "description": "Lookups fail and you are asked whether the system's resolver may answer, unencrypted: for every name or this one, until the server can be reached again. Pages that failed to load waiting for the answer load again once you allow it. Also asked when the server's certificate is rejected, which may mean someone is intercepting the connection, or a captive portal."
+        },
+        "silent": {
+          "label": "System resolver",
+          "description": "The system's resolver answers until the server can be reached again. Anyone on the path then sees the names, and anyone who can block the connection to the server can make that happen on purpose."
+        }
+      }
     },
     {
       "key": "remote.nameservers",
       "type": "m",
       "label": "Name servers",
       "default": "m:",
-      "description": "Any resolvers defined here will be used for DNS lookups. If no resolvers are defined, the system resolvers will be used."
+      "description": "IP addresses of the DNS servers to ask, with an optional port (192.0.2.1, 192.0.2.1:5353, [2001:db8::1]:5353). Used in nameservers mode only. Empty means the servers in /etc/resolv.conf, without the system's name services and without its search list; where that file is missing or unreadable (Windows) list at least one server. The queries are plaintext: anyone on the path sees the names."
     },
     {
       "key": "remote.retries",
       "type": "u",
       "label": "DNS retries",
       "values": "0-10",
-      "default": "u:3",
-      "description": "How many times to retry a DNS lookup before giving up."
+      "default": "u:1",
+      "description": "How many times to retry a DNS lookup before giving up. Within one try a query over UDP may be sent more than once. Every mode but system: there the operating system decides."
     },
     {
       "key": "remote.timeout",
@@ -73,15 +128,15 @@
       "label": "DNS timeout",
       "unit": "s",
       "values": "1-60",
-      "default": "u:5",
-      "description": "How many seconds to wait for a DNS lookup to complete before giving up."
+      "default": "u:2",
+      "description": "How many seconds to wait for each try of a DNS lookup. Every mode but system: there the operating system decides. A lookup is part of the connect timeout, so the tries together should end inside it."
     },
     {
       "key": "remote.use_hosts_file",
       "type": "b",
       "label": "Use hosts file",
       "default": "b:true",
-      "description": "When enabled, Gosub will use the hosts file to resolve hostnames as well."
+      "description": "Answer names from the hosts file too. Every mode but system: there the operating system reads the hosts file itself."
     }
   ],
   "net": [
@@ -162,7 +217,7 @@
       "values": "1-300",
       "default": "u:5",
       "restart": true,
-      "description": "TCP+TLS handshake timeout (seconds) before request bytes are sent."
+      "description": "Seconds to look up the name and make the TCP+TLS connection before request bytes are sent."
     },
     {
       "key": "timeout.request_secs",
