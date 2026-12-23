@@ -113,6 +113,12 @@ impl OverrideTable {
         (table, warnings)
     }
 
+    /// Drops the entries that give an address.
+    pub(crate) fn keep_blocks(&mut self) {
+        self.exact.retain(|_, target| *target == Target::Blocked);
+        self.wildcard.retain(|_, target| *target == Target::Blocked);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.exact.is_empty() && self.wildcard.is_empty()
     }
