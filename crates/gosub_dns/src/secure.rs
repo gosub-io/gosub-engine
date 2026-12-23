@@ -473,8 +473,18 @@ impl Inner {
         match self.server.fallback {
             Fallback::Off => Err(error),
             Fallback::Ask => self.ask_user(error, name, purpose, reason, tried).await,
-            Fallback::Silent => self.fallback.resolve(name, purpose).await,
+            Fallback::Silent => self.ask_system(name, purpose).await,
         }
+    }
+
+    /// The system resolver's answer, in place of the server's. Expired on arrival, so the
+    /// cache does not keep it past the end of the outage.
+    async fn ask_system(&self, name: &Name, purpose: Purpose) -> Result<Answer, ResolveError> {
+        let answer = self.fallback.resolve(name, purpose).await?;
+        Ok(Answer {
+            valid_until: Some(Instant::now()),
+            ..answer
+        })
     }
 
     /// `ask`: the system's resolver answers if the user allowed it, `error` if they did not or
@@ -529,6 +539,6 @@ impl Inner {
                 return Err(ResolveError::FallbackPending);
             }
         }
-        self.fallback.resolve(name, purpose).await
+        self.ask_system(name, purpose).await
     }
 }

@@ -72,7 +72,8 @@ pub struct Answer {
     pub addrs: Vec<SocketAddr>,
     /// When the answer expires. `None` when the source gives no TTL (getaddrinfo, an
     /// override, a literal); through the cache, when the cache asks again. Now, when one
-    /// address family failed: the answer is used, but not kept.
+    /// address family failed or the system's resolver answered in place of the DoH or DoT
+    /// server: the answer is used, but not kept.
     pub valid_until: Option<Instant>,
     /// Where the answer came from first.
     pub source: Source,

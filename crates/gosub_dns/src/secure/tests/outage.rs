@@ -414,6 +414,51 @@ async fn bootstrap_addresses_stay_after_a_rejected_certificate() {
     assert!(bootstrap.asked().is_empty(), "{:?}", bootstrap.asked());
 }
 
+/// The cache does not keep what the system resolver answers during an outage, with a TTL
+/// override or without: once the server is back, it is asked.
+#[tokio::test]
+async fn a_fallback_answer_is_not_kept_past_the_outage() {
+    for doh in [true, false] {
+        for ttl_override in [None, Some(Duration::from_secs(86400))] {
+            let server = serve(doh, &["dns.test"], Behaviour::Silent).await;
+            let (dns, fallback) = secure(
+                &remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Silent),
+                doh,
+                Duration::ZERO,
+            );
+            let inner = Arc::clone(&dns.inner);
+            let rules = CacheRules {
+                ttl_override,
+                ..CacheRules::default()
+            };
+            let cache = Cache::new(Arc::new(dns), rules);
+            for _ in 0..2 {
+                let answer = lookup(&cache, "a.test", Purpose::Page).await.unwrap();
+                assert_eq!((answer.source, answer.cached), (Source::System, false), "doh {doh}");
+            }
+            assert_eq!(fallback.asked(), ["a.test", "a.test"]);
+
+            server.set(Behaviour::Answer);
+            for _ in 0..100 {
+                if inner.outage.lock().is_none() {
+                    break;
+                }
+                let _ = lookup(&cache, "nx.test", Purpose::Page).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let source = if doh { Source::Doh } else { Source::Dot };
+            for cached in [false, true] {
+                let answer = lookup(&cache, "a.test", Purpose::Page).await.unwrap();
+                assert_eq!(
+                    (answer.source, answer.cached),
+                    (source, cached),
+                    "doh {doh}, {ttl_override:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A listener on 127.0.0.1 and one on ::1, on the same port: a server has one port. `None`
 /// without IPv6 loopback.
 async fn both_loopbacks() -> Option<(TcpListener, TcpListener)> {
