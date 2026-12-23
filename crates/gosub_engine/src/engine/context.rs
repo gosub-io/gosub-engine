@@ -8,9 +8,7 @@
 
 use crate::engine::damage::{Damage, DamageLevel};
 use crate::engine::events::{CursorShape, HitTestResponse};
-pub use crate::engine::form::Submission;
 use crate::engine::input::{self, InputHost, PageInput};
-pub use crate::engine::input::{InvalidReport, PickerRequest};
 
 /// How long a landed image waits for the next before the page re-renders.
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -32,7 +30,7 @@ use gosub_css3::media_query::{ColorScheme, Contrast, ForcedColors, MediaEnvironm
 use gosub_interface::css3::{CssSystem, HoverFingerprints};
 use gosub_interface::document::Document as _;
 use gosub_interface::interaction::{InteractionSnapshot, InteractionState};
-use gosub_interface::node::NodeType;
+use gosub_interface::node::{NodeType, QuirksMode};
 use gosub_render_pipeline::common::browser_state::{BrowserState, WireframeState};
 use gosub_render_pipeline::common::document::pipeline_doc::{GosubDocumentAdapter, PipelineDocument};
 // The form tests reach it through `super::*`; hit testing itself moved to `input`.
@@ -57,22 +55,34 @@ use gosub_shared::{timing_start, timing_stop};
 use std::any::Any;
 use url::Url;
 
+mod document;
 #[cfg(test)]
 // Same waiver as `mod tests` at the bottom of this file: `clippy.toml` exempts the other panics in
 // tests, but there is no `allow-unreachable-in-tests` to match.
 #[allow(clippy::unreachable)]
 mod forms_tests;
+mod mouse;
+mod page_thread;
+mod page_update;
+pub(crate) use page_thread::lender as page_lender;
+mod regions;
+pub(crate) mod script_layout;
 #[cfg(test)]
 #[allow(clippy::unreachable)]
 mod webfont_tests;
 mod zoom_tiles;
+
+use document::{DocumentSetup, DocumentState, FallbackFontSystem, Frame, FrameContent, PageFacts};
+use page_thread::PageThread;
+use page_update::{PageUpdate, Repaint};
 
 /// GPU-scene cache: the layer list (for hit-testing) plus the whole-page paint command list
 /// (for the backend to render). The GPU equivalent of [`PipelineCache`] - it skips tiling,
 /// rasterization, and tile compositing.
 struct SceneCache {
     layer_list: Arc<LayerList>,
-    scene: PaintScene,
+    /// Shared with the tab half's frame.
+    scene: Arc<PaintScene>,
 }
 
 /// True if `node_id` could be affected by a `:hover` rule, per the [`HoverFingerprints`]
@@ -91,9 +101,22 @@ fn hover_matches<C: RenderConfiguration>(fp: &HoverFingerprints, doc: &EngineDoc
             return true;
         }
     }
+    // In quirks mode the matcher takes class and ID selectors without regard to ASCII case, so
+    // this lookup has to as well.
+    let quirks = doc.quirks_mode() == QuirksMode::Quirks;
+    let in_fp = |names: &std::collections::HashSet<String>, name: &str| {
+        names.contains(name) || (quirks && names.iter().any(|known| known.eq_ignore_ascii_case(name)))
+    };
+    if quirks && !fp.classes.is_empty() {
+        if let Some(classes) = doc.attribute(node_id, "class") {
+            if classes.split_ascii_whitespace().any(|class| in_fp(&fp.classes, class)) {
+                return true;
+            }
+        }
+    }
     if !fp.ids.is_empty() {
         if let Some(id_attr) = doc.attribute(node_id, "id") {
-            if fp.ids.contains(id_attr) {
+            if in_fp(&fp.ids, id_attr) {
                 return true;
             }
         }
@@ -118,6 +141,8 @@ struct PipelineCache {
     layer_list: Option<Arc<LayerList>>,
     /// Hit-test geometry for a remotely rendered page, in hit-test order.
     /// Empty for local renders, which hit-test through `layer_list`.
+    // only the renderer-process paths read it, which an in-process-only build has not
+    #[cfg_attr(not(all(feature = "process-isolation", target_os = "linux")), allow(dead_code))]
     hit_regions: Vec<crate::fork_server::protocol::HitRegion>,
     /// Where a remotely rendered page's `#fragment` targets are. Empty for
     /// local renders, which find them through `layer_list`.
@@ -158,8 +183,31 @@ struct RetainedLayout {
 /// has one BrowsingContext. These contexts though can use shared processes or threads, but not
 /// from other contexts, only from the main engine.
 pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderConfig> {
-    /// Parsed DOM document
-    document: Option<Arc<EngineDocument<C>>>,
+    /// The document half: the current document when it was parsed in this process, and
+    /// everything derived from it, here or on the document's thread. `None` for a page only a
+    /// renderer process parses.
+    page: Option<PageHandle<C>>,
+    /// What the document half rendered last, while it shows the page: what this half
+    /// composites and scrolls over (see [`Frame`]).
+    frame: Option<Frame>,
+    /// What the document half said of itself after the last call into it: what this half
+    /// answers from without asking it (see [`PageFacts`]). `Some` while there is one.
+    facts: Option<PageFacts>,
+    /// The document half's scene epoch when [`Self::frame`] was taken. This half's epoch is the
+    /// tab's, and moves on when that one does.
+    page_epoch: u64,
+    /// A frame came back from the document half on its thread after the render list was built
+    /// from the one before: the list is behind it.
+    list_behind: bool,
+    /// The number of the last command to the document half (its `seq`): moved on by each
+    /// `page_task` (here and on its thread), input posted to its thread, and a new document.
+    /// Direct calls into a document half here (`page_task_here`) answer at once and do not.
+    seq: u64,
+    /// The `seq` of the last command the document half had taken in the answer applied last.
+    /// `seq` while it is here, which answers at once.
+    acked: u64,
+    /// The `seq` the current document was set up at.
+    document_seq: u64,
     /// Storage handles for local and session storage
     storage: Option<StorageHandles>,
 
@@ -175,8 +223,6 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// The screen the embedder renders this tab into, in its CSS px (see
     /// [`set_viewport`](Self::set_viewport)).
     device_viewport: Viewport,
-    /// The current document's viewport `<meta>`, read when the document was installed.
-    viewport_meta: Option<ViewportMeta>,
     /// How `viewport` was made from `device_viewport`, and at what scale it is shown.
     page_scale: PageScale,
     /// Epoch of the scene, used to determine if the scene has changed
@@ -189,6 +235,10 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// Current scroll offset in CSS pixels.
     scroll_x: f64,
     scroll_y: f64,
+    /// The number of the first command to the document half whose answer may move the scroll:
+    /// a scroll of this half makes it the next one, so an answer to a command from before the
+    /// scroll does not undo it (see [`Self::apply_update`]).
+    scroll_from: u64,
     /// True when only the scroll offset changed (no full re-layout needed).
     scroll_dirty: bool,
     /// True when the scroll moved far enough that the raster window must be extended.
@@ -211,50 +261,18 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// Finite and above 0; raster keeps the host's.
     dpr_override: Option<f32>,
 
-    /// Counts the passes that laid the page out anew, so tiles painted from an older layout can
-    /// tell they are out of date. A repaint drops only the zoom tiles under its damage, and a
-    /// raster-window extension paints nothing new.
-    content_generation: u64,
     /// See [`Self::set_scroll_scale`].
     scroll_scale: f64,
-    /// Tiles at the scale a zoomed-in page is shown at, when that is sharper than the page's own.
-    zoom_tiles: Option<zoom_tiles::ZoomTiles>,
 
     /// Cached rasterized tiles for the full page. Valid until content damage is recorded.
     pipeline_cache: Option<PipelineCache>,
-    /// GPU-scene cache (paint commands + layer list) for GPU backends. Mutually exclusive in
-    /// practice with `pipeline_cache`: a tab uses one path or the other per its backend.
-    scene_cache: Option<SceneCache>,
     /// The DOM node currently under the pointer (for :hover matching).
     hover_leaf: Option<NodeId>,
-    /// The layout element currently under the pointer, used for bounding-box pre-check.
-    hover_layout_element: Option<LayoutElementId>,
-    /// Cached :hover fingerprints for the current document; rebuilt on document change.
-    hover_fingerprints: Option<HoverFingerprints>,
-    /// The document adapter, and with it the per-node computed-style cache, kept alive across
-    /// rebuilds. Rebuilding it per frame threw every cached style away, so a resize restyled
-    /// the whole document even when nothing about the cascade had changed. Cleared only when
-    /// the document itself changes.
-    document_adapter: Option<Arc<GosubDocumentAdapter<C>>>,
-    /// What the user did to the document: focus, hover, typed values, toggles, picks, the open
-    /// dropdown. Belongs to the document, so it goes with it.
-    interaction: InteractionState,
-    /// Layout state reused across frames; see [`RetainedLayout`].
-    retained_layout: Option<RetainedLayout>,
-    /// The style environment the currently cached computed styles were produced under
-    /// (see `CssSystem::style_environment_fingerprint`). A resize that leaves this unchanged
-    /// needs layout but no restyle. `None` before the first frame.
-    style_fingerprint: Option<u64>,
-    /// The current document's web fonts that were fetched but not registered, their media
-    /// conditions not holding when it loaded. Registered by `build_layer_list` as they come to.
-    deferred_fonts: crate::engine::resource_pipeline::webfonts::DeferredFonts,
-    /// True when the last hover chain contained a fingerprint-sensitive node.
-    hover_chain_sensitive: bool,
     /// The href of the link currently under the pointer, if any.
-    pub hover_link_url: Option<String>,
+    hover_link_url: Option<String>,
     /// The referrer policy that link asks for (see [`crate::html::link_referrer_policy`]);
     /// `None` leaves the document's.
-    pub hover_link_policy: Option<gosub_sonar::ReferrerPolicy>,
+    hover_link_policy: Option<gosub_sonar::ReferrerPolicy>,
     /// Cursor shape for what is under the pointer, derived from the hovered node's ancestry.
     hover_cursor: CursorShape,
     /// The last point hit-tested: the point, the scroll it was tested against, and the scene
@@ -268,18 +286,10 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     hover_probe: Option<(f64, f64, f64, f64, u64)>,
     /// Last pointer position in viewport px (for wheel routing).
     pointer: Option<(f64, f64)>,
-    /// Gestures in progress and what the last one asked of the embedder; see [`PageInput`].
-    input: PageInput,
-    /// The document's autofocus candidates and whether they were processed; see
-    /// [`Autofocus`](crate::engine::focus::Autofocus).
-    autofocus: crate::engine::focus::Autofocus,
-    /// Font system for caret placement when the rasterizer doesn't share one (tests, null
-    /// backend): the same default the layouter falls back to, so measurements agree.
-    fallback_font_system: std::sync::OnceLock<Arc<parking_lot::Mutex<dyn gosub_interface::font_system::FontSystem>>>,
 
     /// The active backend's per-tile rasterizer and how to drive it. Built once by the tab
     /// worker from the engine's `RenderBackend` (replacing the former per-backend cfg cascade).
-    rasterizer: Option<Box<dyn Rasterable + Send + Sync>>,
+    rasterizer: Option<Arc<dyn Rasterable + Send + Sync>>,
     raster_strategy: RasterStrategy,
 
     /// Media store shared between the layout and rasterization stages. The layouter loads
@@ -370,10 +380,28 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// notches coalesce; nothing else does. A keystroke is never dropped.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     remote_input_queue: std::collections::VecDeque<(crate::fork_server::protocol::InputEvent, (f64, f64))>,
-    /// What input passes asked of the broker, with what produced each, for
-    /// the tab worker to judge and act on.
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    remote_effects: Vec<(InputProvenance, crate::fork_server::protocol::Effect)>,
+    /// What input asked of the tab, with what produced each, for the tab worker to judge and
+    /// act on: answered by the document half, or by a renderer's input passes.
+    input_effects: Vec<(InputProvenance, crate::fork_server::protocol::Effect)>,
+    /// What the replies of the document half on its thread asked of the tab worker.
+    page_notes: PageNotes,
+    /// The `seq` of the last autofocus flush posted to the document half on its thread: one is
+    /// out until it is acked.
+    autofocus_asked: u64,
+    /// The zoom tile fills of the document half on its thread (see [`Self::update_zoom_tiles`]).
+    zoom_fill: ZoomFill,
+    /// The last render posted to the document half on its thread (see `render_page`).
+    render_post: Option<RenderPost>,
+    /// Rises when a web font the document half kept back lands (see
+    /// [`Self::poll_deferred_fonts`]); taken here while the document half is on its thread.
+    fonts_landed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Whether the current document was parsed with scripting on: what its `@media (scripting)`
+    /// went by, read here while the document half is on its thread.
+    document_scripting: bool,
+    /// The diagnostics the document half on its thread gathered (see [`Self::page_diagnostics`]).
+    page_diagnostics: Option<crate::engine::diagnostics::PageDiagnostics>,
+    /// The `seq` they were asked for at: once per document, so after `document_seq`.
+    diagnostics_asked: u64,
     /// The limits the renderer runs this tab's scripts under; `None` when it runs none.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     remote_scripts: Option<crate::fork_server::protocol::ScriptSettings>,
@@ -408,7 +436,32 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// not one per photograph.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     remote_media_landed: Option<std::time::Instant>,
+    /// An internal page whose renderer failed is rendered by its document half instead, until
+    /// the next full render; see `show_document_half`.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    local_fallback: bool,
+    /// Moves on each time the page goes from one half to the other: an answer of the document
+    /// half on its thread to a hand-over that was followed by another is for neither.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    handovers: u64,
+    /// The input state of the last document parsed here, kept while a renderer process
+    /// shows the page, for the next one; see `DocumentSetup::input`.
+    spare_input: PageInput,
+    /// One per tab, handed to each document half.
+    fallback_font_system: FallbackFontSystem,
 }
+
+/// Where the document half is: on this thread, or on the document's own thread, where the tab
+/// half reaches it by task ([`PageThread`]).
+enum PageHandle<C: RenderConfiguration> {
+    Here(Box<DocumentState<C>>),
+    Thread(PageThread<C>),
+}
+
+/// The document half's thread has ended: nothing posted to it is answered any more. Why, as
+/// far as it is known: what a task that panicked there said.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PageGone(pub String);
 
 /// A scroll or hover exchange the tab is waiting on.
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -473,46 +526,39 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // configured, not of this tab.
         let decoder = image_decoder_from(&config_store);
         Self {
-            document: None,
+            page: None,
+            frame: None,
+            facts: None,
+            page_epoch: 0,
+            list_behind: false,
+            seq: 0,
+            acked: 0,
+            document_seq: 0,
             storage: None,
             render_list: RenderList::new(),
             damage: Damage::none(),
             viewport: Viewport::default(),
             device_viewport: Viewport::default(),
-            viewport_meta: None,
             page_scale: PageScale::identity(Viewport::default().width, Viewport::default().height),
             scene_epoch: 0,
             timing_scope: None,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            scroll_from: 0,
             scroll_dirty: false,
             scroll_clamped: false,
             raster_dirty: false,
             display_scale: None,
             media_overrides: crate::tab::MediaOverrides::default(),
             dpr_override: None,
-            content_generation: 0,
             scroll_scale: 1.0,
-            zoom_tiles: None,
             pipeline_cache: None,
-            scene_cache: None,
             hover_leaf: None,
-            hover_layout_element: None,
-            hover_fingerprints: None,
-            document_adapter: None,
-            interaction: InteractionState::default(),
-            retained_layout: None,
-            style_fingerprint: None,
-            deferred_fonts: Default::default(),
-            hover_chain_sensitive: false,
             hover_link_url: None,
             hover_link_policy: None,
             hover_cursor: CursorShape::Default,
             hover_probe: None,
             pointer: None,
-            input: PageInput::default(),
-            autofocus: Default::default(),
-            fallback_font_system: std::sync::OnceLock::new(),
             rasterizer: None,
             raster_strategy: RasterStrategy::None,
             media_store: std::sync::Arc::new(MediaStore::with_decoder(decoder)),
@@ -548,8 +594,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             remote_resize_pending: None,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             remote_input_queue: std::collections::VecDeque::new(),
-            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-            remote_effects: Vec::new(),
+            input_effects: Vec::new(),
+            page_notes: PageNotes::default(),
+            autofocus_asked: 0,
+            zoom_fill: ZoomFill::default(),
+            render_post: None,
+            fonts_landed: None,
+            document_scripting: false,
+            page_diagnostics: None,
+            diagnostics_asked: 0,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             remote_scripts: None,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -566,6 +619,12 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             remote_media: Default::default(),
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             remote_media_landed: None,
+            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+            local_fallback: false,
+            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+            handovers: 0,
+            spare_input: PageInput::default(),
+            fallback_font_system: FallbackFontSystem::default(),
         }
     }
 
@@ -650,11 +709,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     pub fn set_rasterizer(&mut self, rasterizer: Box<dyn Rasterable + Send + Sync>, strategy: RasterStrategy) {
+        let rasterizer: Arc<dyn Rasterable + Send + Sync> = Arc::from(rasterizer);
+        let shared = Arc::clone(&rasterizer);
+        self.page_do(move |page| page.set_rasterizer(shared, strategy));
         self.rasterizer = Some(rasterizer);
         self.raster_strategy = strategy;
     }
 
-    /// Binds the storage handles to the browsing context (@TODO: Why not via the ::new()?).
+    /// Binds the storage handles to the browsing context. Not in `new()`: they follow the
+    /// document's origin and partition key, so the tab worker binds them per navigation.
     pub fn bind_storage(&mut self, local: Arc<dyn StorageArea>, session: Arc<dyn StorageArea>) {
         self.storage = Some(StorageHandles { local, session });
     }
@@ -672,11 +735,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         if !crate::telemetry::enabled() {
             return;
         }
-        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-        let tab = self.remote_tab.as_str();
-        #[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
-        let tab = "";
-        crate::telemetry::emit("tab.invalidate", serde_json::json!({ "tab": tab, "reason": reason }));
+        crate::telemetry::emit(
+            "tab.invalidate",
+            serde_json::json!({ "tab": self.telemetry_tab(), "reason": reason }),
+        );
     }
 
     pub fn set_document(&mut self, doc: Arc<EngineDocument<C>>, source: Option<std::sync::Arc<str>>) {
@@ -699,39 +761,54 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// registers the ones that apply then, under the viewport the page is really laid out at,
     /// and [`Self::poll_deferred_fonts`] the ones that land after.
     pub fn set_deferred_fonts(&mut self, fonts: crate::engine::resource_pipeline::webfonts::DeferredFonts) {
-        self.deferred_fonts = fonts;
+        let landed = fonts.landed_flag();
+        if self.page_do(move |page| page.set_deferred_fonts(fonts)) {
+            self.fonts_landed = Some(landed);
+        }
     }
 
     /// A kept-back web font landing must wake the render loop if it applies already: the first
     /// frame, or a resize, found it still on its way. Whether one did, and the page is to be
-    /// laid out again in it. The page went out in a fallback face meanwhile, as it would have
-    /// for any font slower than the document.
+    /// laid out again in it.
+    ///
+    /// With the document half on its thread the landing is taken here and the face registered
+    /// there: `false`, and the reply notes `dirty` when one was.
     pub fn poll_deferred_fonts(&mut self) -> bool {
-        if !self.deferred_fonts.take_landed() {
-            return false;
-        }
-        install_media_environment(self.media_environment());
-        self.register_deferred_fonts()
-    }
-
-    /// Register the deferred web fonts that apply under the environment installed on this
-    /// thread. A face that does changes which font text is set in, so the layout tree and the
-    /// styles are built again rather than reused. Whether one did.
-    fn register_deferred_fonts(&mut self) -> bool {
-        if self.deferred_fonts.is_empty() {
-            return false;
-        }
-        let (Some(doc), Some(base_url)) = (self.document.clone(), self.document_url.clone()) else {
-            return false;
+        let shown = self.page_shown();
+        let screen = self.device_viewport;
+        // A document half a renderer stands in for does not follow the screen; a face's media
+        // condition is decided against the screen of now.
+        let follow_screen = move |page: &mut DocumentState<C>| {
+            if !shown {
+                page.set_viewport(screen);
+            }
         };
-        let registered = self
-            .deferred_fonts
-            .register_applicable_where_loaded::<C>(&doc, &base_url);
-        if registered {
-            self.note_invalidate("webfont");
-            self.damage.rebuild();
+        if self.here().is_some() {
+            let landed = self.page_task_here(|page| {
+                follow_screen(page);
+                page.poll_deferred_fonts()
+            }) == Some(true);
+            if landed && !shown {
+                // the page shown is the renderer's: it is laid out again there
+                self.damage.rebuild();
+            }
+            return landed;
         }
-        registered
+        let landed = self
+            .fonts_landed
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, std::sync::atomic::Ordering::Relaxed));
+        if landed {
+            self.page_task(move |page| {
+                follow_screen(page);
+                if page.register_landed_fonts() {
+                    PageUpdate::FontsLanded { shown }
+                } else {
+                    PageUpdate::Nothing
+                }
+            });
+        }
+        false
     }
 
     pub fn document_url(&self) -> Option<&Url> {
@@ -767,11 +844,24 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     /// The current document's HTML parse errors and dropped CSS: gathered from the document
-    /// when it is laid out here, or as the renderer reported them. `None` until a renderer
+    /// when it was parsed here, or as the renderer reported them. `None` until a renderer
     /// has reported, or when there is no document.
-    pub fn page_diagnostics(&self) -> Option<crate::engine::diagnostics::PageDiagnostics> {
-        if let Some(doc) = &self.document {
-            return Some(crate::engine::diagnostics::gather::<C>(doc));
+    ///
+    /// With the document half on its thread they are gathered there, once, after what was
+    /// posted before: `None` until the reply, which notes `diagnostics`. Ask after the render
+    /// is posted: the cascade's check of the values adds to them while it styles, and what is
+    /// gathered first is kept.
+    pub fn page_diagnostics(&mut self) -> Option<crate::engine::diagnostics::PageDiagnostics> {
+        if let Some(page) = self.here() {
+            return page.page_diagnostics();
+        }
+        if matches!(self.page, Some(PageHandle::Thread(_))) {
+            if self.diagnostics_asked <= self.document_seq {
+                self.page_task(|page| PageUpdate::Diagnostics(page.page_diagnostics()));
+                // a thread that refused it is gone: it is not asked again
+                self.diagnostics_asked = self.seq.max(self.document_seq + 1);
+            }
+            return self.page_diagnostics.clone();
         }
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
         if let Some(diagnostics) = &self.remote_diagnostics {
@@ -795,29 +885,79 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             self.remote_diagnostics = None;
             // Input queued for the page that is going would land on the next.
             self.remote_input_queue.clear();
-            self.remote_effects.clear();
             // and its scripts' output
             self.remote_script_reports.clear();
             self.remote_page_ready = false;
             self.remote_page_lost.store(0, std::sync::atomic::Ordering::Release);
+            self.local_fallback = false;
         }
+        // What the input of the page that is going asked for is not the next one's to act on,
+        // nor what the answers of its document half on a thread asked for.
+        self.input_effects.clear();
+        self.page_notes = PageNotes::default();
+        self.zoom_fill = ZoomFill::default();
+        self.fonts_landed = None;
+        self.page_diagnostics = None;
+        // A new document is a command of its own: whatever was asked of the last one is older.
+        self.seq += 1;
+        self.acked = self.seq;
+        self.document_seq = self.seq;
+        self.document_scripting = doc.as_ref().is_some_and(|doc| doc.scripting_enabled());
         // Nothing the last document loaded answers for this one: whether a URL loads at all is
         // the document's call.
         self.media_store.begin_document();
         self.note_invalidate("document");
-        self.document = doc;
-        self.autofocus = Default::default();
+        let mut input = match self.page.take() {
+            Some(PageHandle::Here(old)) => old.input,
+            // It stays with the document half on its thread, which goes with that thread; the
+            // next document starts afresh.
+            Some(PageHandle::Thread(_)) => PageInput::default(),
+            None => std::mem::take(&mut self.spare_input),
+        };
+        input.end_drag();
+        // Node ids belong to the document that is gone; an answer for the old picker must not
+        // land on whatever node the new document gave the same id to.
+        input.forget_picker();
+        let Some(doc) = doc else {
+            self.spare_input = input;
+            self.facts = None;
+            return self.reset_tab_document(url, source);
+        };
+        self.page = Some(PageHandle::Here(Box::new({
+            DocumentState::new(
+                doc,
+                DocumentSetup {
+                    config_store: self.config_store.clone(),
+                    rasterizer: self.rasterizer.clone(),
+                    raster_strategy: self.raster_strategy,
+                    media_store: Arc::clone(&self.media_store),
+                    device_viewport: self.device_viewport,
+                    scroll: (self.scroll_x, self.scroll_y),
+                    scroll_scale: self.scroll_scale,
+                    display_scale: self.display_scale,
+                    media_overrides: self.media_overrides,
+                    dpr_override: self.dpr_override,
+                    scene_epoch: self.scene_epoch,
+                    timing_scope: self.timing_scope,
+                    telemetry_tab: self.telemetry_tab().to_owned(),
+                    input,
+                    fallback_font_system: Arc::clone(&self.fallback_font_system),
+                    hover_rerenders: false,
+                },
+            )
+        })));
+        self.facts = self.here().map(DocumentState::facts);
+        // The new document half starts at the tab's epoch, so its first render moves the tab's
+        // on and no frame of it is taken for one already presented.
+        self.page_epoch = self.scene_epoch;
+        // and nothing of the last one is composited for it
+        self.render_list = RenderList::new();
+        self.reset_tab_document(url, source);
+    }
+
+    /// The tab half's part of `replace_document`.
+    fn reset_tab_document(&mut self, url: Option<Url>, source: Option<std::sync::Arc<str>>) {
         self.damage.rebuild();
-        // The new document may ask for another layout width. Its first layout is still ahead, and
-        // everything that depends on the size is rebuilt for it anyway, so the size is set here
-        // rather than through `set_viewport`. Without mobile viewport handling the tag is never
-        // read, and the document is not walked for it.
-        self.viewport_meta = self
-            .document
-            .as_deref()
-            .filter(|_| self.mobile_viewport())
-            .and_then(crate::html::viewport_meta_content::<C>)
-            .map(|content| ViewportMeta::parse(&content));
         self.page_scale = self.resolve_page_scale();
         self.viewport.width = self.page_scale.layout_width;
         self.viewport.height = self.page_scale.layout_height;
@@ -826,27 +966,328 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.document_navigation = None;
         self.document_source = source;
         self.pipeline_cache = None;
-        self.scene_cache = None;
+        self.frame = None;
         self.tile_budget.reset();
         self.raster_dirty = false;
         self.hover_leaf = None;
-        self.hover_layout_element = None;
-        self.hover_fingerprints = None;
-        self.document_adapter = None;
-        self.interaction = InteractionState::default();
-        self.retained_layout = None;
-        self.style_fingerprint = None;
-        self.deferred_fonts = Default::default();
-        self.hover_chain_sensitive = false;
         self.hover_link_url = None;
         self.hover_link_policy = None;
         self.hover_cursor = CursorShape::Default;
-        self.input.end_drag();
-        // Node ids belong to the document that is gone; an answer for the old picker must not
-        // land on whatever node the new document gave the same id to.
-        self.input.forget_picker();
-        // So would a stopped submit's report, read after the switch.
-        let _ = self.input.take_invalid_report();
+        self.hover_probe = None;
+    }
+
+    /// Whether the document half is what this tab shows: a document parsed here that no
+    /// renderer process renders.
+    fn page_shown(&self) -> bool {
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        if self.remote_render_active() && !self.local_fallback {
+            return false;
+        }
+        self.page.is_some()
+    }
+
+    /// The document half, when it is on this thread.
+    fn here(&self) -> Option<&DocumentState<C>> {
+        match self.page.as_ref()? {
+            PageHandle::Here(page) => Some(page),
+            PageHandle::Thread(_) => None,
+        }
+    }
+
+    /// The document half on this thread, when it is what this tab shows.
+    fn shown_here(&self) -> Option<&DocumentState<C>> {
+        if !self.page_shown() {
+            return None;
+        }
+        self.here()
+    }
+
+    /// Run `call` on the document half, whether or not it shows the page, and take what it
+    /// says of itself afterwards: at once when it is here, as a task on its thread otherwise.
+    /// Whether there is a document half.
+    fn page_do<R: Send + 'static>(&mut self, call: impl FnOnce(&mut DocumentState<C>) -> R + Send + 'static) -> bool {
+        self.page_task(move |page| {
+            call(page);
+            PageUpdate::Nothing
+        })
+    }
+
+    /// [`Self::page_do`] for a call that answers with an update for this half: applied at once
+    /// when the document half is here, when the reply is applied
+    /// ([`Self::apply_page_replies_through`]) when it is on its thread.
+    fn page_task(&mut self, call: impl FnOnce(&mut DocumentState<C>) -> PageUpdate + Send + 'static) -> bool {
+        match self.page.as_mut() {
+            None => false,
+            Some(PageHandle::Here(page)) => {
+                let update = call(page);
+                self.facts = Some(page.facts());
+                self.seq += 1;
+                self.acked = self.seq;
+                self.apply_update(update);
+                true
+            }
+            Some(PageHandle::Thread(thread)) => {
+                // a thread that is gone says so when the replies are taken
+                if let Ok(seq) = thread.post(call) {
+                    self.seq = seq;
+                }
+                true
+            }
+        }
+    }
+
+    /// A call whose answer the caller reads at once, so only on a document half here; `None`
+    /// when it is on its thread.
+    fn page_task_here<R>(&mut self, call: impl FnOnce(&mut DocumentState<C>) -> R) -> Option<R> {
+        let Some(PageHandle::Here(page)) = self.page.as_mut() else {
+            return None;
+        };
+        let out = call(page);
+        self.facts = Some(page.facts());
+        Some(out)
+    }
+
+    /// [`Self::page_task_here`] on the document half when it is what this tab shows.
+    fn shown_page_task_here<R>(&mut self, call: impl FnOnce(&mut DocumentState<C>) -> R) -> Option<R> {
+        if !self.page_shown() {
+            return None;
+        }
+        self.page_task_here(call)
+    }
+
+    /// Move the document half onto `thread`, the document's script thread: from here on this
+    /// half reaches it by task. A thread that refuses it leaves it here. Nothing to move, or
+    /// moved already: nothing happens.
+    pub(crate) fn move_page_to_thread(
+        &mut self,
+        thread: Arc<crate::engine::script::ScriptThread>,
+    ) -> Result<(), gosub_interface::script::ScriptError> {
+        match self.page.take() {
+            Some(PageHandle::Here(page)) => {
+                // From here on this half places the frame's tiles: with the zoom tiles the
+                // document half holds, which a fill answers for only when they change.
+                let zoom = page.current_zoom_tiles().cloned();
+                let generation = page.content_generation;
+                match PageThread::install(thread, page, self.seq) {
+                    Ok(handle) => {
+                        self.page = Some(PageHandle::Thread(handle));
+                        if let Some(Frame {
+                            content: FrameContent::Tiles { placing, .. },
+                            ..
+                        }) = self.frame.as_mut()
+                        {
+                            // placed layer by layer: without the layers, none, as in `frame()`
+                            placing.zoom =
+                                zoom.filter(|_| placing.generation == generation && !placing.layers.is_empty());
+                        }
+                        Ok(())
+                    }
+                    Err((error, page)) => {
+                        self.page = page.map(PageHandle::Here);
+                        if self.page.is_none() {
+                            self.facts = None;
+                        }
+                        Err(error)
+                    }
+                }
+            }
+            other => {
+                self.page = other;
+                Ok(())
+            }
+        }
+    }
+
+    /// Apply what the document half on its thread has answered so far, in the order posted.
+    #[cfg(test)]
+    pub(crate) fn apply_page_replies(&mut self) -> Result<(), PageGone> {
+        self.apply_page_replies_through(u64::MAX)
+    }
+
+    /// Apply what the document half on its thread has answered to the commands up to the one
+    /// numbered `through` ([`Self::page_seq`] after it), in the order posted; the answers to
+    /// later ones stay due.
+    pub(crate) fn apply_page_replies_through(&mut self, through: u64) -> Result<(), PageGone> {
+        let Some(PageHandle::Thread(thread)) = self.page.as_mut() else {
+            return Ok(());
+        };
+        let replies = thread.take_replies_through(through);
+        self.apply_replies(replies)
+    }
+
+    /// The number of the last command to the document half whose answer was applied: all of
+    /// them while it is here.
+    pub(crate) fn page_answered(&self) -> u64 {
+        self.acked
+    }
+
+    /// Wait for the answer to everything posted to the document half on its thread, and apply
+    /// it. Cancel safe: what was taken is applied by the next call.
+    // The tab worker does not wait for all of it: it applies answers as they come.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn settle_page(&mut self) -> Result<(), PageGone> {
+        let Some(PageHandle::Thread(thread)) = self.page.as_mut() else {
+            return Ok(());
+        };
+        let replies = thread.settle().await;
+        self.apply_replies(replies)
+    }
+
+    /// Each reply in turn: what the document half says of itself, the frame of a render it
+    /// made, then the update it answered with.
+    fn apply_replies(&mut self, replies: page_thread::Replies) -> Result<(), PageGone> {
+        let (replies, gone) = match replies {
+            Ok(replies) => (replies, None),
+            Err((replies, why)) => (replies, Some(why)),
+        };
+        for reply in replies {
+            let owed = self.page_needs_render();
+            self.acked = reply.acked;
+            self.facts = Some(reply.facts);
+            if let Some((epoch, frame)) = reply.frame {
+                if self.new_frame(epoch) {
+                    self.frame = frame;
+                    self.list_behind = true;
+                    // The tab worker has drawn the frame before this one. While a textarea is
+                    // resized the tick paces the draws, as it paces the moves.
+                    self.page_notes.dirty = true;
+                    self.page_notes.render_now |= !self.is_resizing();
+                }
+            }
+            // Something changed there that no render posted so far covers (a wheel turn
+            // taken, an image landed). Only on the change: a render that leaves work behind
+            // is not posted again and again.
+            if !owed && self.page_needs_render() {
+                self.page_notes.dirty = true;
+            }
+            self.apply_update(reply.update);
+        }
+        match gone {
+            Some(why) => Err(PageGone(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// What the document half said of itself last, when it is what this tab shows.
+    fn shown_facts(&self) -> Option<&PageFacts> {
+        if !self.page_shown() {
+            return None;
+        }
+        self.facts.as_ref()
+    }
+
+    /// Take the frame of the document half here that shows the page, after a render there.
+    /// Returns whether a new render was taken.
+    fn sync_frame(&mut self) -> bool {
+        let Some(epoch) = self.shown_here().map(|page| page.scene_epoch) else {
+            return false;
+        };
+        if !self.new_frame(epoch) {
+            return false;
+        }
+        self.frame = self.shown_here().and_then(DocumentState::frame);
+        // Placed by the document half here, which lets go of its zoom tiles when it is done
+        // with them: a copy here would keep their textures until the next render.
+        if let Some(Frame {
+            content: FrameContent::Tiles { placing, .. },
+            ..
+        }) = self.frame.as_mut()
+        {
+            placing.zoom = None;
+        }
+        true
+    }
+
+    /// A render of the document half that shows the page, at its scene `epoch`: one this half
+    /// has not taken yet moves the tab's scene epoch on. Whether it is new.
+    fn new_frame(&mut self, epoch: u64) -> bool {
+        if !self.page_shown() || epoch == self.page_epoch {
+            return false;
+        }
+        self.page_epoch = epoch;
+        self.scene_epoch = self.scene_epoch.wrapping_add(1);
+        true
+    }
+
+    /// Let go of the frame when the document half has dropped what it rendered (a change of
+    /// screen or raster scale): what is composited until its next render would be the page as it was.
+    ///
+    /// On its thread that render comes with a later reply, and the frame stays until it does,
+    /// as a resident renderer's tiles stay through a resize: drawn at the scale it was painted
+    /// at, and what a scroll is clamped to, rather than nothing.
+    fn drop_frame_if_gone(&mut self) {
+        if !self.page_shown() {
+            self.frame = None;
+            return;
+        }
+        if matches!(self.page, Some(PageHandle::Thread(_))) {
+            return;
+        }
+        if !self.facts.is_some_and(|facts| facts.has_render) {
+            self.frame = None;
+        }
+    }
+
+    /// The document half, whether or not it is what this tab shows. Tests reach into it.
+    #[cfg(test)]
+    pub(crate) fn page(&self) -> &DocumentState<C> {
+        self.here().expect("a document parsed here")
+    }
+
+    /// A call into the document half as the tab half makes one, so what the tab half answers
+    /// from follows it. Tests that read the tab half afterwards go through here.
+    #[cfg(test)]
+    pub(crate) fn run_on_page<R>(&mut self, call: impl FnOnce(&mut DocumentState<C>) -> R) -> R {
+        self.page_task_here(call).expect("a document parsed here")
+    }
+
+    /// Hold the document half on its thread at `gate` with a call whose answer the tab waits
+    /// for, so the thread is busy as with a running script.
+    #[cfg(test)]
+    pub(crate) fn hold_page_for_test(&mut self, gate: &'static str) {
+        self.page_do(move |_| crate::engine::script::test_gate::pass(&format!("gate:{gate}")));
+    }
+
+    /// Note the thread the document half runs on under `name` (`script::test_gate`).
+    #[cfg(test)]
+    pub(crate) fn note_page_thread_for_test(&mut self, name: &'static str) {
+        self.page_do(move |_| crate::engine::script::test_gate::note_thread(name));
+    }
+
+    /// Panic in a call into the document half, where it is, saying which thread that is.
+    #[cfg(test)]
+    pub(crate) fn crash_page_for_test(&mut self) {
+        self.page_do(|_| -> () {
+            panic!(
+                "deliberate document crash on {}",
+                std::thread::current().name().unwrap_or("an unnamed thread")
+            )
+        });
+    }
+
+    /// The number of the last command to the document half: one more for each.
+    pub(crate) fn page_seq(&self) -> u64 {
+        self.seq
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_mut(&mut self) -> &mut DocumentState<C> {
+        match self.page.as_mut() {
+            Some(PageHandle::Here(page)) => page,
+            _ => panic!("a document parsed here"),
+        }
+    }
+
+    /// This tab's name on the telemetry firehose.
+    fn telemetry_tab(&self) -> &str {
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        {
+            self.remote_tab.as_str()
+        }
+        #[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
+        {
+            ""
+        }
     }
 
     /// Show the tab at `scale` device px per screen CSS px from now on, page zoom included; one
@@ -858,12 +1299,22 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// viewport at all.
     pub fn set_display_scale(&mut self, scale: f64) {
         let scale = gosub_render_pipeline::render::display_scale(scale);
-        if self.display_scale == Some(scale) {
-            return;
-        }
         // Until now the tab was drawn at the default, which may be this scale already.
         let drawn_at = self.raster_scale();
         let seen = self.media_environment().device_pixel_ratio;
+        // On its thread the document half is told of a change only: it was last told
+        // `display_scale`, which it started from, and a post on every frame would stand in the
+        // way of skipping a render nothing was posted for (`render_page`).
+        let told = matches!(self.page, Some(PageHandle::Thread(_))) && self.display_scale == Some(scale);
+        if !told {
+            self.page_task(move |page| {
+                page.set_display_scale(scale);
+                PageUpdate::Resized
+            });
+        }
+        if self.display_scale == Some(scale) {
+            return;
+        }
         self.display_scale = Some(scale);
         let relaid_remotely = self.drop_tiles_drawn_at_another_scale(drawn_at);
         // A renderer laying the page out again at the new scale styles it under the new ratio
@@ -884,14 +1335,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// ([`page_scale`](Self::page_scale)), so the tiles hold the pixels the screen shows and no
     /// more. Held to [`MIN_RASTER_SCALE`](gosub_render_pipeline::render::MIN_RASTER_SCALE)..[`MAX_RASTER_SCALE`](gosub_render_pipeline::render::MAX_RASTER_SCALE).
     pub fn raster_scale(&self) -> f64 {
-        gosub_render_pipeline::render::raster_scale(self.display_scale() * self.page_scale.scale)
+        gosub_render_pipeline::render::raster_scale(self.display_scale() * self.page_scale().scale)
     }
 
     /// Tile pixel data is sized in device pixels, so a new raster scale makes every cached tile
-    /// the wrong size for the frame about to be composited: drop them when the tiles were
-    /// `drawn_at` another. Without this the cached tiles are handed out stamped with the *new*
-    /// scale while still holding pixels rasterized at the old one, and the host places them by a
-    /// size they do not have - leaving part of the viewport unpainted.
+    /// the wrong size for the frame about to be composited: drop what this half holds when it
+    /// was `drawn_at` another. Without this the cached tiles are handed out stamped with the
+    /// *new* scale while still holding pixels rasterized at the old one, and the host places
+    /// them by a size they do not have - leaving part of the viewport unpainted. The document
+    /// half drops its own (`DocumentState::set_display_scale`).
     ///
     /// A page a resident renderer retains keeps its tiles, composited at the scale they were
     /// drawn at, and the renderer lays it out again at the new one: the page stays as the user
@@ -907,14 +1359,12 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             return true;
         }
         self.pipeline_cache = None;
-        self.scene_cache = None;
-        self.content_generation = self.content_generation.wrapping_add(1);
         // A renderer's tile hashes say nothing about the scale, so the pixels it would
         // answer `TileUnchanged` for were rasterized at the old one.
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
         self.remote_tile_memory.replace_with(std::iter::empty());
         self.tile_budget.reset();
-        self.invalidate_render();
+        self.damage.rebuild();
         self.raster_dirty = false;
         false
     }
@@ -938,7 +1388,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.damage.escalate(self.viewport_change_level());
         self.note_invalidate("viewport");
         self.pipeline_cache = None;
-        self.scene_cache = None;
         self.tile_budget.reset();
         self.raster_dirty = false;
     }
@@ -949,7 +1398,22 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// to fit. [`page_scale`](Self::page_scale) says which, and [`viewport`](Self::viewport)
     /// is the result.
     pub fn set_viewport(&mut self, screen: Viewport) {
-        let screen_moved = (self.device_viewport.width, self.device_viewport.height) != (screen.width, screen.height);
+        // A document half a renderer stands in for gets the screen when it shows the page
+        // (`show_document_half`).
+        let page_shown = self.page_shown();
+        // On its thread the document half is told of a change only: a new screen, or a page
+        // scale other than the one last resolved with it (mobile viewport handling turned on or
+        // off). Told on every draw, it would stand in the way of skipping a render nothing was
+        // posted for (`render_page`).
+        let told = matches!(self.page, Some(PageHandle::Thread(_)))
+            && (self.device_viewport.width, self.device_viewport.height) == (screen.width, screen.height)
+            && self.resolve_page_scale() == self.page_scale;
+        if page_shown && !told {
+            self.page_task(move |page| {
+                page.set_viewport(screen);
+                PageUpdate::Resized
+            });
+        }
         self.device_viewport.width = screen.width;
         self.device_viewport.height = screen.height;
         let drawn_at = self.raster_scale();
@@ -957,25 +1421,17 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let mut layout = screen;
         layout.width = self.page_scale.layout_width;
         layout.height = self.page_scale.layout_height;
+        if page_shown {
+            // The document half lays the page out; nothing here was rendered at the old size.
+            self.viewport.width = layout.width;
+            self.viewport.height = layout.height;
+            return;
+        }
         let layout_kept = (self.viewport.width, self.viewport.height) == (layout.width, layout.height);
         self.set_layout_viewport(layout);
-
-        // `device-width` follows the screen even where the layout viewport stays the same size: a
-        // screen of the same shape at another size gives the same 980px layout, and can still
-        // flip a `(device-width: ...)` query. Boxes do not move, so only a restyle is owed, and
-        // only when the cascade would come out differently.
-        if screen_moved && layout_kept && self.document.is_some() && self.viewport_change_level() == DamageLevel::Style
-        {
-            self.damage.escalate(DamageLevel::Style);
-            self.note_invalidate("viewport");
-            self.pipeline_cache = None;
-            self.scene_cache = None;
-            self.tile_budget.reset();
-            self.raster_dirty = false;
-        }
         // A layout viewport of the same size can be shown at another scale (a screen of the same
-        // shape at another size), and the tiles kept above are then drawn at the wrong one. A new
-        // size was laid out again at the new scale already.
+        // shape at another size), and the tiles kept are then drawn at the wrong one. A new size
+        // was laid out again at the new scale already.
         if layout_kept {
             self.drop_tiles_drawn_at_another_scale(drawn_at);
         }
@@ -989,6 +1445,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             return;
         }
         self.media_overrides = overrides;
+        // The document half keeps its own, shown or not, and styles a page it shows again.
+        self.page_do(move |page| page.set_media_overrides(overrides));
         self.restyle_for_media();
     }
 
@@ -1001,13 +1459,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             return;
         }
         self.dpr_override = dpr;
+        self.page_do(move |page| page.set_device_pixel_ratio(dpr));
         self.restyle_for_media();
     }
 
     /// Style the page again under the tab's media environment, which just changed. A page a
-    /// resident renderer retains is styled again there, as for a resize at the size it has.
+    /// resident renderer retains is styled again there, as for a resize at the size it has; a
+    /// document half that shows the page was told already.
     fn restyle_for_media(&mut self) {
-        if self.document.is_none() && self.document_source.is_none() {
+        if self.page.is_none() && self.document_source.is_none() {
             return;
         }
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -1015,11 +1475,13 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             self.note_invalidate("media");
             return;
         }
+        if self.page_shown() {
+            return;
+        }
         // A restyle whatever the fingerprint says: it does not see `light-dark()`.
         self.damage.escalate(DamageLevel::Style);
         self.note_invalidate("media");
         self.pipeline_cache = None;
-        self.scene_cache = None;
         self.tile_budget.reset();
         self.raster_dirty = false;
     }
@@ -1031,10 +1493,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// renderer processes today (Android has none).
     fn resolve_page_scale(&self) -> PageScale {
         let (width, height) = (self.device_viewport.width, self.device_viewport.height);
-        if self.document.is_none() || !self.mobile_viewport() {
-            return PageScale::identity(width, height);
+        match self.facts {
+            Some(facts) if self.mobile_viewport() => PageScale::resolve(width, height, facts.viewport_meta.as_ref()),
+            _ => PageScale::identity(width, height),
         }
-        PageScale::resolve(width, height, self.viewport_meta.as_ref())
     }
 
     /// Whether the embedder asked for mobile viewport handling (`useragent.viewport.mobile`).
@@ -1045,12 +1507,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// Whether the layout viewport came from the page's viewport `<meta>`, and so may be zoomed
     /// into: mobile viewport handling, on a document parsed here.
     pub(crate) fn mobile_layout(&self) -> bool {
-        self.document.is_some() && self.mobile_viewport()
+        self.page.is_some() && self.mobile_viewport()
     }
 
     /// How the layout viewport was made from the screen, and the scale the embedder shows it at.
     pub fn page_scale(&self) -> PageScale {
-        self.page_scale
+        match self.shown_facts() {
+            Some(facts) => facts.page_scale,
+            None => self.page_scale,
+        }
     }
 
     /// Update the scroll offset without triggering a full re-layout.
@@ -1062,11 +1527,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             .map(|ph| (ph - self.viewport.height as f64).max(0.0))
             .unwrap_or(f64::MAX);
         let y = y.max(0.0).min(max_y);
-        // A move that leaves the page on the same device pixel is no visible change. Callers
-        // on most paths pass whole CSS pixels; the GPU tile path passes exact offsets, and moves
-        // in device-pixel steps. Compared as rendered positions, not as a distance: a move of
-        // less than a device pixel can still cross a rounding boundary. Zoomed in, a device
-        // pixel is a smaller part of a CSS one.
+        // A move that leaves the page on the same device pixel is no visible change; see
+        // `DocumentState::set_scroll`.
         let dpr = self.raster_scale().max(self.scroll_scale);
         let device = |v: f64| (v * dpr).round();
         if device(self.scroll_x) == device(x) && device(self.scroll_y) == device(y) {
@@ -1074,11 +1536,30 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         }
         self.scroll_x = x;
         self.scroll_y = y;
+        self.scroll_from = self.seq + 1;
         self.scroll_dirty = true;
         // Compositing cannot conjure up tiles that were never rastered or were evicted, so ask
         // for a window extension rather than a full (re-laying-out) render.
-        if self.tile_budget.needs_rerender(self.page_view(), self.page_size()) {
+        if self.tile_budget().needs_rerender(self.page_view(), self.page_size()) {
             self.raster_dirty = true;
+        }
+        // The document half renders its next window around it, and hit-tests against it. On
+        // its thread it may hold a shorter page than the frame here (a render posted before
+        // this): it clamps to that, and the tab takes where it put the page.
+        if self.page_shown() {
+            self.page_task(move |page| {
+                page.set_scroll(x, y);
+                PageUpdate::Clamped(page.scroll_xy())
+            });
+        }
+    }
+
+    /// The tile budget of what this half composites: the document half's, shared through its
+    /// frame, while that half shows the page.
+    fn tile_budget(&self) -> &TileBudget {
+        match &self.frame {
+            Some(frame) if self.page_shown() => &frame.tile_budget,
+            _ => &self.tile_budget,
         }
     }
 
@@ -1124,80 +1605,48 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// How many device pixels a CSS pixel of the page is drawn over, when that is more than the
     /// raster scale: a zoomed-in page shows a scroll the raster scale would round away.
     pub fn set_scroll_scale(&mut self, scale: f64) {
+        self.page_do(move |page| page.set_scroll_scale(scale));
         self.scroll_scale = if scale.is_finite() { scale } else { 1.0 };
     }
 
     /// Reset scroll to the top (called on navigation).
     pub fn reset_scroll(&mut self) {
+        self.scroll_from = self.seq + 1;
+        self.page_do(DocumentState::reset_scroll);
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
     }
 
     #[inline]
     pub fn viewport(&self) -> &Viewport {
-        &self.viewport
+        match self.shown_facts() {
+            Some(facts) => &facts.viewport,
+            None => &self.viewport,
+        }
     }
 
     /// The device description that `@media` conditions - and viewport-relative units - resolve
-    /// against for this tab. Rebuilt per style pass rather than cached, so a settings change
-    /// takes effect on the next render without any invalidation plumbing.
-    ///
-    /// `width`/`height` are the layout viewport. `device-width`/`device-height` are the surface
-    /// the embedder renders into: the engine is never told the size of the screen itself, which
-    /// makes the legacy `device-*` features behave like their modern counterparts on a desktop,
-    /// the right answer for a maximised window and a harmless one otherwise. With mobile viewport
-    /// handling the two differ, as on a phone: a page laid out at 980px still sees the screen's
-    /// 360 as its `device-width`.
-    ///
-    /// The user's preferences come from the settings, with the tab's
-    /// [`MediaOverrides`](crate::tab::MediaOverrides) over them.
+    /// against for this tab; see [`media_environment`].
     pub(crate) fn media_environment(&self) -> MediaEnvironment {
-        let overrides = self.media_overrides;
-        let color_scheme = overrides.color_scheme.unwrap_or_else(|| {
-            match self.config_store.get_string("renderer.prefers_color_scheme").as_str() {
-                "dark" => ColorScheme::Dark,
-                _ => ColorScheme::Light,
-            }
-        });
-        let reduced_motion = overrides.reduced_motion.unwrap_or_else(|| {
-            if self.config_store.get_bool("renderer.prefers_reduced_motion") {
-                ReducedMotion::Reduce
-            } else {
-                ReducedMotion::NoPreference
-            }
-        });
-        // The tab's override, else the scale the tab is shown at, page zoom included, as
-        // browsers report a zoomed page's `devicePixelRatio`. Not the fit of a page laid out
-        // wider than the screen, which is left out as pinch zoom is.
-        let dpr = self.dpr_override.unwrap_or(self.display_scale() as f32);
-
-        let forced_colors = overrides.forced_colors.unwrap_or(ForcedColors::None);
-        // With forced colors, `prefers-contrast` must match more, less or custom (Media
-        // Queries 5, 12.4); a palette nothing says more about is custom.
-        let contrast = match (overrides.contrast.unwrap_or(Contrast::NoPreference), forced_colors) {
-            (Contrast::NoPreference, ForcedColors::Active) => Contrast::Custom,
-            (contrast, _) => contrast,
-        };
-
-        MediaEnvironment {
-            width: self.viewport.width as f32,
-            height: self.viewport.height as f32,
-            device_width: self.device_viewport.width as f32,
-            device_height: self.device_viewport.height as f32,
-            device_pixel_ratio: dpr,
-            media_type: overrides.media_type.unwrap_or(MediaType::Screen),
-            color_scheme,
-            reduced_motion,
-            contrast,
-            forced_colors,
-            // the document's own flag, not the tab's setting now: it is what the parser went by
-            scripting: self.document.as_ref().is_some_and(|doc| doc.scripting_enabled()),
+        if let Some(page) = self.shown_here() {
+            return page.media_environment();
         }
+        // the document's own flag, not the tab's setting now: it is what the parser went by
+        media_environment(
+            &self.config_store,
+            &self.viewport,
+            &self.device_viewport,
+            self.document_scripting,
+            self.media_overrides,
+            self.dpr_override,
+            self.display_scale(),
+        )
     }
 
     #[inline]
     /// Attribute this context's pipeline timings to `scope` (one navigation).
     pub(crate) fn set_timing_scope(&mut self, scope: Option<gosub_shared::timing::ScopeId>) {
+        self.page_do(move |page| page.timing_scope = scope);
         self.timing_scope = scope;
     }
 
@@ -1209,34 +1658,17 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// engine's knowledge changed; internal callers should record the narrowest [`Damage`] they
     /// can instead.
     pub fn invalidate_render(&mut self) {
+        self.page_do(DocumentState::invalidate_render);
         self.damage.rebuild();
     }
 
-    /// The damage a viewport resize causes.
-    ///
-    /// Boxes always move, so layout is the floor. Styles only go stale when the resize changes
-    /// what the cascade would produce - a `@media` condition flipping, or viewport-relative
-    /// units resolving differently - which [`Self::style_environment_fingerprint`] detects.
+    /// The damage a viewport resize causes to what this tab renders itself: a document parsed
+    /// here decides it (see `DocumentState::viewport_change_level`); otherwise a restyle. A
+    /// document half on its thread decides its own in `set_viewport` there; this damage is
+    /// only a renderer's.
     fn viewport_change_level(&self) -> DamageLevel {
-        match (self.style_environment_fingerprint(), self.style_fingerprint) {
-            // Same environment: no `@media` condition flipped and no sheet reads the viewport,
-            // so every cached computed style is still correct. Nothing that feeds the layout
-            // tree changed either - percentages and `auto` reach taffy unresolved - so the tree
-            // itself stands and only its geometry has to be recomputed.
-            (Some(new), Some(old)) if new == old => DamageLevel::Geometry,
-            _ => DamageLevel::Style,
-        }
-    }
-
-    /// Hash the style-relevant environment for the *current* viewport.
-    ///
-    /// Installs that environment on the way, because the fingerprint has to be read under the
-    /// one the next frame will use; `pipeline_build_cache` installs the same value again
-    /// before it computes anything.
-    fn style_environment_fingerprint(&self) -> Option<u64> {
-        let doc = self.document.as_ref()?;
-        install_media_environment(self.media_environment());
-        <C::CssSystem as CssSystem>::style_environment_fingerprint(doc.stylesheets())
+        self.here()
+            .map_or(DamageLevel::Style, DocumentState::viewport_change_level)
     }
 
     /// Poll whether a background media fetch (e.g. an image download started during layout) has
@@ -1244,14 +1676,21 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// dirty and report `true` so the caller can also wake its own draw loop. The completion flag
     /// is consumed (cleared) by this call.
     pub fn poll_media_completed(&mut self) -> bool {
+        if let Some(landed) = self.shown_page_task_here(DocumentState::poll_media_completed) {
+            return landed;
+        }
+        // The document half on its thread shares the store: the flag is taken here, the layout
+        // it owes is noted there, before any render posted after this.
+        if self.page_shown() && self.here().is_none() {
+            let landed = self.media_store.take_completed();
+            if landed {
+                self.page_do(DocumentState::media_landed);
+            }
+            return landed;
+        }
         if self.media_store.take_completed() {
             self.note_invalidate("media");
-            // The image's intrinsic size may only now be known, so boxes can move - but no
-            // selector's answer changed, so cached styles stay valid.
             self.damage.escalate(DamageLevel::Layout);
-            // Cached tile pixels must go too. A tile's key hashes the media id and box, not
-            // whether the media had loaded, so a tile rasterized before an image with a fixed
-            // size arrived keeps its key afterwards and would be reused without the image.
             if let Some(cache) = self.pipeline_cache.as_mut() {
                 cache.tile_pixel_cache.clear();
             }
@@ -1261,149 +1700,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         }
     }
 
-    /// The adapter this frame's render tree is built from, with its style cache invalidated to
-    /// exactly the extent the accumulated damage calls for.
-    ///
-    /// The adapter carries the per-node computed-style cache, so it is kept across frames: it
-    /// used to be rebuilt on every pass, which threw every cached style away and made a resize
-    /// restyle the whole document even when nothing about the cascade had changed. A new
-    /// document drops it (see [`Self::set_document`]).
-    fn prepare_adapter(&mut self) -> Option<Arc<GosubDocumentAdapter<C>>> {
-        let adapter = match &self.document_adapter {
-            Some(adapter) => Arc::clone(adapter),
-            None => {
-                let doc = self.document.as_ref()?;
-                let adapter = Arc::new(GosubDocumentAdapter::<C>::new(Arc::clone(doc)));
-                adapter.set_interaction(InteractionSnapshot::new::<C>(&self.interaction, doc));
-                self.document_adapter = Some(Arc::clone(&adapter));
-                adapter
-            }
-        };
-
-        Some(adapter)
-    }
-
-    /// Hand the adapter the interaction state as it is now, read against the tree as it is now:
-    /// what this pass styles and paints with. Entries for deleted nodes are dropped here.
-    /// Every pass goes through here first: [`Self::refresh_pipeline_cache`] for the tiles
-    /// (full, raster window, paint-only) and [`Self::rebuild_scene_cache_if_needed`] for the
-    /// GPU scene.
-    fn sync_interaction(&mut self) {
-        let Some(doc) = &self.document else {
-            return;
-        };
-        self.interaction.prune::<C>(doc);
-        if let Some(adapter) = &self.document_adapter {
-            adapter.set_interaction(InteractionSnapshot::new::<C>(&self.interaction, doc));
-        }
-    }
-
-    /// Drop exactly as much of the cached computed styles as the accumulated damage requires.
-    ///
-    /// Runs on *every* frame that rebuilds, including the geometry-only path. That path does not
-    /// re-read styles for layout - it reuses the taffy tree - but painting still reads them, so
-    /// a `:hover` change landing in the same frame as a resize would otherwise repaint from a
-    /// stale cache.
-    fn invalidate_damaged_styles(&mut self) {
-        let Some(adapter) = self.document_adapter.as_ref() else {
-            return;
-        };
-        if self.damage.level().needs_restyle() {
-            // The cascade would answer differently now, so nothing cached survives.
-            adapter.clear_style_cache();
-        } else {
-            // Only what the damage names needs re-evaluating; everything else keeps its styles.
-            adapter.invalidate_style_for_nodes(self.damage.nodes());
-        }
-    }
-
-    /// Stages 1-3: produce this frame's layer list, and the page height that falls out of it.
-    ///
-    /// Two paths. When the damage is only [`DamageLevel::Geometry`] and a layout tree is
-    /// retained, taffy is re-run over that tree - skipping the render-tree build and the tree
-    /// construction inside layout, which together are the larger half of the pipeline. Anything
-    /// stronger rebuilds from the document.
-    fn build_layer_list(&mut self, media_env: MediaEnvironment) -> Option<(Arc<LayerList>, f64)> {
-        // Install the environment that `@media` conditions and viewport-relative CSS units
-        // (vw/vh/vmin/vmax, incl. inside clamp()) resolve against. Must precede parse(), which
-        // computes styles for display:none filtering.
-        install_media_environment(media_env);
-        // Before anything is measured: a web font whose condition now holds is set in from here.
-        let _ = self.register_deferred_fonts();
-        self.invalidate_damaged_styles();
-
-        let vp_dim = if self.viewport.width > 0 && self.viewport.height > 0 {
-            Some(PipelineDimension::new(
-                self.viewport.width as f64,
-                self.viewport.height as f64,
-            ))
-        } else {
-            None
-        };
-
-        if !self.damage.level().needs_layout_tree() {
-            if let Some(retained) = self.retained_layout.as_mut() {
-                let ts2 = timing_start!(gosub_shared::timing::Timing::PipelineLayout);
-                // Free while nothing else holds the tree, which is why the caller drops the
-                // previous frame's caches first: they are what would otherwise share it.
-                let tree = Arc::make_mut(&mut retained.layout_tree);
-                retained.layouter.relayout(tree, vp_dim);
-                timing_stop!(ts2);
-
-                let layout_tree = Arc::clone(&retained.layout_tree);
-                let page_height = layout_tree.root_dimension.height;
-                let ts3 = timing_start!(gosub_shared::timing::Timing::PipelineLayering);
-                let layer_list = Arc::new(LayerList::new(layout_tree));
-                timing_stop!(ts3);
-                return Some((layer_list, page_height));
-            }
-        }
-
-        let adapter = self.prepare_adapter()?;
-
-        // Stage 1: render tree
-        let ts1 = timing_start!(gosub_shared::timing::Timing::PipelineRenderTree);
-        let mut render_tree = RenderTree::new(adapter);
-        if let Err(e) = render_tree.parse() {
-            // The layouter tolerates a tree without a root; the frame degrades to empty.
-            log::error!("Failed to build render tree: {e}");
-        }
-        timing_stop!(ts1);
-
-        // Stage 2: layout
-        let ts2 = timing_start!(gosub_shared::timing::Timing::PipelineLayout);
-        // Share the rasterizer's font system so layout and rendering measure/draw against the
-        // same font collection (and it's created once, not per layout pass). Backends without a
-        // FontSystem (null, Cairo/Pango) fall back to the layouter's own instance.
-        let mut layouter = match self.rasterizer.as_deref().and_then(|r| r.font_system()) {
-            Some(font_system) => TaffyLayouter::with_font_system(font_system),
-            None => TaffyLayouter::new(),
-        };
-        // Share the persistent media store so resources loaded during layout are visible to the
-        // rasterizer (which resolves them by id). Otherwise every image renders as a placeholder.
-        layouter.set_media_store(Arc::clone(&self.media_store));
-        let layout_tree = Arc::new(layouter.layout(render_tree, vp_dim, 1.0));
-        timing_stop!(ts2);
-
-        let page_height = layout_tree.root_dimension.height;
-        self.retained_layout = Some(RetainedLayout {
-            layouter,
-            layout_tree: Arc::clone(&layout_tree),
-        });
-
-        // Stage 3: layering
-        let ts3 = timing_start!(gosub_shared::timing::Timing::PipelineLayering);
-        let layer_list = Arc::new(LayerList::new(layout_tree));
-        timing_stop!(ts3);
-        Some((layer_list, page_height))
-    }
-
-    /// Full pipeline rebuild (stages 1–6): re-tiles and re-rasterizes the whole page,
-    /// carrying over the previous tile-pixel cache, then clears the content dirty flags.
-    /// Shared by [`Self::rebuild_pipeline_cache_if_needed`] and
-    /// [`Self::rebuild_render_list_if_needed`].
+    /// A full render of what this tab does not lay out itself: a renderer process renders the
+    /// page, or there is nothing to render.
     fn rebuild_full_pipeline(&mut self) {
-        self.content_generation = self.content_generation.wrapping_add(1);
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
         if self.remote_render_active() {
             let rendered_at = (self.scroll_x, self.scroll_y);
@@ -1443,120 +1742,111 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 }
                 Err(error) => {
                     log::warn!("out-of-process render of an internal page failed ({error}); rendering it in-process");
+                    self.show_document_half();
+                    return;
                 }
             }
         }
-        // `pipeline_build_cache` is synchronous - no await can move this work to another
-        // thread mid-flight - so a thread-local scope attributes every span it records,
-        // including the rasterizer's (whose timers run on this thread, outside its rayon
-        // par_iter), to the navigation that owns the document.
-        let _scope = self.timing_scope.map(gosub_shared::timing::enter_scope);
-
-        let media_env = self.media_environment();
-
-        // Drop the previous frame's cache before laying out, keeping only its pixels. It holds
-        // the other handle on the retained layout tree, and a geometry-only pass has to be the
-        // sole owner or `Arc::make_mut` copies the whole tree instead of reusing it.
-        let prev_tile_cache = self
-            .pipeline_cache
-            .take()
-            .map(|mut c| std::mem::take(&mut c.tile_pixel_cache))
-            .unwrap_or_default();
-
-        if let Some((layer_list, page_height)) = self.build_layer_list(media_env) {
-            // Before the window is chosen: it is rastered around the offset.
-            self.clamp_scroll_to(page_height);
-            self.pipeline_cache = Some(pipeline_build_cache(
-                layer_list,
-                page_height,
-                &self.viewport,
-                (self.scroll_x, self.scroll_y),
-                self.rasterizer.as_deref(),
-                self.raster_strategy,
-                prev_tile_cache,
-                self.media_store.clone(),
-                self.config_store.get_uint("renderer.tile.size") as f64,
-                self.raster_scale(),
-            ));
-        }
-        self.note_rastered_window();
-        self.enforce_tile_budget(true);
+        // No document here to lay out.
+        self.pipeline_cache = None;
+        self.tile_budget.note_full_raster();
         self.raster_dirty = false;
-        // Everything the damage described has now been redone, and the styles in the cache
-        // were computed under this environment.
         self.damage = Damage::none();
-        self.style_fingerprint = self.style_environment_fingerprint();
     }
 
-    /// Extend the raster window around the current scroll position, re-using the cached layout.
-    /// Falls back to a full rebuild when there is no cache to extend.
+    /// An internal page whose renderer failed is shown by its document half from here, until the
+    /// next full render tries the renderer again (`retry_renderer`), or a pass of the renderer
+    /// lands (`poll_remote_passes`). The one way in; [`Self::show_renderer`] is the one way out.
+    /// Renders nothing: the caller hands the frame it was building to the document half.
+    ///
+    /// What both halves hold for the page goes with it: where it is scrolled to (clamped to the
+    /// renderer's page) and the screen. The hover is this half's, and the document half was
+    /// told of it (`share_hover`). The scene epoch is the tab half's throughout.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    fn show_document_half(&mut self) {
+        self.pipeline_cache = None;
+        self.raster_dirty = false;
+        self.scroll_dirty = false;
+        self.damage = Damage::none();
+        self.hover_probe = None;
+        let hover_rerenders = !matches!(self.remote_renderer, Some(RemoteRenderer::Resident { .. }));
+        let (screen, scroll) = (self.device_viewport, (self.scroll_x, self.scroll_y));
+        // the page is where the tab has it now, whatever a scroll posted before answers
+        self.scroll_from = self.seq + 1;
+        let shown = self.page_do(move |page| {
+            page.hover_rerenders = hover_rerenders;
+            page.set_viewport(screen);
+            (page.scroll_x, page.scroll_y) = scroll;
+            page.invalidate_render();
+        });
+        if shown {
+            self.local_fallback = true;
+            self.handovers += 1;
+        }
+    }
+
+    /// The renderer shows the page again: the way back from [`Self::show_document_half`].
+    /// Where the page is scrolled to comes back to the tab half; what the document half
+    /// rendered goes, so input does not hit-test a layout no longer shown. Damage the document
+    /// half has not rendered yet (a resize, a hover) is the renderer's to render now.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    fn show_renderer(&mut self) {
+        if !self.local_fallback {
+            return;
+        }
+        // The answer of a document half on its thread comes later: what the tab did since is
+        // newer than it. A full render sent since covers the damage owed, a scroll of the tab
+        // since is where the page is (`scroll_from`), and a fall back since gave the document
+        // half what the tab had then.
+        let renders_at = self.remote_epoch();
+        self.handovers += 1;
+        let handover = self.handovers;
+        let asked = self.page_task(move |page| {
+            page.drop_render();
+            PageUpdate::HandedBack {
+                handover,
+                renders_at,
+                scroll: page.scroll_xy(),
+                owed: page.damage.level(),
+            }
+        });
+        if !asked {
+            return;
+        }
+        self.local_fallback = false;
+        self.hover_probe = None;
+        // What this half composited of the document half's frame, and what it decided against
+        // it, go too: the renderer's passes say what is owed from here.
+        self.frame = None;
+        self.raster_dirty = false;
+    }
+
+    /// The next full render of an internal page shown by its document half goes to its renderer
+    /// again, as it would have without the fall back: damage that needs geometry, on either half
+    /// (a failed or lost renderer pass marks the tab's).
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    fn retry_renderer(&mut self) {
+        let Some(facts) = self.facts.filter(|_| self.local_fallback) else {
+            return;
+        };
+        if facts.needs_geometry || self.damage.level().needs_geometry() {
+            self.show_renderer();
+            self.damage.rebuild();
+        }
+    }
+
+    /// Extend the raster window around the current scroll position. A resident renderer
+    /// retains the page and extends the window on request; any other remote render already
+    /// covers the whole page, so there is nothing to extend. Falls back to a full render when
+    /// there is no page held.
     fn extend_raster_window(&mut self) {
-        let Some(old_cache) = self.pipeline_cache.take() else {
+        if self.pipeline_cache.is_none() {
             self.rebuild_full_pipeline();
             return;
-        };
-        let PipelineCache {
-            layer_list,
-            tile_list,
-            page_height,
-            page_width,
-            tile_pixel_cache,
-            tiles,
-            cached_tiles,
-            hit_regions,
-            fragment_targets,
-            scale,
-        } = old_cache;
-
-        // A remotely rendered page has no local layer list to re-tile from.
-        // A resident renderer retains the page and extends the window on
-        // request; any other remote render already covers the whole page, so
-        // there is nothing to extend. Either way the cache goes back first.
-        let Some(tile_list) = tile_list else {
-            self.pipeline_cache = Some(PipelineCache {
-                tiles,
-                page_height,
-                page_width,
-                cached_tiles,
-                layer_list,
-                hit_regions,
-                fragment_targets,
-                tile_list: None,
-                tile_pixel_cache,
-                scale,
-            });
-            // The window is noted when the pass lands (`poll_remote_passes`).
-            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-            self.try_remote_scroll();
-            self.raster_dirty = false;
-            return;
-        };
-
-        // A zoom tile is painted from the page tiles under it, and a cell can reach past the
-        // rows those covered. Once the grid moves, what lies there may have tiles, so the cells
-        // over the rows it gained are painted again on the next fill.
-        let tiled_before = self.zoom_tiles.is_some().then(|| tile_list.tiled_rows());
-        self.pipeline_cache = Some(pipeline_extend_raster(
-            tile_list,
-            page_height,
-            tiles,
-            &self.viewport,
-            (self.scroll_x, self.scroll_y),
-            self.rasterizer.as_deref(),
-            self.raster_strategy,
-            tile_pixel_cache,
-            self.media_store.clone(),
-            self.config_store.get_uint("renderer.tile.size") as f64,
-            self.raster_scale(),
-        ));
-        let tiled_after = self.pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
-        if let (Some(zoom), Some(before), Some(after)) = (self.zoom_tiles.as_mut(), tiled_before, tiled_after) {
-            zoom.forget_gained_rows(&before, &after.tiled_rows());
         }
-        self.note_rastered_window();
-        // Anything evicted that fell back inside the window has just been rastered again.
-        self.tile_budget.note_full_raster();
-        self.enforce_tile_budget(false);
+        // The window is noted when the pass lands (`poll_remote_passes`).
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        self.try_remote_scroll();
         self.raster_dirty = false;
     }
 
@@ -1610,34 +1900,13 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     /// Record the window now rastered, so scrolling can tell when it reaches unbaked content.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     fn note_rastered_window(&self) {
         let Some(cache) = self.pipeline_cache.as_ref() else {
             return;
         };
         let page = PipelineDimension::new(cache.page_width, cache.page_height);
         self.tile_budget.note_rastered_window(self.page_view(), page);
-    }
-
-    /// Apply the `renderer.tile.cache_budget_bytes` budget to the current pipeline cache, evicting
-    /// LRU tiles outside the raster window. `full_raster` marks that every tile in the window was
-    /// just re-rasterized, so previously evicted regions are live again.
-    fn enforce_tile_budget(&mut self, full_raster: bool) {
-        if full_raster {
-            self.tile_budget.note_full_raster();
-        }
-        let view = self.page_view();
-        let Some(cache) = self.pipeline_cache.as_mut() else {
-            return;
-        };
-        let scale = cache.scale;
-        let budget = self.config_store.get_uint("renderer.tile.cache_budget_bytes");
-        let report = self
-            .tile_budget
-            .enforce(&mut cache.tiles, &mut cache.tile_pixel_cache, view, budget, scale);
-        if report.evicted_tiles > 0 {
-            // The compositor tile list must not keep evicted pixels alive; rebuild it.
-            cache.cached_tiles = Arc::new(cpu_cached_tiles(&cache.tiles));
-        }
     }
 
     /// Whether the current document is one of the engine's own pages.
@@ -1924,8 +2193,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let unprompted = InputProvenance {
             pointer: false,
             chord: ClipboardChord::None,
+            scroll_key: None,
         };
-        self.remote_effects.extend(
+        self.input_effects.extend(
             page.effects
                 .into_iter()
                 .filter(|effect| matches!(effect, crate::fork_server::protocol::Effect::Focus { .. }))
@@ -2149,6 +2419,24 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
         match result {
             Ok(page) if !stale => {
+                // The renderer is back for an internal page its document half shows: the
+                // renderer shows it again. A pass of part of the page (input, scroll, hover)
+                // has no tiles here to land on, so the renderer sends the whole page, laid out
+                // again for the screen of now (it may hold the page at the size before a resize
+                // here) but not built again, and the document half shows the page until it
+                // lands. A full render would build it again from its source, and what the user
+                // did on it there (typed text, focus) would be gone.
+                if self.local_fallback && !page.summary.no_page {
+                    if matches!(inflight.what, PassKind::Media | PassKind::Resize) {
+                        self.show_renderer();
+                    } else if !self.try_remote_pass(RemotePass::Resize((
+                        self.viewport.width as f64,
+                        self.viewport.height as f64,
+                    ))) {
+                        self.show_renderer();
+                        self.damage.rebuild();
+                    }
+                }
                 // The renderer no longer has this page (replaced after a
                 // crash, or past its retained-page limit): only a full render
                 // gets the tiles back.
@@ -2178,7 +2466,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                         exchange,
                     );
                     let relaid = !page.hit_regions.is_empty();
-                    let effects = std::mem::take(&mut self.remote_effects);
+                    let effects = std::mem::take(&mut self.input_effects);
                     let mut effects = effects;
                     effects.extend(page.effects.iter().cloned().map(|effect| (provenance, effect)));
                     let (regions, page_height, page_width, fragment_targets) = (
@@ -2200,7 +2488,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                         self.clamp_scroll_within(page_height, inflight.viewport_height);
                         self.recheck_viewport();
                     }
-                    self.remote_effects = effects;
+                    self.input_effects = effects;
                     self.scroll_dirty = true;
                 } else if matches!(inflight.what, PassKind::Media | PassKind::Resize) {
                     // A whole page, like a navigate: what came back replaces
@@ -2304,16 +2592,153 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         true
     }
 
-    /// The user acted on a page a resident renderer retains: send the event
-    /// there, or queue it behind the pass in flight. False when this tab does
-    /// not render through a resident renderer, so the caller handles the
-    /// input in-process as before.
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    pub fn remote_input(&mut self, event: crate::fork_server::protocol::InputEvent) -> bool {
-        if !self.remote_input_available() {
-            return false;
+    /// The user acted on the page: the event goes where the page's DOM is, to a resident
+    /// renderer that retains it (sent, or queued behind the pass in flight) or to the document
+    /// half. What it asks of the tab comes back as effects ([`Self::take_input_effects`]).
+    /// `None` when neither holds the page, so the caller handles what it can itself.
+    pub fn input(&mut self, event: crate::fork_server::protocol::InputEvent) -> Option<InputTaken> {
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        if self.remote_input_available() {
+            return self
+                .try_remote_pass(RemotePass::Input(event, (self.scroll_x, self.scroll_y)))
+                .then_some(InputTaken::Renderer);
         }
-        self.try_remote_pass(RemotePass::Input(event, (self.scroll_x, self.scroll_y)))
+        // A document parsed here takes its input whether or not a renderer shows it (see
+        // `show_document_half`).
+        let provenance = InputProvenance::of(&event);
+        // A pointer move that resizes a textarea lays the page out again: the frame tick paces
+        // those, as the tab worker does for one answered here.
+        let paced = matches!(event, crate::fork_server::protocol::InputEvent::PointerMove { .. });
+        // On its thread the page's scripts see the mouse first (see `mouse`)
+        if let Some(PageHandle::Thread(thread)) = self.page.as_mut() {
+            let take = move |page: &mut DocumentState<C>, scripts: &mut crate::engine::script::Scripts<'_>| {
+                let before = page.damage.reports();
+                let effects = page.input_with_scripts(event, scripts);
+                let changed = page.damage.reports() != before;
+                PageUpdate::Effects {
+                    provenance,
+                    effects,
+                    changed: changed.then_some(if paced { Repaint::Paced } else { Repaint::Now }),
+                }
+            };
+            // a thread that is gone says so when the replies are taken
+            if let Ok(seq) = thread.post_with_scripts(take) {
+                self.seq = seq;
+            }
+            return Some(InputTaken::Posted);
+        }
+        let take = move |page: &mut DocumentState<C>| {
+            // What this event changed, not what was pending before it: a half a renderer stands
+            // in for keeps the damage it was made with.
+            let before = page.damage.reports();
+            let effects = page.input(event);
+            (effects, page.damage.reports() != before)
+        };
+        let (effects, changed) = self.page_task_here(take)?;
+        self.input_effects
+            .extend(effects.into_iter().map(|effect| (provenance, effect)));
+        Some(InputTaken::Document { changed })
+    }
+
+    /// A form a page's script submitted (a submit button's `click()`, its `submit` event not
+    /// canceled): the request the user's click would make goes out with the input effects
+    /// ([`Self::take_input_effects`]). The form's constraints are not checked for it.
+    pub(crate) fn submit_form(
+        &mut self,
+        form: gosub_shared::node::NodeId,
+        submitter: Option<gosub_shared::node::NodeId>,
+    ) {
+        let request = move |page: &mut DocumentState<C>| {
+            let doc = page.document()?.clone();
+            let base = doc.url()?;
+            crate::engine::form::submission(&doc, &page.interaction_snapshot(), form, submitter, &base)
+        };
+        // asked for by no input the user made
+        let provenance = InputProvenance {
+            pointer: false,
+            chord: ClipboardChord::None,
+            scroll_key: None,
+        };
+        self.page_task(move |page| PageUpdate::Effects {
+            provenance,
+            effects: request(page)
+                .map(|submission| crate::fork_server::protocol::Effect::Navigate {
+                    url: submission.url.to_string(),
+                    post: submission.post,
+                    body: submission.body,
+                    referrer_policy: submission.referrer_policy.map(Into::into),
+                })
+                .into_iter()
+                .collect(),
+            changed: None,
+        });
+    }
+
+    /// The document moved from `old_url` to another entry of its own, at `new_url`, without a
+    /// load: a fragment, or a traversal to an entry it made. `state` is the key its scripts keep
+    /// the entry's state under. Its `popstate` listeners hear of it, then its `hashchange` ones
+    /// when the fragment changed (HTML 7.4.6.2, "update document for history step
+    /// application"), and `location` says the new URL.
+    pub(crate) fn same_document_navigated(&mut self, old_url: String, new_url: String, state: Option<u64>) {
+        use crate::engine::input::EventHost as _;
+        use gosub_interface::script::{DomEvent, EventDetail, EventTarget};
+        let fragment = |url: &str| url.split_once('#').map(|(_, fragment)| fragment.to_owned());
+        let hashchange = fragment(&old_url) != fragment(&new_url);
+        let fire = move |page: &mut DocumentState<C>| {
+            let before = page.damage.reports();
+            let url = new_url.clone();
+            page.fire(DomEvent::new(
+                EventTarget::Window,
+                "popstate",
+                false,
+                false,
+                EventDetail::PopState { url, state },
+            ));
+            if hashchange {
+                page.fire(DomEvent::new(
+                    EventTarget::Window,
+                    "hashchange",
+                    false,
+                    false,
+                    EventDetail::HashChange { old_url, new_url },
+                ));
+            }
+            if page.damage.reports() != before {
+                PageUpdate::Changed(Repaint::Now)
+            } else {
+                PageUpdate::Nothing
+            }
+        };
+        self.page_task(fire);
+    }
+
+    /// What the answers of the document half on its thread asked of the tab worker since the
+    /// last call; see [`PageNotes`].
+    pub(crate) fn take_page_notes(&mut self) -> PageNotes {
+        std::mem::take(&mut self.page_notes)
+    }
+
+    /// Whether answers of the document half on its thread are still to be applied: the tab
+    /// worker waits for them ([`Self::page_replies_ready`]) and applies them
+    /// ([`Self::apply_page_replies_through`]).
+    pub(crate) fn page_replies_due(&self) -> bool {
+        matches!(&self.page, Some(PageHandle::Thread(thread)) if thread.waiting())
+    }
+
+    /// Whether the document half is on its thread: the tab worker waits on it
+    /// ([`Self::page_replies_ready`]) for its answers and for the thread ending.
+    pub(crate) fn page_on_thread(&self) -> bool {
+        matches!(&self.page, Some(PageHandle::Thread(_)))
+    }
+
+    /// Wait until an answer of the document half on its thread is in, or its thread is gone,
+    /// also with nothing posted. Cancel safe. Pending while there is no document half on a
+    /// thread.
+    pub(crate) async fn page_replies_ready(&mut self) {
+        match self.page.as_mut() {
+            Some(PageHandle::Thread(thread)) => thread.ready().await,
+            _ => std::future::pending().await,
+        }
     }
 
     /// Whether input goes out of process: a resident renderer retains this
@@ -2356,11 +2781,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.remote_input_queue.push_back((event, scroll));
     }
 
-    /// What input passes asked of the broker since the last call, each with
-    /// what produced it. The tab worker judges every one before acting.
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    pub fn take_remote_effects(&mut self) -> Vec<(InputProvenance, crate::fork_server::protocol::Effect)> {
-        std::mem::take(&mut self.remote_effects)
+    /// What input asked of the tab since the last call, each with what produced it. The tab
+    /// worker judges every one before acting.
+    pub fn take_input_effects(&mut self) -> Vec<(InputProvenance, crate::fork_server::protocol::Effect)> {
+        std::mem::take(&mut self.input_effects)
     }
 
     /// Fold one pass's tiles and evictions into this tab's remote tile set.
@@ -2379,23 +2803,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         cache.tiles = baked;
     }
 
-    /// Bring the pipeline cache up to date with whatever damage has accumulated.
-    ///
-    /// Three tiers, cheapest first:
-    /// - **Paint** ([`DamageLevel::Paint`]): reuse the cached layout tree and repaint only the
-    ///   tiles the damage rects cover, re-evaluating CSS for the damaged nodes alone. `:hover`
-    ///   and `:focus` land here.
-    /// - **Raster window**: layout and paint both still hold; the scroll just moved far enough
-    ///   that more of the page needs rasterizing.
-    /// - **Full pipeline** ([`DamageLevel::Layout`] and above): stages 1-6 over the whole page.
-    ///
-    /// Shared by [`Self::rebuild_pipeline_cache_if_needed`] and
-    /// [`Self::rebuild_render_list_if_needed`] so both backends make the same choice.
+    /// Bring what this tab holds of a page rendered elsewhere up to date with the damage: a
+    /// full render, a raster-window extension, or a repaint, cheapest that covers it. A
+    /// document parsed here does the same in `DocumentState::refresh_pipeline_cache`.
     fn refresh_pipeline_cache(&mut self) {
-        self.sync_interaction();
-        // The tiers that paint without styling (a repaint, a window extension) still draw
-        // engine controls in the tab's colour scheme, which they read off this thread.
-        install_media_environment(self.media_environment());
         let level = self.damage.level();
         if level.needs_geometry() {
             self.rebuild_full_pipeline();
@@ -2406,81 +2817,100 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         }
     }
 
-    /// Paint-only repaint: reuse the cached layout tree, skip stages 1-2, and touch only the
-    /// tiles the damage covers. Falls back to a full rebuild when there is no cache to reuse.
+    /// Paint damage on a page rendered elsewhere: a resident renderer retains the page and
+    /// repaints for us; a one-shot one renders again instead (see `update_hover`).
     fn repaint_damaged(&mut self) {
-        let Some(old_cache) = self.pipeline_cache.take() else {
+        if self.pipeline_cache.is_none() {
             self.rebuild_full_pipeline();
             return;
-        };
-        // A remotely rendered page has no layer list to repaint from. A resident renderer
-        // retains the page and repaints for us; a one-shot one renders again instead (see
-        // `update_hover`).
-        let Some(layer_list) = old_cache.layer_list.clone() else {
-            self.pipeline_cache = Some(old_cache);
-            self.damage = Damage::none();
-            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-            self.try_remote_hover();
-            return;
-        };
-        let PipelineCache {
-            page_height,
-            tile_pixel_cache: prev_tile_cache,
-            tiles: prev_baked_tiles,
-            ..
-        } = old_cache;
-
-        let damage = self.damage.take();
-        // The page's tiles are painted again under the damage, and so are the zoom tiles there.
-        if let (Some(zoom), Some(rect)) = (self.zoom_tiles.as_mut(), damage.bounding_rect()) {
-            zoom.forget(rect);
         }
-        self.pipeline_cache = Some(pipeline_repaint_damaged(
-            layer_list,
-            page_height,
-            prev_baked_tiles,
-            damage.bounding_rect(),
-            damage.nodes(),
-            &self.viewport,
-            self.rasterizer.as_deref(),
-            self.raster_strategy,
-            prev_tile_cache,
-            self.media_store.clone(),
-            self.config_store.get_uint("renderer.tile.size") as f64,
-            self.repaint_band(),
-            self.raster_scale(),
-        ));
-        self.enforce_tile_budget(false);
-    }
-
-    /// The tiles a paint-only repaint covers: the window around the viewport, stretched over the
-    /// rows last rasterized. Scrolling inside those composites what is baked without another
-    /// pass, so a damaged tile there that is not repainted would show stale until then. Rows
-    /// rasterized away from the window (a jump not yet followed by its pass) are left out: that
-    /// pass re-rasters around the viewport, and stretching to them would tile the gap between.
-    fn repaint_band(&self) -> TileBand {
-        let vp_h = self.viewport.height as f64;
-        let band = window_band(self.scroll_y, vp_h);
-        match (band, self.tile_budget.rastered_band()) {
-            (TileBand::Rows { lo, hi, vp_h }, Some((rlo, rhi))) if rlo < hi && rhi > lo => TileBand::Rows {
-                lo: lo.min(rlo),
-                hi: hi.max(rhi),
-                vp_h,
-            },
-            (band, _) => band,
-        }
+        self.damage = Damage::none();
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        self.try_remote_hover();
     }
 
     /// Rebuild stages 1-6 (pipeline cache) if content has changed, without building a display
     /// list. Used by TileCache backends (Cairo, Skia, Vello) which composite tiles directly
     /// on the host thread and never consume the render list.
     pub fn rebuild_pipeline_cache_if_needed(&mut self) {
-        if self.damage.is_none() && !self.scroll_dirty && !self.raster_dirty {
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        self.retry_renderer();
+        if !self.page_shown() {
+            if self.damage.is_none() && !self.scroll_dirty && !self.raster_dirty {
+                return;
+            }
+            self.refresh_pipeline_cache();
+            if !self.page_shown() {
+                self.scroll_dirty = false;
+                self.scene_epoch = self.scene_epoch.wrapping_add(1);
+                return;
+            }
+            // an internal page whose renderer just failed: the document half renders it
+        }
+        let rendered = self.render_page(DocumentState::rebuild_pipeline_cache_if_needed);
+        self.composited_scroll(rendered);
+    }
+
+    /// Have the document half that shows the page render with `render`. At once when it is
+    /// here: whether that took a new frame. Posted when it is on its thread: the frame is taken
+    /// when the reply is applied, and the one held is composited until then (`false`); not
+    /// posted again behind one with nothing posted between them. A relayout that left the
+    /// page shorter than the scroll offset comes back with it, and the tab follows the offset.
+    fn render_page(&mut self, render: fn(&mut DocumentState<C>)) -> bool {
+        if !matches!(self.page, Some(PageHandle::Thread(_))) {
+            let render = move |page: &mut DocumentState<C>| {
+                render(page);
+                page.take_scroll_clamped()
+            };
+            if let Some(Some(at)) = self.page_task_here(render) {
+                self.follow_page_clamp(at);
+            }
+            return self.sync_frame();
+        }
+        // Nothing posted since the last render: it covers what there is to render, unless its
+        // answer says it left some.
+        if let Some(last) = self.render_post {
+            let answered = self.acked >= last.seq;
+            if last.covers == self.seq && (!answered || !self.page_needs_render()) {
+                return false;
+            }
+        }
+        self.page_task(move |page| {
+            render(page);
+            page.take_scroll_clamped()
+                .map_or(PageUpdate::Nothing, PageUpdate::Clamped)
+        });
+        self.render_post = Some(RenderPost {
+            seq: self.seq,
+            covers: self.seq,
+        });
+        false
+    }
+
+    /// The document half here pulled the scroll offset to `at`, onto a page a relayout made
+    /// shorter: the tab takes it, as from `clamp_scroll_to`.
+    fn follow_page_clamp(&mut self, at: (f64, f64)) {
+        if at == (self.scroll_x, self.scroll_y) {
             return;
         }
-        self.refresh_pipeline_cache();
-        self.scroll_dirty = false;
-        self.scene_epoch = self.scene_epoch.wrapping_add(1);
+        (self.scroll_x, self.scroll_y) = at;
+        self.scroll_dirty = true;
+        self.scroll_clamped = true;
+    }
+
+    /// The frame the document half just rendered (`rendered`, or the one held) covers the
+    /// scroll: what was owed for it is done, and a scroll alone is a new scene.
+    fn composited_scroll(&mut self, rendered: bool) {
+        self.raster_dirty = false;
+        if std::mem::take(&mut self.scroll_dirty) && !rendered {
+            self.scene_epoch = self.scene_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Whether the document half that shows the page has content to render, or tiles to add for
+    /// where it is scrolled to: what the frame here does not cover.
+    fn page_needs_render(&self) -> bool {
+        self.shown_facts().is_some_and(|facts| facts.needs_render)
     }
 
     /// Build/refresh the device-agnostic render list if needed.
@@ -2489,133 +2919,132 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// tier that covers it; a scroll-only change re-composites the cached tiles at the new
     /// offset with no layout or rasterization work.
     pub fn rebuild_render_list_if_needed(&mut self) {
-        if self.damage.is_none() && !self.scroll_dirty && !self.raster_dirty {
-            return;
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        self.retry_renderer();
+        if !self.page_shown() {
+            if self.damage.is_none() && !self.scroll_dirty && !self.raster_dirty {
+                return;
+            }
+            self.refresh_pipeline_cache();
         }
-
-        self.refresh_pipeline_cache();
+        // Shown here, or an internal page whose renderer just failed: the document half
+        // renders what the frame does not cover.
+        if self.page_shown() {
+            let needs_render = self.page_needs_render();
+            if !needs_render && !self.scroll_dirty && !self.list_behind {
+                return;
+            }
+            if needs_render {
+                self.render_page(DocumentState::rebuild_pipeline_cache_if_needed);
+            }
+            self.raster_dirty = false;
+        }
 
         let mut rl = RenderList::default();
         rl.items.push(DisplayItem::Clear {
             color: parse_clear_color(&self.config_store.get_string("renderer.clear_color")),
         });
-        if let Some(cache) = &self.pipeline_cache {
+        if let Some((tiles, scale)) = self.composited_tiles() {
             pipeline_composite(
-                cache,
+                tiles,
                 self.scroll_x,
                 self.scroll_y,
                 self.viewport.width as f64,
                 self.viewport.height as f64,
-                cache.scale,
+                scale,
                 &mut rl,
             );
-            self.tile_budget.touch_composited(
-                &cache.tiles,
+            self.tile_budget().touch_composited(
+                tiles,
                 self.scroll_x,
                 self.scroll_y,
                 self.viewport.width as f64,
                 self.viewport.height as f64,
-                cache.scale,
+                scale,
             );
         }
         self.render_list = rl;
+        self.list_behind = false;
 
         self.scroll_dirty = false;
         self.scene_epoch = self.scene_epoch.wrapping_add(1);
     }
 
-    /// GPU-scene path: rebuild the page's paint-command list when content changed.
+    /// The tiles this half composites: the document half's frame while it shows the page,
+    /// else what a renderer sent.
+    /// With the scale they were drawn at.
+    fn composited_tiles(&self) -> Option<(&[BakedTile], f64)> {
+        if !self.page_shown() {
+            return self
+                .pipeline_cache
+                .as_ref()
+                .map(|cache| (cache.tiles.as_slice(), cache.scale));
+        }
+        match &self.frame.as_ref()?.content {
+            FrameContent::Tiles { tiles, placing, .. } => Some((tiles, placing.scale)),
+            FrameContent::Scene(_) => None,
+        }
+    }
+
+    /// GPU-scene path: rebuild the page's paint-command list when content changed; see
+    /// `DocumentState::rebuild_scene_cache_if_needed`. Without a document parsed here there is
+    /// no scene, and only the epoch moves.
     ///
-    /// Runs stages 1–3 (render tree → layout → layering) and paints every element into one
-    /// ordered command list - no tiling, rasterization, or tile compositing. Scroll-only changes
-    /// don't rebuild anything (the backend re-renders with a new translate); they just advance the
-    /// scene epoch so the worker emits a frame.
+    /// A page a renderer process shows has no scene here: the GPU-scene backends get no
+    /// renderer (the tab worker starts none for them), so only the epoch moves.
     pub fn rebuild_scene_cache_if_needed(&mut self) {
+        if self.page_shown() {
+            let rendered = self.render_page(DocumentState::rebuild_scene_cache_if_needed);
+            self.composited_scroll(rendered);
+            return;
+        }
         if self.damage.is_none() && !self.scroll_dirty {
             return;
         }
-        // Any content damage rebuilds the whole command list. Paint-level damage could reuse
-        // the cached layout the way the tile path does, but a GPU re-paint is cheap and avoids
-        // the partial-repaint bookkeeping; revisit if it proves hot.
-        if !self.damage.is_none() {
-            self.sync_interaction();
-            let media_env = self.media_environment();
-            // Release the previous scene's handle on the retained layout tree before laying out.
-            // It is the other owner, and a geometry-only pass has to be sole owner or
-            // `Arc::make_mut` copies the whole tree instead of reusing it - a copy thrown away
-            // moments later when the cache below replaces it. `rebuild_full_pipeline` drops its
-            // own cache first for the same reason.
-            self.scene_cache = None;
-            if let Some((layer_list, page_height)) = self.build_layer_list(media_env) {
-                self.clamp_scroll_to(page_height);
-                self.scene_cache = Some(pipeline_build_scene(
-                    layer_list,
-                    page_height,
-                    &self.viewport,
-                    self.rasterizer.as_deref(),
-                    self.media_store.clone(),
-                    self.raster_scale(),
-                ));
-            }
-            self.damage = Damage::none();
-            self.style_fingerprint = self.style_environment_fingerprint();
-        }
+        self.damage = Damage::none();
         self.scroll_dirty = false;
         self.scene_epoch = self.scene_epoch.wrapping_add(1);
-    }
-
-    /// The active layer list for hit-testing - from the GPU scene cache or the CPU pipeline cache,
-    /// whichever this tab's backend populates.
-    fn active_layer_list(&self) -> Option<&Arc<LayerList>> {
-        self.scene_cache
-            .as_ref()
-            .map(|c| &c.layer_list)
-            .or_else(|| self.pipeline_cache.as_ref().and_then(|c| c.layer_list.as_ref()))
     }
 
     /// Page-space top of the element a URL fragment points at, per the HTML "indicated part
     /// of the document": the element whose `id` equals the (percent-decoded) fragment, else
     /// the first `<a name=…>` with that name. An empty fragment or `top` means the top of the
     /// document. `None` when nothing matches or layout has not run yet.
-    pub fn fragment_target_y(&self, fragment: &str) -> Option<f64> {
+    ///
+    /// With the document half on its thread the target is looked up in the targets of the
+    /// frame it handed over, as for a remotely rendered page: at once, so the scroll there
+    /// takes its place among the others.
+    pub fn fragment_target_y(&mut self, fragment: &str) -> Option<f64> {
+        if let Some(page) = self.shown_here() {
+            return page.fragment_target_y(fragment);
+        }
         let decoded = percent_encoding::percent_decode_str(fragment).decode_utf8_lossy();
         if decoded.is_empty() || decoded == "top" {
             return Some(0.0);
         }
-        use crate::fork_server::protocol::find_fragment_target;
-        let Some(layer_list) = self.active_layer_list() else {
+        let targets = if self.page_shown() {
+            self.frame.as_ref()?.fragment_targets.as_deref()?
+        } else {
             // A remotely rendered page: no local layout, the renderer's list.
-            let targets = &self.pipeline_cache.as_ref()?.fragment_targets;
-            return find_fragment_target(targets, &decoded);
+            &self.pipeline_cache.as_ref()?.fragment_targets
         };
-        let doc = self.document.as_ref()?;
-        find_fragment_target(&crate::html::collect_fragment_targets(layer_list, doc), &decoded)
+        crate::fork_server::protocol::find_fragment_target(targets, &decoded)
     }
 
     /// Tile-cache statistics for diagnostics (`gosub://stats`): `(tile count, CPU pixel
     /// bytes)`. Bytes sum each baked tile's buffer, so shared buffers count once per tile
     /// (an upper bound, cheap to compute).
     pub fn tile_stats(&self) -> (usize, usize) {
-        let Some(cache) = self.pipeline_cache.as_ref() else {
-            return (0, 0);
-        };
-        let bytes = cache
-            .tiles
-            .iter()
-            .map(|t| match &t.pixels {
-                TilePixels::Cpu(data) => data.len(),
-                _ => 0,
-            })
-            .sum();
-        (cache.tiles.len(), bytes)
+        self.composited_tiles().map_or((0, 0), |(tiles, _)| tile_stats(tiles))
     }
 
-    /// The active full-page height, from whichever cache this tab populates.
+    /// The full-page height of what this tab composites: the document half's frame, or what a
+    /// renderer sent.
     fn active_page_height(&self) -> Option<f64> {
-        self.scene_cache
-            .as_ref()
-            .map(|c| c.scene.page_height)
-            .or_else(|| self.pipeline_cache.as_ref().map(|c| c.page_height))
+        if self.page_shown() {
+            return self.frame.as_ref().map(|frame| frame.page_height);
+        }
+        self.pipeline_cache.as_ref().map(|c| c.page_height)
     }
 
     /// If only the scroll offset changed (no content/layout change), returns a zero-copy
@@ -2624,29 +3053,24 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     ///
     /// Calling this consumes the scroll-dirty flag and advances the scene epoch.
     pub fn take_scroll_handle(&mut self) -> Option<ExternalHandle> {
-        // With `raster_dirty` the cached tile list is missing tiles this frame needs, and any
-        // content damage means the tiles themselves are wrong.
-        if !self.scroll_dirty || !self.damage.is_none() || self.raster_dirty {
+        // A renderer pass failed while the document half shows the page: the frame takes the
+        // full path, which tries the renderer again (`retry_renderer`).
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        if self.local_fallback && self.damage.level().needs_geometry() {
             return None;
         }
-        let cache = self.pipeline_cache.as_ref()?;
-        let handle = ExternalHandle::TileCache {
-            viewport_width: self.viewport.width,
-            viewport_height: self.viewport.height,
-            scale: cache.scale,
-            scroll_x: self.scroll_x as f32,
-            scroll_y: self.scroll_y as f32,
-            page_height: cache.page_height as f32,
-            tiles: Arc::clone(&cache.cached_tiles),
+        // With `raster_dirty` the cached tile list is missing tiles this frame needs, and any
+        // content damage means the tiles themselves are wrong: the document half's, when it
+        // shows the page.
+        let stale = if self.page_shown() {
+            self.page_needs_render()
+        } else {
+            !self.damage.is_none()
         };
-        self.tile_budget.touch_composited(
-            &cache.tiles,
-            self.scroll_x,
-            self.scroll_y,
-            self.viewport.width as f64,
-            self.viewport.height as f64,
-            cache.scale,
-        );
+        if !self.scroll_dirty || stale || self.raster_dirty {
+            return None;
+        }
+        let handle = self.tile_cache_handle()?;
         self.scroll_dirty = false;
         self.scene_epoch = self.scene_epoch.wrapping_add(1);
         Some(handle)
@@ -2654,26 +3078,36 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
     /// Returns a `TileCache` handle from the current pipeline cache regardless of dirty flags.
     /// Used by backends (e.g. Skia) that bypass the display-list render pipeline entirely
-    /// and composite tiles directly on the host thread.
+    /// and composite tiles directly on the host thread. The handle carries the scale the tiles
+    /// were drawn at, which differs from [`Self::raster_scale`] while tiles from before a
+    /// change of it are held.
     pub fn tile_cache_handle(&self) -> Option<ExternalHandle> {
-        let cache = self.pipeline_cache.as_ref()?;
-        self.tile_budget.touch_composited(
-            &cache.tiles,
-            self.scroll_x,
-            self.scroll_y,
-            self.viewport.width as f64,
-            self.viewport.height as f64,
-            cache.scale,
-        );
-        Some(ExternalHandle::TileCache {
-            viewport_width: self.viewport.width,
-            viewport_height: self.viewport.height,
-            scale: cache.scale,
-            scroll_x: self.scroll_x as f32,
-            scroll_y: self.scroll_y as f32,
-            page_height: cache.page_height as f32,
-            tiles: Arc::clone(&cache.cached_tiles),
-        })
+        if !self.page_shown() {
+            let cache = self.pipeline_cache.as_ref()?;
+            return tile_cache_handle(
+                (&cache.tiles, &cache.cached_tiles, cache.page_height),
+                &self.tile_budget,
+                &self.viewport,
+                (self.scroll_x, self.scroll_y),
+                cache.scale,
+            );
+        }
+        let frame = self.frame.as_ref()?;
+        let FrameContent::Tiles {
+            tiles,
+            cached_tiles,
+            placing,
+        } = &frame.content
+        else {
+            return None;
+        };
+        tile_cache_handle(
+            (tiles, cached_tiles, frame.page_height),
+            &frame.tile_budget,
+            &self.viewport,
+            (self.scroll_x, self.scroll_y),
+            placing.scale,
+        )
     }
 
     /// Returns the full page height from whichever cache is active (0 if not yet rendered).
@@ -2685,100 +3119,77 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// width from whichever cache is active (0 if not yet rendered). No wider than the
     /// viewport unless the content overflows it.
     pub fn page_width(&self) -> f64 {
-        self.scene_cache
-            .as_ref()
-            .map(|c| c.layer_list.layout_tree.root_dimension.width)
-            .or_else(|| self.pipeline_cache.as_ref().map(|c| c.page_width))
-            .unwrap_or(0.0)
+        if self.page_shown() {
+            return self.frame.as_ref().map_or(0.0, |frame| frame.page_width);
+        }
+        self.pipeline_cache.as_ref().map_or(0.0, |c| c.page_width)
     }
 
     /// Placed GPU tiles for the current pipeline cache, in page coordinates. Empty unless the
     /// active backend rasterized GPU-resident tiles. Handed to `RenderBackend::composite_tiles`.
     ///
-    /// A layer the zoom tiles cover on screen comes from them instead (see
-    /// [`Self::update_zoom_tiles`]).
+    /// The document half on its thread is not asked: this half places the tiles of its frame,
+    /// zoom tiles included, for `view` (see [`Self::update_zoom_tiles`]).
     pub fn placed_gpu_tiles(&self, view: &CompositeView) -> Vec<PlacedGpuTile> {
-        let Some(cache) = self.pipeline_cache.as_ref() else {
-            return Vec::new();
-        };
-        // The size the tiles were cut at, not the setting: that can change before they are
-        // drawn again.
-        let tile_size = cache.tile_list.as_ref().map_or_else(
-            || self.config_store.get_uint("renderer.tile.size") as f64,
-            |list| list.default_tile_dimension.width,
-        );
-        let zoom = self
-            .zoom_tiles
+        if let Some(page) = self.shown_here() {
+            return page.placed_gpu_tiles(view);
+        }
+        if self.page_shown() {
+            return self
+                .frame
+                .as_ref()
+                .map_or_else(Vec::new, |frame| frame.placed_gpu_tiles(view));
+        }
+        // A renderer's tiles are cut at the size it was told; there is no tile list here.
+        let tile_size = self.config_store.get_uint("renderer.tile.size") as f64;
+        self.pipeline_cache
             .as_ref()
-            .filter(|z| z.generation() == self.content_generation)
-            .zip(cache.tile_list.as_ref());
-        let Some((zoom, tile_list)) = zoom else {
-            return collect_placed_gpu_tiles(&cache.tiles, tile_size);
-        };
-        // The page's tiles are in layer order already; pick a layer at a time from them.
-        let mut by_layer: std::collections::HashMap<u64, Vec<&BakedTile>> = std::collections::HashMap::new();
-        for tile in &cache.tiles {
-            by_layer.entry(tile.layer_id).or_default().push(tile);
-        }
-        let mut placed = Vec::with_capacity(cache.tiles.len());
-        for &layer in tile_list.layer_list.layer_ids.read().iter() {
-            let rect = zoom_tiles::layer_rect(view, tile_list, layer);
-            if zoom.covers(layer, rect) {
-                placed.extend(zoom.placed(layer, rect, tile_list));
-            } else if let Some(tiles) = by_layer.get(&layer.as_u64()) {
-                placed.extend(collect_placed_gpu_tiles(tiles.iter().copied(), tile_size));
-            }
-        }
-        placed
+            .map_or_else(Vec::new, |cache| collect_placed_gpu_tiles(&cache.tiles, tile_size))
     }
 
     /// Keep tiles at the scale `view` is drawn at, for a page zoomed in past the scale its own
-    /// tiles were rasterized at. Returns whether the tiles to composite changed.
+    /// tiles were rasterized at; see `DocumentState::update_zoom_tiles`. A page rendered
+    /// elsewhere has none. Returns whether the tiles to composite changed.
     ///
-    /// While the scale is still moving (`settled` is false) nothing is rasterized: the tiles
-    /// there are, at whatever scale, are drawn stretched until it stops. Then the tiles for the
-    /// new scale are made in one go and replace the old ones, so the page sharpens all at once
-    /// and never shows a hole. At a scale that holds, panning fills in what comes into view.
+    /// With the document half on its thread the fill is posted, one at a time; a view asked for
+    /// meanwhile is posted when it is answered, the last one only. A fill that changed the
+    /// tiles sends a copy of them back for the frame and notes `dirty` and `render_now`; the
+    /// next call says so. Until then the frame's zoom tiles are placed where they cover the
+    /// view, the page's own tiles elsewhere.
     pub fn update_zoom_tiles(&mut self, view: &CompositeView, settled: bool) -> bool {
-        let base = self.raster_scale();
-        let generation = self.content_generation;
-        let tile_list = self.pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
-        let (Some(tile_list), Some(rasterizer)) = (tile_list, self.rasterizer.as_deref()) else {
-            return self.zoom_tiles.take().is_some();
-        };
-        if view.scale <= base {
-            return self.zoom_tiles.take().is_some();
+        if !matches!(self.page, Some(PageHandle::Thread(_))) || !self.page_shown() {
+            return self
+                .shown_page_task_here(|page| page.update_zoom_tiles(view, settled, false))
+                .unwrap_or(false);
         }
-        // Painted from a pass that is gone: what they show may no longer be on the page.
-        let mut changed = false;
-        if self.zoom_tiles.as_ref().is_some_and(|z| z.generation() != generation) {
-            self.zoom_tiles = None;
-            changed = true;
+        if self.zoom_fill_out() {
+            self.zoom_fill.next = Some((*view, settled));
+        } else {
+            self.post_zoom_fill(*view, settled);
         }
-        let current = self.zoom_tiles.as_ref().is_some_and(|z| z.scale() == view.scale);
-        if !current && !settled {
-            return changed;
+        std::mem::take(&mut self.zoom_fill.landed)
+    }
+
+    /// Whether a zoom tile fill is posted to the document half on its thread and not answered.
+    fn zoom_fill_out(&self) -> bool {
+        self.acked < self.zoom_fill.asked
+    }
+
+    /// Post a zoom tile fill for `view` to the document half on its thread.
+    fn post_zoom_fill(&mut self, view: CompositeView, settled: bool) {
+        let before = self.seq;
+        self.page_task(move |page| {
+            let changed = page.update_zoom_tiles(&view, settled, true);
+            PageUpdate::ZoomTiles(changed.then(|| (page.content_generation, page.zoom_tiles.clone())))
+        });
+        if self.seq == before {
+            return;
         }
-        let page = PipelineRect::new(
-            0.0,
-            0.0,
-            tile_list.layer_list.layout_tree.root_dimension.width,
-            self.page_height(),
-        );
-        let state = paint_state(tile_list.layer_list.layer_ids.read().len(), page);
-        let media_store = Arc::clone(&self.media_store);
-        let mut zoom = match self.zoom_tiles.take() {
-            Some(z) if current => z,
-            _ => {
-                changed = true;
-                zoom_tiles::ZoomTiles::new(view.scale, generation)
-            }
-        };
-        // Engine controls are drawn in the tab's colour scheme, read off this thread.
-        install_media_environment(self.media_environment());
-        changed |= zoom.fill(view, tile_list, rasterizer, &media_store, &state);
-        self.zoom_tiles = Some(zoom);
-        changed
+        self.zoom_fill.asked = self.seq;
+        // A fill changes no content: a render covered by the command before it covers this one.
+        if let Some(last) = self.render_post.as_mut().filter(|last| last.covers == before) {
+            last.covers = self.seq;
+        }
     }
 
     /// Current scroll offset in CSS pixels.
@@ -2791,21 +3202,12 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.hover_cursor
     }
 
-    /// Record paint damage covering the margin boxes of `elements`, so the repaint touches
-    /// every tile they overlap and no others.
-    fn record_element_damage(&mut self, elements: impl IntoIterator<Item = Option<LayoutElementId>>) {
-        let Some(layer_list) = self.active_layer_list() else {
-            return;
-        };
-        let rects: Vec<PipelineRect> = elements
-            .into_iter()
-            .flatten()
-            .filter_map(|lei| layer_list.layout_tree.get_node_by_id(lei))
-            .map(|el| layer_list.to_page(el.id, el.box_model.margin_box))
-            .collect();
-        for rect in rects {
-            self.damage.add_rect(rect);
-        }
+    /// The link under the pointer, as of the last [`Self::update_hover`], and the referrer
+    /// policy it asks for (see [`crate::html::link_referrer_policy`]; `None` leaves the
+    /// document's).
+    pub fn hover_link(&self) -> Option<(String, Option<gosub_sonar::ReferrerPolicy>)> {
+        let policy = self.hover_link_policy;
+        self.hover_link_url.clone().map(|url| (url, policy))
     }
 
     /// Describe what is at viewport point `(vp_x, vp_y)` for a context menu: the nearest
@@ -2827,234 +3229,158 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     fn hit_test_unchecked(&self, vp_x: f64, vp_y: f64, base: Option<&Url>) -> HitTestResponse {
-        let mut out = HitTestResponse::default();
+        if self.page_shown() {
+            return self
+                .frame_regions()
+                .and_then(|regions| regions.at(vp_x, vp_y, (self.scroll_x, self.scroll_y)))
+                .map_or_else(HitTestResponse::default, |region| describe_region(region, base));
+        }
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-        if let Some(regions) = self.remote_hit_regions() {
-            if let Some(region) = hit_region_at(regions, vp_x, vp_y, self.scroll_x, self.scroll_y) {
-                out.link_url = region.link.clone();
-                out.image_url = region.image.clone();
-                out.is_editable = region.editable;
-            }
-            return out;
+        if let Some(region) = self
+            .remote_hit_regions()
+            .and_then(|regions| hit_region_at(regions, vp_x, vp_y, self.scroll_x, self.scroll_y))
+        {
+            return HitTestResponse {
+                link_url: region.link.clone(),
+                image_url: region.image.clone(),
+                is_editable: region.editable,
+                ..Default::default()
+            };
         }
-        let (Some(layer_list), Some(doc)) = (self.active_layer_list(), self.document.as_ref()) else {
-            return out;
-        };
-        let Some(lei) = layer_list.find_element_at(vp_x, vp_y, self.scroll_x, self.scroll_y) else {
-            return out;
-        };
-        // The `<img>` candidate is chosen against the thread's environment, which another tab
-        // on this thread may have installed since this one styled.
-        install_media_environment(self.media_environment());
-        let Some(leaf) = layer_list.layout_tree.get_node_by_id(lei).map(|el| el.dom_node_id) else {
-            return out;
-        };
-        let resolve = |raw: &str| {
-            base.and_then(|b| b.join(raw).ok())
-                .map(|u| u.to_string())
-                .unwrap_or_else(|| raw.to_string())
-        };
-
-        if doc.node_type(leaf) == NodeType::TextNode {
-            out.text = doc
-                .text_value(leaf)
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty());
-        }
-        let mut id = leaf;
-        loop {
-            match doc.tag_name(id) {
-                Some("a") if out.link_url.is_none() => {
-                    if let Some(href) = doc.attribute(id, "href") {
-                        out.link_url = Some(resolve(href));
-                    }
-                }
-                Some("img") if out.image_url.is_none() => {
-                    // The candidate layout fetched, not necessarily `src`.
-                    if let Some(selected) =
-                        gosub_render_pipeline::common::media::image_source::select_in_document::<C>(doc, id)
-                    {
-                        out.image_url = Some(resolve(&selected.url));
-                    }
-                }
-                _ => {}
-            }
-            if !out.is_editable && is_text_input(doc, id) {
-                out.is_editable = true;
-            }
-            match doc.parent(id) {
-                Some(parent) => id = parent,
-                None => break,
-            }
-        }
-        out
-    }
-
-    /// The font system text measurements use: the rasterizer's, else a shared default.
-    fn font_system(&self) -> Arc<parking_lot::Mutex<dyn gosub_interface::font_system::FontSystem>> {
-        if let Some(fs) = self.rasterizer.as_ref().and_then(|r| r.font_system()) {
-            return fs;
-        }
-        self.fallback_font_system
-            .get_or_init(|| Arc::new(parking_lot::Mutex::new(gosub_fontmanager::ParleyFontSystem::new())))
-            .clone()
-    }
-
-    /// The input layer, run against this context as its host. Taken out for the call: the
-    /// host borrow is the whole context, and the input state is not part of what a host is.
-    /// A panic inside leaves the context with a fresh `PageInput`; nothing catches a panic on
-    /// the tab worker's thread, so the tab is gone with it either way.
-    fn with_input<R>(&mut self, f: impl FnOnce(&mut PageInput, &mut Self) -> R) -> R {
-        let mut input = std::mem::take(&mut self.input);
-        let out = f(&mut input, self);
-        self.input = input;
-        out
+        HitTestResponse::default()
     }
 
     /// Whether the focused element is text-editable (input/textarea/contenteditable).
     pub fn focused_editable(&self) -> bool {
-        PageInput::focused_editable(self)
-    }
-
-    /// The focused element's link target (`<a href>`) and the referrer policy it asks for,
-    /// for Enter-to-activate.
-    pub fn focused_link(&self) -> Option<(String, Option<gosub_sonar::ReferrerPolicy>)> {
-        PageInput::focused_link(self)
+        self.facts.is_some_and(|facts| facts.editable)
     }
 
     pub fn focused_node(&self) -> Option<NodeId> {
-        self.interaction_snapshot().focused_node()
+        self.facts.and_then(|facts| facts.focused)
     }
 
     /// Flush the document's autofocus candidates once it has laid out (HTML, "update the
     /// rendering"), focusing the first that can be. Whether focus moved. A document a renderer
     /// process holds flushes there.
+    ///
+    /// With the document half on its thread the flush is posted, once at a time and only while
+    /// the last facts say candidates wait: `false`, and the reply notes `focus_moved`.
     pub fn flush_autofocus(&mut self) -> bool {
-        if !self.autofocus.pending() {
+        if self.here().is_some() {
+            return self.page_task_here(DocumentState::flush_autofocus).unwrap_or(false);
+        }
+        if self.acked < self.autofocus_asked || !self.facts.is_some_and(|facts| facts.autofocus_pending) {
             return false;
         }
-        let (Some(doc), Some(ll)) = (self.document.clone(), self.active_layer_list().cloned()) else {
-            return false;
-        };
-        let rendered: std::collections::HashSet<NodeId> =
-            ll.layout_tree.arena.values().map(|el| el.dom_node_id).collect();
-        let fragment = self.document_url.as_ref().and_then(Url::fragment);
-        let focused = self.focused_node();
-        let Some(target) = self.autofocus.flush(&doc, focused, Some(&rendered), fragment) else {
-            return false;
-        };
-        // The focusing steps; a text control shows the ring, as a click into it would.
-        let visible = crate::engine::focus::click_shows_ring(&doc, target);
-        self.set_focus(Some(target), visible)
-    }
-
-    /// Move focus to `node` (`None` blurs); `visible` = show the ring. See [`PageInput::set_focus`].
-    pub fn set_focus(&mut self, node: Option<NodeId>, visible: bool) -> bool {
-        self.with_input(|input, host| input.set_focus(host, node, visible))
-    }
-
-    /// Click-to-focus: the nearest focusable element under the point (via `<label>` bindings),
-    /// or blur when there is none.
-    pub fn focus_at(&mut self, vp_x: f64, vp_y: f64) -> bool {
-        self.with_input(|input, host| input.focus_at(host, vp_x, vp_y))
-    }
-
-    /// Click activation of what's under the point: picks a dropdown row, opens/closes a
-    /// `<select>`, toggles a checkbox / selects a radio. Any click closes an open dropdown.
-    pub fn activate_at(&mut self, vp_x: f64, vp_y: f64) -> bool {
-        self.with_input(|input, host| input.activate_at(host, vp_x, vp_y))
-    }
-
-    /// The picker input activated since the last call, for the tab worker to pass on.
-    pub fn take_picker_request(&mut self) -> Option<PickerRequest> {
-        self.input.take_picker_request()
-    }
-
-    /// The embedder's picker moved to `value`: store it on the input that asked, sanitised for
-    /// its kind. False when nothing changed, or no picker is open.
-    pub fn set_picker_value(&mut self, value: &str) -> bool {
-        self.with_input(|input, host| input.set_picker_value(host, value))
-    }
-
-    /// The embedder closed its picker; further answers are ignored until the next request.
-    pub fn end_picker(&mut self) {
-        self.input.end_picker();
-    }
-
-    /// Pointer moved with the button held: follow a slider drag (paint-only) or a textarea
-    /// resize (re-layout).
-    pub fn drag_move(&mut self, vp_x: f64, vp_y: f64) -> bool {
-        self.with_input(|input, host| input.drag_move(host, vp_x, vp_y))
+        self.page_task(|page| PageUpdate::Autofocused(page.flush_autofocus()));
+        // a thread that refused it is gone: it is not posted again
+        self.autofocus_asked = self.seq.max(self.acked + 1);
+        false
     }
 
     pub fn end_drag(&mut self) {
-        self.input.end_drag();
+        self.page_do(DocumentState::end_drag);
     }
 
     pub fn is_resizing(&self) -> bool {
-        self.input.is_resizing()
+        self.facts.is_some_and(|facts| facts.resizing)
     }
 
     pub fn pointer(&self) -> Option<(f64, f64)> {
         self.pointer
     }
 
-    /// The submission the last click/Enter asked for, if any (consumed).
-    pub fn take_submission(&mut self) -> Option<Submission> {
-        self.input.take_submission()
-    }
-
-    /// The submit constraint validation stopped since the last call, if any (consumed).
-    pub fn take_invalid_report(&mut self) -> Option<InvalidReport> {
-        self.input.take_invalid_report()
-    }
-
-    /// Key press for the focused control: text editing, or Space toggling a checkbox/radio.
-    /// Returns whether the key was consumed. Ctrl/Meta chords are left alone.
-    pub fn edit_key(&mut self, key: &str, ctrl_or_meta: bool, alt: bool, shift: bool) -> bool {
-        self.with_input(|input, host| input.edit_key(host, key, ctrl_or_meta, alt, shift))
-    }
-
-    /// Committed text (IME / `TextInput`) into the focused text control.
-    pub fn insert_text(&mut self, text: &str) -> bool {
-        self.with_input(|input, host| input.insert_text(host, text))
-    }
-
-    /// Tab / Shift+Tab: next/previous element in tab order, wrapping.
-    pub fn focus_step(&mut self, backwards: bool) -> bool {
-        self.with_input(|input, host| input.focus_step(host, backwards))
-    }
-
-    /// Pointer over an open dropdown: light-highlight the row under it (paint-only).
-    pub fn popup_hover_at(&mut self, vp_x: f64, vp_y: f64) -> bool {
-        PageInput::popup_hover_at(self, vp_x, vp_y)
-    }
-
     /// Mouse wheel over an open dropdown: scroll its list one row per notch (paint-only).
-    pub fn popup_scroll(&mut self, vp_x: f64, vp_y: f64, delta_y: f64) -> bool {
-        PageInput::popup_scroll(self, vp_x, vp_y, delta_y)
+    #[cfg(test)]
+    pub(crate) fn popup_scroll(&mut self, vp_x: f64, vp_y: f64, delta_y: f64) -> bool {
+        self.wheel_may_go_to_page(vp_x, vp_y)
+            && self
+                .page_task_here(|page| page.popup_scroll(vp_x, vp_y, delta_y))
+                .unwrap_or(false)
     }
 
     /// Wheel over a textarea whose rows overflow scrolls it by `delta_y` px (~3 rows per notch
     /// of 120). Returns whether the wheel was consumed.
-    pub fn area_scroll(&mut self, vp_x: f64, vp_y: f64, delta_y: f64) -> bool {
-        PageInput::area_scroll(self, vp_x, vp_y, delta_y)
+    #[cfg(test)]
+    pub(crate) fn area_scroll(&mut self, vp_x: f64, vp_y: f64, delta_y: f64) -> bool {
+        self.wheel_may_go_to_page(vp_x, vp_y)
+            && self
+                .page_task_here(|page| page.area_scroll(vp_x, vp_y, delta_y))
+                .unwrap_or(false)
     }
 
-    /// Text the page wants on the clipboard (Ctrl+C / Ctrl+X), once.
-    pub fn take_clipboard_write(&mut self) -> Option<String> {
-        self.input.take_clipboard_write()
+    /// A wheel turn at a viewport point, offered to the page before it scrolls: an open
+    /// dropdown's list or a scrolling textarea under the point takes it (see
+    /// `DocumentState::popup_scroll`, `DocumentState::area_scroll`). `None` when it did not, so
+    /// the page scrolls.
+    ///
+    /// With the document half on its thread a turn it may take is posted (`Posted`): a turn it
+    /// took comes back as a render to make now, one it did not take in the notes (`wheel`) for
+    /// the page to scroll by.
+    pub(crate) fn page_wheel(&mut self, vp_x: f64, vp_y: f64, wheel: PageWheel) -> Option<InputTaken> {
+        if !self.wheel_may_go_to_page(vp_x, vp_y) {
+            return None;
+        }
+        let delta_y = f64::from(wheel.delta_y);
+        let turn = move |page: &mut DocumentState<C>| {
+            page.popup_scroll(vp_x, vp_y, delta_y) || page.area_scroll(vp_x, vp_y, delta_y)
+        };
+        if self.here().is_some() {
+            return self
+                .page_task_here(turn)
+                .unwrap_or(false)
+                .then_some(InputTaken::Document { changed: true });
+        }
+        self.page_task(move |page| {
+            if turn(page) {
+                PageUpdate::Changed(Repaint::Now)
+            } else {
+                PageUpdate::WheelNotTaken(wheel)
+            }
+        })
+        .then_some(InputTaken::Posted)
     }
 
-    /// Whether the page asked for a paste (Ctrl+V) since the last call; answer with the
-    /// clipboard text as `TextInput`.
-    pub fn take_paste_request(&mut self) -> bool {
-        self.input.take_paste_request()
+    /// Whether the box under a viewport point, as the last frame has it, may take a wheel
+    /// instead of the page scrolling: an open dropdown's list or a textarea. Over anything
+    /// else neither `popup_scroll` nor `area_scroll` would, so the document half is not asked.
+    /// A document half a renderer stands in for has rendered nothing to scroll.
+    fn wheel_may_go_to_page(&self, vp_x: f64, vp_y: f64) -> bool {
+        self.page_shown()
+            && self
+                .frame_regions()
+                .and_then(|regions| regions.at(vp_x, vp_y, (self.scroll_x, self.scroll_y)))
+                .is_some_and(|region| region.wheel)
     }
 
     /// What the mouse cursor should be at a viewport point; see [`PageInput::cursor_at`].
     pub fn cursor_at(&self, vp_x: f64, vp_y: f64) -> CursorShape {
-        self.input.cursor_at(self, vp_x, vp_y)
+        // A page the document half shows: asked there (resize grip, caret position), what the
+        // frame's regions do not carry yet.
+        if let Some(page) = self.shown_here() {
+            return page.cursor_at(vp_x, vp_y);
+        }
+        match (&self.page, self.facts) {
+            // A renderer shows the page and the document half has rendered nothing to hit: a
+            // drag keeps its cursor, an open dropdown's rows take a plain arrow, and the hover
+            // from the renderer's hit regions (the tab half's) says whether a link is under
+            // the pointer. What `PageInput::cursor_at` gives without a layer list.
+            //
+            // A document half on its thread answers a pointer move with the cursor itself (an
+            // effect of the input); between moves this is what its facts and the hover say.
+            (Some(_), Some(facts)) => {
+                facts
+                    .drag_cursor
+                    .unwrap_or(if !facts.select_open && self.hover_link_url.is_some() {
+                        CursorShape::Pointer
+                    } else {
+                        CursorShape::Default
+                    })
+            }
+            // A remotely rendered page: no document here, but the hover just updated from the
+            // renderer's hit regions says what is under the pointer.
+            _ => self.hover_cursor,
+        }
     }
 
     /// Hit-test at viewport coordinates `(vp_x, vp_y)` and update hover state.
@@ -3067,17 +3393,99 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// The cursor shape for the hovered node is derived in the same pass; read it with
     /// [`Self::hover_cursor`].
     pub fn update_hover(&mut self, vp_x: f64, vp_y: f64) -> (bool, bool, Option<String>) {
-        let _t_total = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverTotal);
         self.pointer = Some((vp_x, vp_y));
+        if self.page_shown() {
+            return self.update_document_hover(vp_x, vp_y);
+        }
+        let hovered = self.update_remote_hover(vp_x, vp_y);
+        self.share_hover();
+        hovered
+    }
 
-        let (scroll_x, scroll_y) = (self.scroll_x, self.scroll_y);
+    /// What a point hits on the frame the document half last handed over.
+    fn frame_regions(&self) -> Option<&regions::Regions> {
+        self.frame.as_ref()?.regions.as_ref()
+    }
+
+    /// `update_hover` for a page the document half shows: hit in the frame's regions, and the
+    /// document half told what the pointer is over now, for its input and its `:hover` rules.
+    fn update_document_hover(&mut self, vp_x: f64, vp_y: f64) -> (bool, bool, Option<String>) {
+        let _t_total = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverTotal);
 
         // The same point as last time cannot hover anything new, and a hit test is not free.
         // Embedders send more of these than one might expect: a windowing system reports
         // motion when the thing under a still pointer changes, so a page that keeps painting
         // keeps asking. Scrolling moves the document under the cursor, so that counts as a
         // move even when the pointer has not.
-        let probe = (vp_x, vp_y, scroll_x, scroll_y, self.scene_epoch);
+        let probe = (vp_x, vp_y, self.scroll_x, self.scroll_y, self.scene_epoch);
+        if self.hover_probe == Some(probe) {
+            return (false, false, self.hover_link_url.clone());
+        }
+        self.hover_probe = Some(probe);
+
+        let hover = {
+            let _t = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverHitTest);
+            let hit = self
+                .frame_regions()
+                .and_then(|regions| regions.at(vp_x, vp_y, (self.scroll_x, self.scroll_y)));
+            document::Hover {
+                leaf: hit.map(|region| region.leaf),
+                element: hit.map(|region| region.target.element),
+                link: hit.and_then(|region| region.hover.link.as_deref().map(str::to_owned)),
+                link_policy: hit.and_then(|region| region.hover.link_policy),
+                cursor: hit.map_or(CursorShape::Default, |region| region.cursor),
+            }
+        };
+        if hover.leaf == self.hover_leaf {
+            return (false, false, self.hover_link_url.clone());
+        }
+        self.hover_leaf = hover.leaf;
+        let url_changed = hover.link != self.hover_link_url;
+        self.hover_link_url.clone_from(&hover.link);
+        self.hover_link_policy = hover.link_policy;
+        self.hover_cursor = hover.cursor;
+        let link = hover.link.clone();
+        if self.here().is_none() {
+            // on its thread: a repaint it asks for comes with the reply
+            self.page_task(move |page| {
+                if page.hover(hover) {
+                    PageUpdate::Changed(Repaint::Paced)
+                } else {
+                    PageUpdate::Nothing
+                }
+            });
+            return (false, url_changed, link);
+        }
+        let visual_dirty = self.shown_page_task_here(|page| page.hover(hover)).unwrap_or(false);
+        (visual_dirty, url_changed, link)
+    }
+
+    /// A document parsed here and rendered by a renderer process gets the hover the renderer's
+    /// regions gave: its input layer reads the link under the pointer (`cursor_at`), and it
+    /// holds the hover when it renders the page itself (`show_document_half`).
+    fn share_hover(&mut self) {
+        let (leaf, link, policy, cursor) = (
+            self.hover_leaf,
+            self.hover_link_url.clone(),
+            self.hover_link_policy,
+            self.hover_cursor,
+        );
+        self.page_do(move |page| {
+            page.hover_leaf = leaf;
+            page.hover_layout_element = None;
+            page.hover_link_url = link;
+            page.hover_link_policy = policy;
+            page.hover_cursor = cursor;
+        });
+    }
+
+    /// `update_hover` for a page this tab does not lay out.
+    fn update_remote_hover(&mut self, vp_x: f64, vp_y: f64) -> (bool, bool, Option<String>) {
+        let _t_total = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverTotal);
+
+        // The same point as last time cannot hover anything new; see
+        // `update_document_hover`.
+        let probe = (vp_x, vp_y, self.scroll_x, self.scroll_y, self.scene_epoch);
         if self.hover_probe == Some(probe) {
             return (false, false, self.hover_link_url.clone());
         }
@@ -3088,21 +3496,17 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // repaint, not hit testing (see `PipelineCache::hit_regions`).
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
         if let Some(regions) = self.remote_hit_regions() {
-            let hit = hit_region_at(regions, vp_x, vp_y, scroll_x, scroll_y).cloned();
+            let hit = hit_region_at(regions, vp_x, vp_y, self.scroll_x, self.scroll_y).cloned();
             return self.apply_remote_hover(hit.as_ref());
         }
-
-        let (new_leaf, new_lei) = {
-            let _t = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverHitTest);
-            input::hit_at(
-                self.active_layer_list().map(Arc::as_ref),
-                (scroll_x, scroll_y),
-                vp_x,
-                vp_y,
-            )
-        };
-
-        self.apply_hover(new_leaf, new_lei)
+        // Nothing shown here to hit: the hover goes, link and cursor with it.
+        if self.hover_leaf.take().is_none() {
+            return (false, false, self.hover_link_url.clone());
+        }
+        let url_changed = self.hover_link_url.take().is_some();
+        self.hover_link_policy = None;
+        self.hover_cursor = CursorShape::Default;
+        (false, url_changed, None)
     }
 
     /// Hit-test geometry for a remotely rendered page, when that is how the
@@ -3127,7 +3531,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             return (false, false, self.hover_link_url.clone());
         }
         self.hover_leaf = new_leaf;
-        self.hover_layout_element = None;
         let link = hit.and_then(|r| r.link.clone());
         self.hover_link_policy = hit.and_then(|r| r.link_referrer_policy).map(Into::into);
         self.hover_cursor = match hit.map(|r| r.cursor) {
@@ -3149,132 +3552,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         (true, url_changed, link)
     }
 
-    /// Fold a hit-test result into hover state: ancestor walk for the link and
-    /// `:hover` sensitivity, CSS invalidation for the nodes whose hover state
-    /// changed, and the repaint decision.
-    fn apply_hover(
-        &mut self,
-        new_leaf: Option<NodeId>,
-        new_lei: Option<LayoutElementId>,
-    ) -> (bool, bool, Option<String>) {
-        // Common case: same element - skip the ancestor walk entirely.
-        if new_leaf == self.hover_leaf {
-            return (false, false, self.hover_link_url.clone());
-        }
-
-        let old_lei = self.hover_layout_element;
-
-        // Collect old and new ancestor chains - only these nodes need CSS cache invalidation.
-        // Held locally until it is clear the change is visually significant, since a pointer
-        // crossing elements that no `:hover` rule targets must record no damage at all.
-        let mut dirty_nodes: Vec<NodeId> = Vec::new();
-        if let Some(doc) = &self.document {
-            let mut seen = std::collections::HashSet::new();
-            for start in [self.hover_leaf, new_leaf].into_iter().flatten() {
-                let mut id = start;
-                loop {
-                    if seen.insert(id) {
-                        dirty_nodes.push(id);
-                    }
-                    match doc.parent(id) {
-                        Some(p) => id = p,
-                        None => break,
-                    }
-                }
-            }
-        }
-
-        self.hover_leaf = new_leaf;
-        self.hover_layout_element = new_lei;
-
-        // Build hover fingerprints lazily on first use after a document load.
-        let fps = self.hover_fingerprints.get_or_insert_with(|| {
-            self.document
-                .as_ref()
-                .map(|doc| <C::CssSystem as CssSystem>::hover_fingerprints(doc.stylesheets()))
-                .unwrap_or_default()
-        });
-
-        // Walk the ancestor chain once for both link detection and fingerprint matching.
-        // Terminate early once both are found.
-        let (link_url, link_policy, new_sensitive) = {
-            let mut link: Option<String> = None;
-            let mut link_policy = None;
-            let mut sensitive = false;
-            let mut cursor = CursorShape::Default;
-
-            if let (Some(leaf), Some(doc)) = (new_leaf, self.document.as_ref()) {
-                let _t = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverAncestorWalk);
-                // Text gets the I-beam unless an enclosing link (checked below) claims the
-                // pointer hand.
-                if doc.node_type(leaf) == NodeType::TextNode {
-                    cursor = CursorShape::Text;
-                }
-                let mut id = leaf;
-                loop {
-                    if !sensitive && hover_matches(fps, doc, id) {
-                        sensitive = true;
-                    }
-                    if link.is_none() && doc.tag_name(id) == Some("a") {
-                        if let Some(href) = doc.attribute(id, "href") {
-                            link = Some(href.to_string());
-                            link_policy = crate::html::link_referrer_policy(doc, id);
-                            cursor = CursorShape::Pointer;
-                        }
-                    }
-                    if cursor != CursorShape::Pointer && is_text_input(doc, id) {
-                        cursor = CursorShape::Text;
-                    }
-                    if sensitive && link.is_some() {
-                        break;
-                    }
-                    match doc.parent(id) {
-                        Some(parent) => id = parent,
-                        None => break,
-                    }
-                }
-            }
-            self.hover_cursor = cursor;
-            (link, link_policy, sensitive)
-        };
-
-        let url_changed = link_url != self.hover_link_url;
-        self.hover_link_url = link_url.clone();
-        self.hover_link_policy = link_policy;
-
-        // Only trigger a style recalc + repaint when a hover-sensitive node entered or left
-        // the hover chain. If neither the old nor new chain touches a :hover rule, skip it.
-        let visual_dirty = self.hover_chain_sensitive || new_sensitive;
-        self.hover_chain_sensitive = new_sensitive;
-
-        if visual_dirty {
-            {
-                let _t = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverSetHovered);
-                self.interaction.hover_leaf = new_leaf;
-            }
-            // Hover changes only paint (colour, background, outline): the boxes do not move,
-            // so record paint-level damage over the old and new hovered elements and let the
-            // pipeline repaint just those tiles - in-process, or in the resident renderer that
-            // retains the page. A one-shot remote renderer has nothing to repaint from, so
-            // hover there renders again; the renderer skips tiles with unchanged content, so
-            // this stays cheap.
-            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-            let rerender =
-                self.remote_render_active() && !matches!(self.remote_renderer, Some(RemoteRenderer::Resident { .. }));
-            #[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
-            let rerender = false;
-            if rerender {
-                self.damage.escalate(DamageLevel::Style);
-            } else {
-                self.damage.escalate(DamageLevel::Paint);
-                self.damage.add_nodes(dirty_nodes);
-                self.record_element_damage([old_lei, new_lei]);
-            }
-        }
-
-        (visual_dirty, url_changed, link_url)
-    }
-
     /// Returns the render list
     #[inline]
     pub fn render_list(&self) -> &RenderList {
@@ -3288,59 +3565,110 @@ impl<C: RenderConfiguration> HasConfig for BrowsingContext<C> {
     }
 }
 
-impl<C: RenderConfiguration> InputHost for BrowsingContext<C> {
-    type Config = C;
-
-    fn document(&self) -> Option<Arc<EngineDocument<C>>> {
-        self.document.clone()
-    }
-
-    fn interaction(&self) -> &InteractionState {
-        &self.interaction
-    }
-
-    fn interaction_mut(&mut self) -> &mut InteractionState {
-        &mut self.interaction
-    }
-
-    fn layer_list(&self) -> Option<Arc<LayerList>> {
-        self.active_layer_list().cloned()
-    }
-
-    fn scroll(&self) -> (f64, f64) {
-        (self.scroll_x, self.scroll_y)
-    }
-
-    fn viewport_height(&self) -> f64 {
-        self.viewport.height as f64
-    }
-
-    fn font_system(&self) -> Arc<parking_lot::Mutex<dyn gosub_interface::font_system::FontSystem>> {
-        BrowsingContext::font_system(self)
-    }
-
-    fn hover_has_link(&self) -> bool {
-        self.hover_link_url.is_some()
-    }
-
-    fn hover_cursor(&self) -> CursorShape {
-        self.hover_cursor
-    }
-
-    fn repaint_elements(&mut self, elements: &[Option<LayoutElementId>]) {
-        self.damage.escalate(DamageLevel::Paint);
-        self.record_element_damage(elements.iter().copied());
-    }
-
-    fn damage_nodes(&mut self, nodes: &[NodeId]) {
-        for &id in nodes {
-            self.damage.add_node(id);
+/// The device description that `@media` conditions - and viewport-relative units - resolve
+/// against. Rebuilt per style pass rather than cached, so a settings change takes effect on the
+/// next render without any invalidation plumbing.
+///
+/// `width`/`height` are the layout viewport. `device-width`/`device-height` are the surface
+/// the embedder renders into: the engine is never told the size of the screen itself, which
+/// makes the legacy `device-*` features behave like their modern counterparts on a desktop,
+/// the right answer for a maximised window and a harmless one otherwise. With mobile viewport
+/// handling the two differ, as on a phone: a page laid out at 980px still sees the screen's
+/// 360 as its `device-width`. `scripting` is the document's own flag.
+///
+/// The user's preferences come from the settings, with the tab's
+/// [`MediaOverrides`](crate::tab::MediaOverrides) over them.
+fn media_environment(
+    config: &Config,
+    viewport: &Viewport,
+    device_viewport: &Viewport,
+    scripting: bool,
+    overrides: crate::tab::MediaOverrides,
+    dpr_override: Option<f32>,
+    display_scale: f64,
+) -> MediaEnvironment {
+    let color_scheme =
+        overrides
+            .color_scheme
+            .unwrap_or_else(|| match config.get_string("renderer.prefers_color_scheme").as_str() {
+                "dark" => ColorScheme::Dark,
+                _ => ColorScheme::Light,
+            });
+    let reduced_motion = overrides.reduced_motion.unwrap_or_else(|| {
+        if config.get_bool("renderer.prefers_reduced_motion") {
+            ReducedMotion::Reduce
+        } else {
+            ReducedMotion::NoPreference
         }
-    }
+    });
+    // The tab's override, else the scale the tab is shown at, page zoom included, as
+    // browsers report a zoomed page's `devicePixelRatio`. Not the fit of a page laid out
+    // wider than the screen, which is left out as pinch zoom is.
+    let dpr = dpr_override.unwrap_or(display_scale as f32);
 
-    fn relayout(&mut self) {
-        self.invalidate_render();
+    let forced_colors = overrides.forced_colors.unwrap_or(ForcedColors::None);
+    // With forced colors, `prefers-contrast` must match more, less or custom (Media
+    // Queries 5, 12.4); a palette nothing says more about is custom.
+    let contrast = match (overrides.contrast.unwrap_or(Contrast::NoPreference), forced_colors) {
+        (Contrast::NoPreference, ForcedColors::Active) => Contrast::Custom,
+        (contrast, _) => contrast,
+    };
+
+    MediaEnvironment {
+        width: viewport.width as f32,
+        height: viewport.height as f32,
+        device_width: device_viewport.width as f32,
+        device_height: device_viewport.height as f32,
+        device_pixel_ratio: dpr,
+        media_type: overrides.media_type.unwrap_or(MediaType::Screen),
+        color_scheme,
+        reduced_motion,
+        contrast,
+        forced_colors,
+        scripting,
     }
+}
+
+/// Tile-cache statistics for diagnostics: `(tile count, CPU pixel bytes)`; see
+/// [`BrowsingContext::tile_stats`].
+fn tile_stats(tiles: &[BakedTile]) -> (usize, usize) {
+    let bytes = tiles
+        .iter()
+        .map(|t| match &t.pixels {
+            TilePixels::Cpu(data) => data.len(),
+            _ => 0,
+        })
+        .sum();
+    (tiles.len(), bytes)
+}
+
+/// A `TileCache` handle over a page's tiles (baked, as the compositor takes them, and the
+/// page's height), drawn at `scale`, for a viewport at `scroll`, with the tiles it shows
+/// marked as used.
+fn tile_cache_handle(
+    (tiles, cached_tiles, page_height): (&[BakedTile], &Arc<Vec<CachedTile>>, f64),
+    tile_budget: &TileBudget,
+    viewport: &Viewport,
+    (scroll_x, scroll_y): (f64, f64),
+    scale: f64,
+) -> Option<ExternalHandle> {
+    tile_budget.touch_composited(
+        tiles,
+        scroll_x,
+        scroll_y,
+        viewport.width as f64,
+        viewport.height as f64,
+        scale,
+    );
+    Some(ExternalHandle::TileCache {
+        viewport_width: viewport.width,
+        viewport_height: viewport.height,
+        scale,
+        scroll_x: scroll_x as f32,
+        scroll_y: scroll_y as f32,
+        page_height: page_height as f32,
+        tiles: Arc::clone(cached_tiles),
+    })
 }
 
 /// Parses a `#rrggbb` or `#rrggbbaa` hex color (the `renderer.clear_color` setting) into a
@@ -3360,16 +3688,22 @@ fn parse_clear_color(value: &str) -> Color {
 
 impl<C: RenderConfiguration> RenderContext for BrowsingContext<C> {
     fn viewport(&self) -> &Viewport {
-        &self.viewport
+        BrowsingContext::viewport(self)
     }
     fn render_list(&self) -> &RenderList {
-        &self.render_list
+        BrowsingContext::render_list(self)
     }
     fn paint_scene(&self) -> Option<&dyn Any> {
-        self.scene_cache.as_ref().map(|c| &c.scene as &dyn Any)
+        if !self.page_shown() {
+            return None;
+        }
+        match &self.frame.as_ref()?.content {
+            FrameContent::Scene(scene) => Some(&**scene as &dyn Any),
+            FrameContent::Tiles { .. } => None,
+        }
     }
     fn scroll_offset(&self) -> (f64, f64) {
-        (self.scroll_x, self.scroll_y)
+        self.scroll_xy()
     }
     fn raster_scale(&self) -> Option<f64> {
         Some(BrowsingContext::raster_scale(self))
@@ -3418,11 +3752,11 @@ fn pipeline_build_scene(
 
     SceneCache {
         layer_list,
-        scene: PaintScene {
+        scene: Arc::new(PaintScene {
             commands,
             media_store,
             page_height,
-        },
+        }),
     }
 }
 
@@ -3720,14 +4054,110 @@ pub enum ClipboardChord {
     Paste,
 }
 
+/// A key that scrolls the page when the page does not take it: how far, in the page's terms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollKey {
+    LineDown,
+    LineUp,
+    LineRight,
+    LineLeft,
+    PageDown,
+    PageUp,
+    Home,
+    End,
+}
+
+impl ScrollKey {
+    /// The scroll a key press asks for, if it is one of the page-scrolling keys.
+    pub fn of(key: &str, modifiers: crate::engine::events::Modifiers) -> Option<Self> {
+        Some(match key {
+            "ArrowDown" => Self::LineDown,
+            "ArrowUp" => Self::LineUp,
+            "ArrowRight" => Self::LineRight,
+            "ArrowLeft" => Self::LineLeft,
+            "PageDown" => Self::PageDown,
+            "PageUp" => Self::PageUp,
+            " " if modifiers.contains(crate::engine::events::Modifiers::SHIFT) => Self::PageUp,
+            " " => Self::PageDown,
+            "Home" => Self::Home,
+            "End" => Self::End,
+            _ => return None,
+        })
+    }
+}
+
+/// Who took an input event (see [`BrowsingContext::input`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputTaken {
+    /// A renderer process: what the event changed arrives with its pass.
+    Renderer,
+    /// The document half, at once: `changed` says the page has something new to render.
+    Document { changed: bool },
+    /// The document half on its thread: what the event changed comes with its reply.
+    Posted,
+}
+
+/// A render posted to the document half on its thread, by the numbers of the commands
+/// (`seq`). It is answered once a reply acks `seq`.
+#[derive(Clone, Copy)]
+struct RenderPost {
+    /// The render's own command.
+    seq: u64,
+    /// The last command it covers: its own, or one after it that changes nothing a render
+    /// draws (a zoom tile fill).
+    covers: u64,
+}
+
+/// Where the zoom tile fills posted to the document half on its thread stand.
+#[derive(Default)]
+struct ZoomFill {
+    /// The `seq` of the last one posted: it is out until a reply acks it.
+    asked: u64,
+    /// The view to fill for once it is.
+    next: Option<(CompositeView, bool)>,
+    /// One changed the tiles since the tab worker last asked.
+    landed: bool,
+}
+
+/// What the answers of the document half on its thread asked of the tab worker, as they were
+/// applied ([`BrowsingContext::take_page_notes`]). Here the same answers come back at once.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct PageNotes {
+    /// The page has something new to render.
+    pub dirty: bool,
+    /// The user is waiting for the new render: now rather than at the next tick.
+    pub render_now: bool,
+    /// Autofocus moved the focus.
+    pub focus_moved: bool,
+    /// Wheel turns the page did not take, in order: the page scrolls by them.
+    pub wheel: Vec<PageWheel>,
+    /// The document's diagnostics came in ([`BrowsingContext::page_diagnostics`]).
+    pub diagnostics: bool,
+    /// The scroll moved to where the document half put the page
+    /// ([`BrowsingContext::scroll_xy`]).
+    pub scroll_moved: bool,
+}
+
+/// A wheel turn offered to the page ([`BrowsingContext::page_wheel`]), in page pixels, as the
+/// page scrolls by it when nothing under the pointer takes it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PageWheel {
+    pub delta_x: f32,
+    pub delta_y: f32,
+    pub precise: bool,
+}
+
 /// What produced an input pass: enough for the tab worker to judge the
-/// effects that came back. A cursor is believed from a pointer press or
-/// move; a clipboard effect only from the chord that asks for it.
+/// effects that came back. A cursor is believed from a pointer event
+/// (press, release, move, wheel); a clipboard effect only from the chord
+/// that asks for it; a page scroll only from the key that asks for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputProvenance {
-    /// A pointer press or move, at a position the cursor can be for.
+    /// A pointer event, at a position the cursor can be for.
     pub pointer: bool,
     pub chord: ClipboardChord,
+    /// The page-scrolling key pressed, if any.
+    pub scroll_key: Option<ScrollKey>,
 }
 
 impl InputProvenance {
@@ -3735,9 +4165,13 @@ impl InputProvenance {
         use crate::engine::events::Modifiers;
         use crate::fork_server::protocol::InputEvent;
         match event {
-            InputEvent::PointerDown { .. } | InputEvent::PointerMove { .. } => Self {
+            InputEvent::PointerDown { .. }
+            | InputEvent::PointerUp { .. }
+            | InputEvent::PointerMove { .. }
+            | InputEvent::Wheel { .. } => Self {
                 pointer: true,
                 chord: ClipboardChord::None,
+                scroll_key: None,
             },
             InputEvent::KeyDown { key, modifiers } => {
                 let held = Modifiers::from_bits_truncate(*modifiers);
@@ -3751,11 +4185,16 @@ impl InputProvenance {
                 } else {
                     ClipboardChord::None
                 };
-                Self { pointer: false, chord }
+                Self {
+                    pointer: false,
+                    chord,
+                    scroll_key: ScrollKey::of(key, held),
+                }
             }
             _ => Self {
                 pointer: false,
                 chord: ClipboardChord::None,
+                scroll_key: None,
             },
         }
     }
@@ -3840,6 +4279,22 @@ fn kept_tile(tile: crate::fork_server::client::PageTile) -> (u64, crate::fork_se
             KeptTile::from_header(&header, bytes::Bytes::from_owner(mapping)),
         ),
         PageTile::Reused { header, kept } => (header.content_hash, kept),
+    }
+}
+
+/// What a context menu reads off a region of a page parsed here; URLs resolved against `base`.
+fn describe_region(region: &regions::PageRegion, base: Option<&Url>) -> HitTestResponse {
+    let resolve = |raw: &str| {
+        base.and_then(|b| b.join(raw).ok())
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| raw.to_string())
+    };
+    HitTestResponse {
+        link_url: region.facts.link.as_deref().map(resolve),
+        image_url: region.facts.image.as_deref().map(resolve),
+        text: region.text.as_deref().map(str::to_owned),
+        is_editable: region.facts.editable,
+        ..Default::default()
     }
 }
 
@@ -4158,7 +4613,7 @@ fn order_baked_tiles_by_layer(
 /// screen-relative positions. This is the only work done on every scroll tick. The tiles were
 /// rasterized at `scale` device px per CSS px.
 fn pipeline_composite(
-    cache: &PipelineCache,
+    tiles: &[BakedTile],
     scroll_x: f64,
     scroll_y: f64,
     vp_w: f64,
@@ -4168,7 +4623,7 @@ fn pipeline_composite(
 ) {
     let ts7 = timing_start!(gosub_shared::timing::Timing::PipelineComposite);
 
-    for tile in &cache.tiles {
+    for tile in tiles {
         // Resolve the tile's position in viewport space (fixed tiles ignore scroll), then cull
         // against the viewport rect [0, vp].
         let (ex, ey) = anchored_tile_pos(tile.page_x, tile.page_y, scroll_x, scroll_y, tile.anchor);
@@ -4201,13 +4656,17 @@ fn pipeline_composite(
 /// dispatch precondition is checked here too: without it a decoder child is
 /// the embedder re-exec'd, per image. Decoding then stays in-process.
 #[cfg(feature = "process-isolation")]
-fn image_decoder_from(config: &Config) -> Option<std::sync::Arc<dyn gosub_interface::media_decoder::ImageDecoder>> {
+pub(crate) fn image_decoder_from(
+    config: &Config,
+) -> Option<std::sync::Arc<dyn gosub_interface::media_decoder::ImageDecoder>> {
     (crate::child_process::was_dispatched() && config.get_bool("security.image_decoder_process"))
         .then(|| std::sync::Arc::new(crate::decoder_process::client::ProcessImageDecoder) as _)
 }
 
 #[cfg(not(feature = "process-isolation"))]
-fn image_decoder_from(_config: &Config) -> Option<std::sync::Arc<dyn gosub_interface::media_decoder::ImageDecoder>> {
+pub(crate) fn image_decoder_from(
+    _config: &Config,
+) -> Option<std::sync::Arc<dyn gosub_interface::media_decoder::ImageDecoder>> {
     None
 }
 
@@ -4218,6 +4677,40 @@ fn image_decoder_from(_config: &Config) -> Option<std::sync::Arc<dyn gosub_inter
 #[allow(clippy::unreachable)]
 mod tests {
     use super::parse_clear_color;
+
+    /// A script thread for the document half's tasks only: no script runs on it, so it never
+    /// makes a host.
+    pub(super) fn script_thread() -> std::sync::Arc<crate::engine::script::ScriptThread> {
+        std::sync::Arc::new(crate::engine::script::ScriptThread::new(
+            Box::new(|| Err(crate::engine::script::unavailable("no scripts here"))),
+            super::page_lender::<crate::html::DefaultRenderConfig>(),
+            std::sync::Arc::default(),
+        ))
+    }
+
+    /// Apply what the document half on its thread answered; nothing to do when it is here.
+    pub(super) async fn settle<C: crate::html::RenderConfiguration>(ctx: &mut super::BrowsingContext<C>) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), ctx.settle_page())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// What `call` answers on the document half on its thread, after everything posted before it.
+    pub(super) async fn ask<C: crate::html::RenderConfiguration, R: Send + 'static>(
+        ctx: &mut super::BrowsingContext<C>,
+        call: impl FnOnce(&mut super::DocumentState<C>) -> R + Send + 'static,
+    ) -> R {
+        let answer = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let put = std::sync::Arc::clone(&answer);
+        ctx.page_task(move |page| {
+            *put.lock() = Some(call(page));
+            super::PageUpdate::Nothing
+        });
+        settle(ctx).await;
+        let out = answer.lock().take();
+        out.unwrap()
+    }
 
     /// A process that never dispatched child roles (this test binary) decodes
     /// in-process even with the decoder setting on: a decoder child would be
@@ -4232,10 +4725,804 @@ mod tests {
     }
 
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    /// An internal page under isolation goes from its renderer to its document half and back: what
+    /// the reader sees (scroll, the link and cursor under a still pointer) goes with it.
+    mod fallback_handover {
+        use super::super::*;
+        use super::{script_thread, settle};
+        use crate::engine::settings_store;
+        use crate::fork_server::protocol::{HitCursor, HitRegion, InputEvent, PageSummary, TileWireAnchor};
+        use crate::html::DefaultRenderConfig;
+        use gosub_css3::system::Css3System;
+
+        const LINK: &str = r#"<style>a:hover { color: red }</style><a href="about:next" style="display:block;margin:0;height:100px">x</a><div style="height:3000px"></div>"#;
+
+        fn internal(html: &str) -> BrowsingContext<DefaultRenderConfig> {
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            });
+            ctx.set_remote_renderer(RemoteRenderer::ExecPerRender, "no-such-renderer".into());
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            doc.url = Some(Url::parse("about:blank").unwrap());
+            ctx.set_document(Arc::new(doc), Some(Arc::from(html)));
+            ctx
+        }
+
+        fn remote_page(page_height: f64) -> crate::fork_server::client::RenderedPage {
+            crate::fork_server::client::RenderedPage {
+                summary: PageSummary {
+                    page_height,
+                    page_width: 800.0,
+                    ..Default::default()
+                },
+                tiles: Vec::new(),
+                hit_regions: vec![HitRegion {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 100.0,
+                    node_id: 7,
+                    anchor: TileWireAnchor::Scroll,
+                    link: Some("about:next".into()),
+                    image: None,
+                    cursor: HitCursor::Pointer,
+                    editable: false,
+                    link_referrer_policy: None,
+                }],
+                evicted: Default::default(),
+                effects: Vec::new(),
+                scripts: Vec::new(),
+            }
+        }
+
+        /// Rendered by the renderer, pointer resting on a link; then the renderer fails and the
+        /// page is rendered in-process.
+        fn remote_then_fallback() -> BrowsingContext<DefaultRenderConfig> {
+            let mut ctx = internal(LINK);
+            ctx.adopt_remote_page(remote_page(1000.0), 1.0);
+            ctx.damage = Damage::none();
+            let (_, _, l) = ctx.update_hover(10.0, 10.0);
+            assert!(l.is_some(), "over the link, from the renderer's regions");
+            assert!(link(&ctx).is_some());
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.take_remote_failure().is_none());
+            assert!(ctx.page_height() > 1000.0, "rendered in-process: {}", ctx.page_height());
+            ctx
+        }
+
+        #[test]
+        fn the_link_under_a_still_pointer_survives_falling_back() {
+            let ctx = remote_then_fallback();
+            assert!(link(&ctx).is_some(), "a click still follows the link");
+        }
+
+        #[test]
+        fn the_cursor_under_a_still_pointer_survives_falling_back() {
+            let ctx = remote_then_fallback();
+            assert_eq!(ctx.cursor_at(10.0, 10.0), CursorShape::Pointer);
+        }
+
+        #[test]
+        fn a_scroll_clamped_by_the_renderers_page_stays_clamped_after_falling_back() {
+            let mut ctx = internal(LINK);
+            ctx.adopt_remote_page(remote_page(1000.0), 1.0);
+            ctx.damage = Damage::none();
+            ctx.set_scroll(0.0, 900.0);
+            assert_eq!(ctx.scroll_xy(), (0.0, 400.0), "clamped to the remote page");
+            ctx.invalidate_render();
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.page_height() > 1000.0, "rendered in-process");
+            assert_eq!(ctx.scroll_xy(), (0.0, 400.0), "where the tab stood");
+        }
+
+        #[test]
+        fn the_link_under_a_still_pointer_survives_the_renderer_taking_the_page_back() {
+            let mut ctx = internal(LINK);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.page_height() > 0.0, "fell back");
+            let (dirty, _, l) = ctx.update_hover(10.0, 10.0);
+            assert!(dirty && l.is_some(), "hovering the link in-process");
+            assert!(link(&ctx).is_some());
+            take_back(&mut ctx);
+            ctx.adopt_remote_page(remote_page(3100.0), 1.0);
+            assert!(link(&ctx).is_some(), "a click still follows the link");
+            assert_eq!(ctx.cursor_at(10.0, 10.0), CursorShape::Pointer);
+        }
+
+        const CONTROLS: &str = r#"<a href="about:next" style="display:block;margin:0;height:100px">x</a><select id="s"><option>one</option><option>two</option></select><textarea id="ta" rows="3" cols="20">some text</textarea>"#;
+
+        /// An open dropdown in a document half a renderer shows (an exec'd renderer leaves the
+        /// input here): its rows take a plain arrow, also with the renderer's link under the
+        /// pointer.
+        #[test]
+        fn an_open_dropdown_keeps_the_arrow_over_a_link_the_renderer_shows() {
+            let mut ctx = internal(CONTROLS);
+            ctx.adopt_remote_page(remote_page(1000.0), 1.0);
+            ctx.update_hover(10.0, 10.0);
+            assert_eq!(ctx.cursor_at(10.0, 10.0), CursorShape::Pointer);
+            let key = |key: &str| InputEvent::KeyDown {
+                key: key.into(),
+                modifiers: 0,
+            };
+            for event in [key("Tab"), key("Tab"), key(" ")] {
+                assert!(ctx.input(event).is_some());
+            }
+            assert!(!ctx.page_shown(), "the renderer shows the page");
+            assert_eq!(ctx.cursor_at(10.0, 10.0), CursorShape::Default);
+        }
+
+        /// A text selection started while the page fell back here keeps its I-beam once the
+        /// renderer shows the page again, over the renderer's link too.
+        #[test]
+        fn a_selection_drag_keeps_its_cursor_over_a_link_the_renderer_shows() {
+            let mut ctx = internal(CONTROLS);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.page_height() > 0.0, "fell back");
+            let ta = {
+                let page = ctx.page();
+                let doc = page.document().expect("parsed here");
+                let node = doc.node_by_named_id("ta").expect("the textarea");
+                let ll = page.active_layer_list().expect("rendered");
+                ll.layout_tree
+                    .arena
+                    .values()
+                    .find(|el| el.dom_node_id == node)
+                    .map(|el| el.box_model.content_box)
+                    .expect("laid out")
+            };
+            assert!(ctx
+                .input(InputEvent::PointerDown {
+                    x: ta.x + 5.0,
+                    y: ta.y + 5.0,
+                    button: crate::engine::events::MouseButton::Left,
+                })
+                .is_some());
+            ctx.invalidate_render();
+            ctx.retry_renderer();
+            ctx.adopt_remote_page(remote_page(1000.0), 1.0);
+            ctx.update_hover(10.0, 10.0);
+            assert!(!ctx.page_shown(), "the renderer shows the page");
+            assert_eq!(ctx.cursor_at(10.0, 10.0), CursorShape::Text);
+        }
+
+        /// A pass of the renderer that lands with `page`, as `poll_remote_passes` finds it.
+        fn land(
+            ctx: &mut BrowsingContext<DefaultRenderConfig>,
+            what: PassKind,
+            page: crate::fork_server::client::RenderedPage,
+        ) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((Ok(page), std::time::Duration::ZERO)).unwrap();
+            ctx.remote_inflight = Some(InflightPass {
+                what,
+                generation: ctx.remote_epoch(),
+                scroll: (0.0, 0.0),
+                viewport_height: ctx.viewport.height as f64,
+                scale: 1.0,
+                page_url: "about:blank".into(),
+                rx,
+            });
+            assert!(ctx.poll_remote_passes());
+        }
+
+        /// Falling back while building a render list draws the page as a tab without a renderer
+        /// draws it, every time it falls back.
+        #[test]
+        fn falling_back_on_the_render_list_path_draws_the_page() {
+            struct Solid;
+            impl Rasterable for Solid {
+                fn rasterize(
+                    &self,
+                    tile: &gosub_render_pipeline::tiler::Tile,
+                    _scale: f64,
+                    store: &mut gosub_render_pipeline::common::texture_store::TextureStore,
+                    _media: &MediaStore,
+                ) -> Option<gosub_render_pipeline::common::texture::TextureId> {
+                    let (w, h) = (tile.rect.width as usize, tile.rect.height as usize);
+                    let pixels = vec![0xFFu8; w * h * 4];
+                    Some(store.add(
+                        w,
+                        h,
+                        pixels,
+                        gosub_render_pipeline::render::backend::PixelFormat::PreMulArgb32,
+                    ))
+                }
+            }
+            fn blits(ctx: &BrowsingContext<DefaultRenderConfig>) -> usize {
+                let items = &ctx.render_list().items;
+                items.iter().filter(|i| matches!(i, DisplayItem::Blit { .. })).count()
+            }
+
+            let mut plain = internal(LINK);
+            plain.set_rasterizer(Box::new(Solid), RasterStrategy::ParallelCached);
+            plain.remote_renderer = None;
+            plain.rebuild_render_list_if_needed();
+            let drawn = plain.render_list().items.len();
+            assert!(blits(&plain) > 0, "the page is drawn");
+
+            let mut ctx = internal(LINK);
+            ctx.set_rasterizer(Box::new(Solid), RasterStrategy::ParallelCached);
+            ctx.rebuild_render_list_if_needed();
+            assert!(ctx.local_fallback, "fell back");
+            assert_eq!(ctx.render_list().items.len(), drawn);
+            assert_eq!(blits(&ctx), blits(&plain));
+
+            // a `:hover` change goes to the renderer, which fails again
+            ctx.update_hover(10.0, 10.0);
+            let attempts = ctx.remote_epoch();
+            ctx.rebuild_render_list_if_needed();
+            assert!(ctx.remote_epoch() > attempts, "the renderer was tried again");
+            assert!(ctx.local_fallback, "fell back again");
+            assert_eq!(ctx.render_list().items.len(), drawn, "after the hover");
+            assert_eq!(blits(&ctx), blits(&plain), "after the hover");
+        }
+
+        /// A whole page from the renderer (media, resize) that lands while the document half
+        /// shows the page: the renderer shows it again, and a frame follows.
+        #[test]
+        fn a_whole_page_landing_while_falling_back_is_shown() {
+            let mut ctx = internal(LINK);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.local_fallback);
+            let shown = ctx.scene_epoch();
+
+            land(&mut ctx, PassKind::Media, remote_page(1000.0));
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            assert_eq!(ctx.page_height(), 1000.0, "the renderer's page");
+            assert!(ctx.scene_epoch() > shown, "a frame follows");
+        }
+
+        /// A whole page from the renderer (media) that lands after a resize while the document
+        /// half showed the page was laid out for the old screen: the renderer lays it out again
+        /// for the screen of now. (A resize pass cannot land here: the resize did not go to the
+        /// renderer, and falling back superseded the passes before it.)
+        #[test]
+        fn a_whole_page_landing_after_a_resize_while_falling_back_is_laid_out_again() {
+            let mut ctx = internal(LINK);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.local_fallback);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 600,
+                height: 720,
+            });
+
+            land(&mut ctx, PassKind::Media, remote_page(1000.0));
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            let attempts = ctx.remote_epoch();
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            assert!(ctx.remote_epoch() > attempts, "the full render went to the renderer");
+            assert_eq!(ctx.viewport().width, 600);
+            assert_eq!(ctx.page_width(), 600.0, "laid out for the screen of now");
+        }
+
+        /// `a_whole_page_landing_after_a_resize_while_falling_back_is_laid_out_again` with the
+        /// document half on its thread: the damage it owes comes back with the reply.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_resize_owed_by_the_document_half_on_its_thread_is_laid_out_again() {
+            let mut ctx = internal(LINK);
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert!(ctx.local_fallback);
+            assert!(ctx.page_height() > 1000.0, "rendered on the thread");
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 600,
+                height: 720,
+            });
+
+            land(&mut ctx, PassKind::Media, remote_page(1000.0));
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            settle(&mut ctx).await;
+            assert!(ctx.damage.level().needs_geometry(), "owed, from the reply");
+            let attempts = ctx.remote_epoch();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+
+            assert!(ctx.remote_epoch() > attempts, "the full render went to the renderer");
+            assert_eq!(ctx.viewport().width, 600);
+            assert_eq!(ctx.page_width(), 600.0, "laid out for the screen of now");
+        }
+
+        /// A resize while falling back, and the renders after it: the renderer is asked for the
+        /// page as often with the document half on its thread as with it here. The damage the
+        /// document half owed is covered by the full render the retry sent before its answer
+        /// came.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_retry_after_a_resize_asks_the_renderer_once_in_both_modes() {
+            let mut attempts = Vec::new();
+            for on_thread in [false, true] {
+                let mut ctx = internal(LINK);
+                if on_thread {
+                    ctx.move_page_to_thread(script_thread()).unwrap();
+                }
+                ctx.rebuild_pipeline_cache_if_needed();
+                settle(&mut ctx).await;
+                ctx.set_viewport(Viewport {
+                    x: 0,
+                    y: 0,
+                    width: 600,
+                    height: 720,
+                });
+                settle(&mut ctx).await;
+                let before = ctx.remote_epoch();
+                for _ in 0..4 {
+                    ctx.rebuild_pipeline_cache_if_needed();
+                    settle(&mut ctx).await;
+                }
+                assert!(ctx.local_fallback, "on thread: {on_thread}");
+                attempts.push(ctx.remote_epoch() - before);
+            }
+            assert_eq!(attempts[0], 1, "here");
+            assert_eq!(attempts[1], attempts[0], "on the thread");
+        }
+
+        /// Where the document half has the page scrolled to comes back with its answer after
+        /// the renderer took the page back, and is drawn: the scroll is marked. Both modes end
+        /// where the document half has it.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_scroll_the_document_half_answers_late_is_drawn() {
+            let mut scrolls = Vec::new();
+            for on_thread in [false, true] {
+                let mut ctx = internal(LINK);
+                if on_thread {
+                    ctx.move_page_to_thread(script_thread()).unwrap();
+                }
+                ctx.rebuild_pipeline_cache_if_needed();
+                settle(&mut ctx).await;
+                ctx.set_viewport(Viewport {
+                    x: 0,
+                    y: 0,
+                    width: 600,
+                    height: 720,
+                });
+                settle(&mut ctx).await;
+                ctx.rebuild_pipeline_cache_if_needed();
+                ctx.set_scroll(0.0, 99999.0);
+                land(&mut ctx, PassKind::Media, remote_page(5000.0));
+                ctx.rebuild_pipeline_cache_if_needed();
+                let drawn_at = ctx.scroll_xy();
+                settle(&mut ctx).await;
+                if on_thread {
+                    // drawn where the tab clamped it, against the renderer's page, not the document
+                    // half's
+                    assert_ne!(ctx.scroll_xy(), drawn_at, "the answer moved it");
+                    assert!(ctx.scroll_dirty, "the new scroll is to be drawn");
+                }
+                scrolls.push(ctx.scroll_xy());
+            }
+            assert_eq!(scrolls[1], scrolls[0], "where the document half has it, in both modes");
+        }
+
+        /// The renderer takes the page back, and the tab falls back again before the document
+        /// half on its thread answered: the answer is to the hand-over before, and the damage it
+        /// owed then is not the tab's to render now.
+        #[tokio::test(flavor = "current_thread")]
+        async fn an_answer_to_a_hand_over_followed_by_another_is_dropped() {
+            let mut ctx = internal(LINK);
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert!(ctx.local_fallback);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 600,
+                height: 720,
+            });
+
+            land(&mut ctx, PassKind::Media, remote_page(1000.0));
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            ctx.show_document_half();
+            settle(&mut ctx).await;
+
+            assert!(ctx.local_fallback);
+            assert!(ctx.damage.is_none(), "{:?}", ctx.damage.level());
+        }
+
+        /// The tab scrolls after the renderer took the page back, before the document half on
+        /// its thread answered: the tab's scroll is the newer one and stays.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_scroll_after_the_renderer_takes_the_page_back_is_kept() {
+            let mut ctx = internal(LINK);
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert!(ctx.local_fallback);
+
+            land(&mut ctx, PassKind::Media, remote_page(1000.0));
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            ctx.set_scroll(0.0, 200.0);
+            settle(&mut ctx).await;
+
+            assert_eq!(ctx.scroll_xy(), (0.0, 200.0));
+        }
+
+        /// A scroll the document half answers late, after the renderer took the page back and
+        /// fell back to the document half again: that hand-over gave it where the tab stood,
+        /// which is newer than the answer.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_scroll_answered_after_falling_back_again_is_dropped() {
+            let mut ctx = internal(LINK);
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert!(ctx.local_fallback);
+
+            ctx.set_scroll(0.0, 900.0);
+            land(&mut ctx, PassKind::Media, remote_page(1000.0));
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            assert_eq!(ctx.scroll_xy(), (0.0, 400.0), "clamped to the renderer's page");
+            ctx.invalidate_render();
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.local_fallback, "fell back again");
+            settle(&mut ctx).await;
+
+            assert_eq!(ctx.scroll_xy(), (0.0, 400.0), "where the tab stood");
+        }
+
+        /// The same, with the tab scrolled away and back to where it stood when the renderer
+        /// took the page: still the tab's newer scroll, not the document half's answer.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_scroll_away_and_back_after_the_renderer_takes_the_page_back_is_kept() {
+            let mut ctx = internal(LINK);
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 600,
+                height: 720,
+            });
+            settle(&mut ctx).await;
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 4000.0);
+            land(&mut ctx, PassKind::Media, remote_page(5000.0));
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            let stood = ctx.scroll_xy();
+            ctx.set_scroll(0.0, 100.0);
+            ctx.set_scroll(stood.0, stood.1);
+            assert_eq!(ctx.scroll_xy(), stood, "back where it stood");
+            settle(&mut ctx).await;
+
+            assert_eq!(ctx.scroll_xy(), stood);
+        }
+
+        /// A hover the document half has not painted yet when a whole page from the renderer
+        /// lands is still owed: the renderer paints it.
+        #[test]
+        fn a_hover_not_painted_when_a_whole_page_lands_while_falling_back_is_owed() {
+            let mut ctx = internal(LINK);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.local_fallback);
+            // as under a resident renderer, which repaints a hover instead of rendering again
+            ctx.page_mut().hover_rerenders = false;
+            let (dirty, _, _) = ctx.update_hover(10.0, 10.0);
+            assert!(dirty, "the link has a :hover rule");
+            assert_eq!(ctx.page().damage.level(), DamageLevel::Paint);
+
+            land(&mut ctx, PassKind::Media, remote_page(1000.0));
+
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            assert_eq!(ctx.damage.level(), DamageLevel::Paint, "the hover is still to paint");
+        }
+
+        /// Part of a page from the renderer (input, scroll) that lands while the document half
+        /// shows the page has nothing here to land on. Where the whole page cannot be asked for
+        /// (the pass cannot start; here because there is no resident renderer), the full render
+        /// goes to the renderer.
+        #[test]
+        fn part_of_a_page_landing_while_falling_back_renders_it_there_again() {
+            let kinds = [
+                PassKind::Input(InputProvenance {
+                    pointer: false,
+                    chord: ClipboardChord::None,
+                    scroll_key: None,
+                }),
+                PassKind::Scroll,
+                PassKind::Hover,
+            ];
+            for what in kinds {
+                let mut ctx = internal(LINK);
+                ctx.rebuild_pipeline_cache_if_needed();
+                assert!(ctx.local_fallback);
+
+                land(&mut ctx, what, remote_page(1000.0));
+                assert!(
+                    !ctx.local_fallback,
+                    "{}: the renderer shows the page",
+                    what.event_kind()
+                );
+                let attempts = ctx.remote_epoch();
+                ctx.rebuild_pipeline_cache_if_needed();
+                assert!(
+                    ctx.remote_epoch() > attempts,
+                    "{}: the full render went to the renderer",
+                    what.event_kind()
+                );
+            }
+        }
+
+        /// The same under a resident renderer, which still holds the page with what the user did
+        /// on it (typed text, focus): it sends the page whole, laid out again for the screen of
+        /// now but not built again, and the document half shows the page until that lands. Also
+        /// after a resize the document half has already laid out: the renderer still holds the
+        /// page at the old size.
+        #[tokio::test(flavor = "current_thread")]
+        async fn part_of_a_page_landing_while_falling_back_does_not_build_the_page_again() {
+            part_of_a_page_landing_while_falling_back(false).await;
+        }
+
+        /// The same with the document half on its thread.
+        #[tokio::test(flavor = "current_thread")]
+        async fn part_of_a_page_landing_while_falling_back_on_the_thread_does_not_build_the_page_again() {
+            part_of_a_page_landing_while_falling_back(true).await;
+        }
+
+        async fn part_of_a_page_landing_while_falling_back(on_thread: bool) {
+            use crate::fork_server::client::ForkServer;
+            use crate::fork_server::pool::RendererPool;
+            let kinds = [
+                PassKind::Input(InputProvenance {
+                    pointer: false,
+                    chord: ClipboardChord::None,
+                    scroll_key: None,
+                }),
+                PassKind::Scroll,
+                PassKind::Hover,
+            ];
+            for (what, resized) in kinds.into_iter().flat_map(|what| [(what, false), (what, true)]) {
+                let mut ctx = internal(LINK);
+                // a pool whose renderers cannot be started: every render fails
+                let fork_server = Arc::new(parking_lot::Mutex::new(ForkServer::stopped_for_test()));
+                ctx.remote_renderer = Some(RemoteRenderer::Resident {
+                    pool: Arc::new(RendererPool::new(fork_server, None)),
+                    zone: crate::zone::ZoneId::new(),
+                    tab: crate::tab::TabId::new(),
+                });
+                if on_thread {
+                    ctx.move_page_to_thread(script_thread()).unwrap();
+                }
+                ctx.rebuild_pipeline_cache_if_needed();
+                settle(&mut ctx).await;
+                assert!(ctx.local_fallback);
+                let width = if resized { 600 } else { 800 };
+                if resized {
+                    ctx.set_viewport(Viewport {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height: 720,
+                    });
+                    ctx.rebuild_pipeline_cache_if_needed();
+                    settle(&mut ctx).await;
+                    assert!(ctx.local_fallback, "the renderer failed again");
+                }
+
+                land(&mut ctx, what, remote_page(1000.0));
+                settle(&mut ctx).await;
+                let case = format!("{} (resized: {resized})", what.event_kind());
+                assert!(ctx.local_fallback, "{case}: the document half shows the page meanwhile");
+                assert!(
+                    ctx.remote_inflight
+                        .as_ref()
+                        .is_some_and(|pass| matches!(pass.what, PassKind::Resize)),
+                    "{case}: the whole page is asked for, laid out for the screen of now"
+                );
+                let attempts = ctx.remote_epoch();
+                ctx.rebuild_pipeline_cache_if_needed();
+                settle(&mut ctx).await;
+                assert_eq!(ctx.remote_epoch(), attempts, "{case}: no full render");
+
+                let mut whole = remote_page(1000.0);
+                whole.summary.page_width = width as f64;
+                land(&mut ctx, PassKind::Resize, whole);
+                settle(&mut ctx).await;
+                assert!(!ctx.local_fallback, "{case}: the renderer shows the page");
+                ctx.rebuild_pipeline_cache_if_needed();
+                settle(&mut ctx).await;
+                assert_eq!(ctx.remote_epoch(), attempts, "{case}: no full render after it lands");
+                assert_eq!(ctx.page_height(), 1000.0, "{case}: the renderer's page");
+                assert_eq!(ctx.page_width(), width as f64, "{case}");
+            }
+        }
+
+        /// The screen changed while the renderer showed the page: the document half lays it out
+        /// for the new one when it takes over.
+        #[test]
+        fn falling_back_lays_the_page_out_for_the_screen_of_now() {
+            let mut ctx = internal(LINK);
+            ctx.adopt_remote_page(remote_page(1000.0), 1.0);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            });
+            ctx.invalidate_render();
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            assert!(ctx.local_fallback);
+            assert_eq!((ctx.viewport().width, ctx.viewport().height), (640, 480));
+            assert_eq!(ctx.page().viewport().width, 640, "the document half's own");
+            assert!(ctx.page_width() <= 640.0, "laid out at 640: {}", ctx.page_width());
+        }
+
+        /// A renderer pass that fails while the document half shows the page holds back the
+        /// scroll fast path: the frame goes the full way, which tries the renderer again.
+        #[test]
+        fn a_failed_pass_while_falling_back_holds_back_the_scroll_fast_path() {
+            let mut ctx = internal(LINK);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.local_fallback);
+            ctx.set_scroll(0.0, 10.0);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((Err(anyhow::anyhow!("renderer gone")), std::time::Duration::ZERO))
+                .unwrap();
+            ctx.remote_inflight = Some(InflightPass {
+                what: RemotePass::Hover.kind(),
+                generation: ctx.remote_epoch(),
+                scroll: (0.0, 0.0),
+                viewport_height: ctx.viewport.height as f64,
+                scale: 1.0,
+                page_url: "about:blank".into(),
+                rx,
+            });
+            assert!(ctx.poll_remote_passes());
+
+            assert!(ctx.take_scroll_handle().is_none(), "no scroll-only frame");
+            let attempts = ctx.remote_epoch();
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.remote_epoch() > attempts, "the full render went to the renderer");
+        }
+
+        /// What the tab half decided against the document half's frame while it showed the page
+        /// does not outlive the renderer taking the page back: a scroll the renderer's page
+        /// covers is composited from it.
+        #[test]
+        fn the_frame_and_what_it_owed_go_when_the_renderer_takes_the_page_back() {
+            let mut ctx = internal(LINK);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.local_fallback);
+            assert!(ctx.frame.is_some());
+            ctx.set_scroll(0.0, 2400.0);
+            ctx.set_scroll(0.0, 0.0);
+
+            land(&mut ctx, PassKind::Media, remote_page(5000.0));
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            assert!(ctx.frame.is_none(), "the document half's frame kept");
+            assert!(ctx.take_scroll_handle().is_some(), "the scroll fast path held back");
+        }
+
+        /// Web fonts that land while a renderer shows a page parsed here are decided against the
+        /// screen of now, and the page shown is laid out again.
+        #[test]
+        fn a_web_font_landing_while_the_renderer_shows_the_page_is_decided_for_the_screen_of_now() {
+            use crate::engine::resource_pipeline::webfonts::DeferredFonts;
+            let html = "<!DOCTYPE html><html><head><style>\
+                @media (min-width: 700px) { @font-face { font-family: Wide; src: url(https://fonts.test/w.ttf); } }\
+                p { font-family: Wide, sans-serif; }</style></head><body><p>text</p></body></html>";
+            let mut ctx = internal(html);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 500,
+                height: 600,
+            });
+            let registered = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let seen = Arc::clone(&registered);
+            ctx.set_deferred_fonts(DeferredFonts::for_test(
+                &[("Wide", "https://fonts.test/w.ttf")],
+                false,
+                Box::new(move |_, family| {
+                    seen.lock().push(family.to_string());
+                    Ok(())
+                }),
+            ));
+            ctx.adopt_remote_page(remote_page(1000.0), 1.0);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 900,
+                height: 600,
+            });
+            ctx.damage = Damage::none();
+
+            ctx.page_mut().deferred_fonts.land_for_test();
+            assert!(ctx.poll_deferred_fonts(), "applies at 900px");
+            assert_eq!(*registered.lock(), ["Wide"]);
+            assert!(!ctx.damage.is_none(), "the page shown is laid out again");
+        }
+
+        fn link(ctx: &BrowsingContext<DefaultRenderConfig>) -> Option<String> {
+            ctx.hover_link().map(|(url, _)| url)
+        }
+        fn take_back(ctx: &mut BrowsingContext<DefaultRenderConfig>) {
+            ctx.retry_renderer();
+            assert!(!ctx.local_fallback, "the hover sent the page back to its renderer");
+        }
+    }
+
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     mod remote_passes {
         use super::super::*;
         use crate::engine::settings_store;
         use crate::html::DefaultRenderConfig;
+
+        /// An internal page rendered in-process after its one-shot renderer failed.
+        fn internal_page_in_fallback(html: &str) -> BrowsingContext<DefaultRenderConfig> {
+            use gosub_css3::system::Css3System;
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            });
+            ctx.set_remote_renderer(RemoteRenderer::ExecPerRender, "no-such-renderer".into());
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            doc.url = Some(Url::parse("about:blank").unwrap());
+            ctx.set_document(Arc::new(doc), Some(Arc::from(html)));
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.take_remote_failure().is_none(), "an internal page falls back");
+            assert!(ctx.page_height() > 0.0, "rendered in-process");
+            ctx
+        }
+
+        /// A renderer pass that fails while an internal page is rendered in-process sends the
+        /// next full render to the renderer again, as the first failure did.
+        #[test]
+        fn a_failed_pass_on_an_internal_page_rendered_in_process_tries_the_renderer_again() {
+            let mut ctx = internal_page_in_fallback("<p>x</p>");
+            let attempts = ctx.remote_epoch();
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((Err(anyhow::anyhow!("renderer gone")), std::time::Duration::ZERO))
+                .unwrap();
+            ctx.remote_inflight = Some(InflightPass {
+                what: RemotePass::Hover.kind(),
+                generation: ctx.remote_epoch(),
+                scroll: (0.0, 0.0),
+                viewport_height: ctx.viewport.height as f64,
+                scale: 1.0,
+                page_url: "about:blank".into(),
+                rx,
+            });
+            assert!(ctx.poll_remote_passes());
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            assert!(ctx.remote_epoch() > attempts, "the full render went to the renderer");
+        }
+
+        /// A `:hover` change on such a page renders it again, through the renderer: a one-shot
+        /// renderer has nothing to repaint from.
+        #[test]
+        fn hover_on_an_internal_page_rendered_in_process_tries_the_renderer_again() {
+            let mut ctx = internal_page_in_fallback(
+                r#"<style>p:hover { color: red }</style><p style="margin:0;height:100px">x</p>"#,
+            );
+            let attempts = ctx.remote_epoch();
+
+            let (dirty, _, _) = ctx.update_hover(10.0, 10.0);
+            assert!(dirty, "the hover rule matched");
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            assert!(ctx.remote_epoch() > attempts, "the full render went to the renderer");
+        }
 
         /// A script that found its page gone has it loaded again - unless the page was
         /// replaced since, and it is another page's turn.
@@ -4660,6 +5947,7 @@ mod tests {
 
     mod point_queries {
         use super::super::*;
+        use crate::engine::context::forms_tests::DriveInput;
         use crate::engine::settings_store;
         use crate::html::DefaultRenderConfig;
         use gosub_css3::system::Css3System;
@@ -4746,7 +6034,7 @@ mod tests {
                 },
                 1.0,
             );
-            let effects = ctx.take_remote_effects();
+            let effects = ctx.take_input_effects();
             assert!(
                 matches!(effects.as_slice(), [(_, Effect::Focus { focused: true, .. })]),
                 "{effects:?}"
@@ -4760,10 +6048,13 @@ mod tests {
         fn a_remote_page_resolves_fragments_from_the_renderers_targets() {
             let mut ctx = context_with_targets();
             let targets = {
-                let layer_list = ctx.active_layer_list().expect("laid out");
-                let doc = ctx.document.as_ref().expect("document");
+                let layer_list = ctx.page().active_layer_list().expect("laid out");
+                let doc = ctx.page().document.as_ref().expect("document");
                 crate::html::collect_fragment_targets(layer_list, doc)
             };
+            // the same page, now one a renderer parses
+            let url = Url::parse("https://example.test/").expect("url");
+            ctx.set_document_source(url, Arc::from(""));
             ctx.adopt_remote_page(
                 crate::fork_server::client::RenderedPage {
                     summary: crate::fork_server::protocol::PageSummary {
@@ -4778,7 +6069,7 @@ mod tests {
                 },
                 1.0,
             );
-            assert!(ctx.active_layer_list().is_none(), "a remote page keeps no layout");
+            assert!(ctx.page.is_none(), "a remote page keeps no layout");
 
             let y = ctx.fragment_target_y("section-2").expect("id target");
             assert!((y - 1000.0).abs() < 1.0, "expected ~1000, got {y}");
@@ -4828,7 +6119,7 @@ mod tests {
                 },
                 1.0,
             );
-            assert!(ctx.document.is_none(), "a remote page keeps no document");
+            assert!(ctx.page.is_none(), "a remote page keeps no document");
 
             ctx.update_hover(50.0, 50.0);
             assert_eq!(ctx.cursor_at(50.0, 50.0), CursorShape::Pointer, "over the link");
@@ -4836,6 +6127,57 @@ mod tests {
             assert_eq!(ctx.cursor_at(150.0, 50.0), CursorShape::Text, "over the text");
             ctx.update_hover(350.0, 250.0);
             assert_eq!(ctx.cursor_at(350.0, 250.0), CursorShape::Default, "over nothing");
+        }
+
+        /// A remote page whose render failed shows nothing, so nothing is hovered: the link
+        /// and the hand go, and the embedder is told.
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        #[test]
+        fn hover_over_a_remote_page_that_lost_its_tiles_clears_the_link() {
+            use crate::engine::events::CursorShape;
+            use crate::fork_server::protocol::{HitCursor, HitRegion, TileWireAnchor};
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 300,
+            });
+            ctx.set_document_source(Url::parse("https://example.test/").unwrap(), Arc::from(""));
+            ctx.adopt_remote_page(
+                crate::fork_server::client::RenderedPage {
+                    summary: Default::default(),
+                    tiles: Vec::new(),
+                    hit_regions: vec![HitRegion {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 100.0,
+                        height: 100.0,
+                        node_id: 7,
+                        anchor: TileWireAnchor::Scroll,
+                        link: Some("https://example.test/next".into()),
+                        image: None,
+                        cursor: HitCursor::Pointer,
+                        editable: false,
+                        link_referrer_policy: None,
+                    }],
+                    evicted: Default::default(),
+                    effects: Vec::new(),
+                    scripts: Vec::new(),
+                },
+                1.0,
+            );
+            let (_, _, link) = ctx.update_hover(50.0, 50.0);
+            assert!(link.is_some(), "over the link");
+
+            // what a failed render of a page that is not internal leaves
+            ctx.pipeline_cache = None;
+            let (_, changed, link) = ctx.update_hover(60.0, 60.0);
+
+            assert_eq!(link, None);
+            assert!(changed, "the embedder is told the link is gone");
+            assert_eq!(ctx.hover_link(), None, "a click follows nothing");
+            assert_eq!(ctx.cursor_at(60.0, 60.0), CursorShape::Default);
         }
 
         /// A local page resolves every target: the payload cap is the
@@ -4866,7 +6208,7 @@ mod tests {
 
         #[test]
         fn resolves_id_name_and_top() {
-            let ctx = context_with_targets();
+            let mut ctx = context_with_targets();
             // The h2 sits right after the 1000px spacer.
             let y = ctx.fragment_target_y("section-2").expect("id target");
             assert!((y - 1000.0).abs() < 1.0, "expected ~1000, got {y}");
@@ -4957,6 +6299,58 @@ mod tests {
             assert_eq!(hit.image_url, None);
         }
 
+        /// The boxes of one text node, a word each in mixed inline content, share its text: one
+        /// copy, however many words.
+        #[test]
+        fn regions_share_a_text_nodes_text() {
+            let html = r#"<html><body style="margin:0"><p>some <b>bold</b> words and more words</p></body></html>"#;
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 500,
+            });
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.rebuild_pipeline_cache_if_needed();
+            let regions = ctx.page().hit_regions().expect("regions");
+
+            let words: Vec<&Arc<str>> = regions
+                .list
+                .iter()
+                .filter_map(|r| r.text.as_ref())
+                .filter(|text| text.starts_with("some"))
+                .collect();
+            assert!(words.len() >= 2, "a box per word: {words:?}");
+            assert!(words.iter().all(|text| Arc::ptr_eq(text, words[0])));
+        }
+
+        /// The nodes under one link share its href: one copy, however many boxes it holds.
+        #[test]
+        fn regions_share_a_links_href() {
+            let html = r#"<html><body style="margin:0">
+                <a href="/target"><span style="display:block">one</span><span style="display:block">two</span></a>
+            </body></html>"#;
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 500,
+            });
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.rebuild_pipeline_cache_if_needed();
+            let regions = ctx.page().hit_regions().expect("regions");
+
+            let links: Vec<&Arc<str>> = regions.list.iter().filter_map(|r| r.facts.link.as_ref()).collect();
+            assert!(links.len() >= 2, "{links:?}");
+            assert!(links.iter().all(|link| Arc::ptr_eq(link, links[0])));
+        }
+
         /// A context menu acts as the user: a link or image the page could not follow
         /// itself is not offered to "open in new tab", "save link as" or "save image as".
         #[test]
@@ -5016,31 +6410,31 @@ mod tests {
             ctx.rebuild_pipeline_cache_if_needed();
 
             // Tab cycles a → input → button → wraps to a. The tabindex=-1 link is skipped.
-            assert!(ctx.focus_step(false));
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let a = ctx.focused_node().expect("first focusable");
-            assert_eq!(ctx.focused_link().map(|(href, _)| href).as_deref(), Some("/one"));
-            assert!(ctx.focus_step(false));
+            assert_eq!(ctx.page().focused_link().map(|(href, _)| href).as_deref(), Some("/one"));
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let input = ctx.focused_node().expect("second");
             assert!(ctx.focused_editable());
-            assert!(ctx.focus_step(false));
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let button = ctx.focused_node().expect("third");
             assert!(!ctx.focused_editable());
-            assert!(ctx.focus_step(false));
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
             assert_eq!(ctx.focused_node(), Some(a), "wraps around");
-            assert!(ctx.focus_step(true));
+            assert!(ctx.run_on_page(|page| page.focus_step(true)));
             assert_eq!(ctx.focused_node(), Some(button), "shift-tab goes back");
             assert_ne!(a, input);
 
             // The snapshot agrees (this is what :focus matching reads).
-            let ix = ctx.interaction_snapshot();
+            let ix = ctx.page().interaction_snapshot();
             assert!(ix.is_focused(button));
             assert!(!ix.is_focused(a));
 
             // Clicking the <span> inside the link focuses the link (nearest focusable
             // ancestor); clicking the plain div blurs.
-            assert!(ctx.focus_at(10.0, 25.0));
+            assert!(ctx.run_on_page(|page| page.focus_at(10.0, 25.0)));
             assert_eq!(ctx.focused_node(), Some(a));
-            assert!(ctx.focus_at(10.0, 75.0));
+            assert!(ctx.run_on_page(|page| page.focus_at(10.0, 75.0)));
             assert_eq!(ctx.focused_node(), None);
         }
 
@@ -5065,15 +6459,15 @@ mod tests {
             ctx.set_document(Arc::new(doc), None);
             ctx.rebuild_pipeline_cache_if_needed();
             let red = |ctx: &BrowsingContext<DefaultRenderConfig>, id| {
-                let adapter = ctx.document_adapter.as_ref().expect("an adapter after a pass");
+                let adapter = ctx.page().document_adapter.as_ref().expect("an adapter after a pass");
                 adapter.computed_style(id).inherited.color == Color::rgba(255, 0, 0, 255)
             };
 
-            assert!(ctx.set_focus(Some(a), true));
+            assert!(ctx.run_on_page(|page| page.set_focus(Some(a), true)));
             ctx.rebuild_pipeline_cache_if_needed();
             assert!(red(&ctx, a) && !red(&ctx, b));
 
-            assert!(ctx.set_focus(Some(b), true));
+            assert!(ctx.run_on_page(|page| page.set_focus(Some(b), true)));
             ctx.rebuild_pipeline_cache_if_needed();
             assert!(!red(&ctx, a) && red(&ctx, b));
         }
@@ -5104,7 +6498,7 @@ mod tests {
 
         #[test]
         fn unknown_before_layout() {
-            let ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
             assert_eq!(ctx.fragment_target_y("section-2"), None);
             // Top-of-document needs no layout.
             assert_eq!(ctx.fragment_target_y(""), Some(0.0));
@@ -5160,7 +6554,7 @@ mod tests {
         /// composites.
         fn tiles_under_view(ctx: &BrowsingContext<DefaultRenderConfig>) -> bool {
             let top = ctx.scroll_xy().1;
-            let tile_list = ctx.pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
+            let tile_list = ctx.page().pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
             tile_list.is_some_and(|tiles| tiles.tiled_rows().values().any(|&(lo, hi)| lo <= top && top < hi))
         }
 
@@ -5249,7 +6643,7 @@ mod tests {
         fn the_scene_path_pulls_the_offset_onto_a_shorter_page() {
             let mut ctx = scrolled(&page(5000, 100, "print"), 3000.0);
             ctx.set_media_overrides(PRINT);
-            ctx.pipeline_cache = None;
+            ctx.run_on_page(|page| page.pipeline_cache = None);
             ctx.rebuild_scene_cache_if_needed();
             assert_eq!(ctx.page_height(), 100.0);
             assert_eq!(ctx.scroll_xy(), (0.0, 0.0));
@@ -5334,11 +6728,11 @@ mod tests {
         fn the_same_ratio_again_restyles_nothing() {
             let mut ctx = context_on(PAGE, None);
             ctx.set_device_pixel_ratio(Some(3.0));
-            assert_eq!(ctx.damage.level(), DamageLevel::Style);
+            assert_eq!(ctx.page().damage.level(), DamageLevel::Style);
             ctx.rebuild_pipeline_cache_if_needed();
             assert_eq!(ctx.page_height(), 50.0);
             ctx.set_device_pixel_ratio(Some(3.0));
-            assert_eq!(ctx.damage.level(), DamageLevel::None);
+            assert_eq!(ctx.page().damage.level(), DamageLevel::None);
         }
 
         /// The `<img>` the hit test reports, which is the one layout fetched.
@@ -5505,7 +6899,7 @@ mod tests {
 
         /// Device px wide of each tile in the first row.
         fn first_row_widths(ctx: &BrowsingContext<DefaultRenderConfig>) -> Vec<u32> {
-            let cache = ctx.pipeline_cache.as_ref().expect("rendered");
+            let cache = ctx.page().pipeline_cache.as_ref().expect("rendered");
             let mut row: Vec<_> = cache.tiles.iter().filter(|t| t.page_y == 0.0).collect();
             row.sort_by(|a, b| a.page_x.total_cmp(&b.page_x));
             row.iter().map(|t| t.width).collect()
@@ -5957,9 +7351,9 @@ mod tests {
 
         /// The colour `light-dark()` gave `#t`, and whether this thread draws controls dark.
         fn scheme(ctx: &BrowsingContext<DefaultRenderConfig>) -> (gosub_interface::style::Color, bool) {
-            let doc = ctx.document.as_ref().expect("a document");
+            let doc = ctx.page().document.as_ref().expect("a document");
             let t = doc.node_by_named_id("t").expect("#t");
-            let adapter = ctx.document_adapter.as_ref().expect("an adapter after a pass");
+            let adapter = ctx.page().document_adapter.as_ref().expect("an adapter after a pass");
             (
                 adapter.computed_style(t).inherited.color,
                 gosub_render_pipeline::common::theme::is_dark(),
@@ -5981,18 +7375,19 @@ mod tests {
 
             // A focus change is a repaint: no layout, the focused control restyled.
             let t = |ctx: &BrowsingContext<DefaultRenderConfig>| {
-                ctx.document
+                ctx.page()
+                    .document
                     .as_ref()
                     .and_then(|doc| doc.node_by_named_id("t"))
                     .expect("#t")
             };
             let id = t(&light);
-            assert!(light.set_focus(Some(id), true));
-            assert_eq!(light.damage.level(), DamageLevel::Paint);
+            assert!(light.run_on_page(|page| page.set_focus(Some(id), true)));
+            assert_eq!(light.page().damage.level(), DamageLevel::Paint);
             light.rebuild_pipeline_cache_if_needed();
             assert_eq!(scheme(&light), (light_colour, false), "a repaint of the light tab");
             let id = t(&dark);
-            assert!(dark.set_focus(Some(id), true));
+            assert!(dark.run_on_page(|page| page.set_focus(Some(id), true)));
             dark.rebuild_pipeline_cache_if_needed();
             assert_eq!(scheme(&dark), (dark_colour, true), "a repaint of the dark tab");
 
@@ -6137,14 +7532,14 @@ mod tests {
                 contrast: Some(Contrast::Less),
                 ..MediaOverrides::default()
             });
-            assert_eq!(ctx.damage.level(), DamageLevel::Style);
+            assert_eq!(ctx.page().damage.level(), DamageLevel::Style);
             ctx.rebuild_pipeline_cache_if_needed();
             // The same overrides again are no change.
             ctx.set_media_overrides(MediaOverrides {
                 contrast: Some(Contrast::Less),
                 ..MediaOverrides::default()
             });
-            assert_eq!(ctx.damage.level(), DamageLevel::None);
+            assert_eq!(ctx.page().damage.level(), DamageLevel::None);
         }
     }
 
@@ -6359,6 +7754,7 @@ mod tests {
     /// pipeline gets faster.
     mod invalidation {
         use super::super::*;
+        use crate::engine::context::forms_tests::DriveInput;
         use crate::engine::settings_store;
         use crate::html::DefaultRenderConfig;
         use gosub_css3::system::Css3System;
@@ -6377,7 +7773,10 @@ mod tests {
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
             ctx.rebuild_pipeline_cache_if_needed();
-            assert!(ctx.damage.is_none(), "the initial build should consume its damage");
+            assert!(
+                ctx.page().damage.is_none(),
+                "the initial build should consume its damage"
+            );
             ctx
         }
 
@@ -6401,7 +7800,7 @@ mod tests {
             let mut ctx = built_context(PLAIN);
             resize(&mut ctx, 900);
             assert_eq!(
-                ctx.damage.level(),
+                ctx.page().damage.level(),
                 DamageLevel::Geometry,
                 "no @media condition flipped and no sheet reads the viewport, so neither the \
                  styles nor the layout tree need rebuilding - only the geometry"
@@ -6421,7 +7820,7 @@ mod tests {
             // 800 -> 820 stays on the same side of the 850px breakpoint.
             resize(&mut ctx, 820);
             assert_eq!(
-                ctx.damage.level(),
+                ctx.page().damage.level(),
                 DamageLevel::Geometry,
                 "same side of the breakpoint: styles and the layout tree both still hold"
             );
@@ -6429,7 +7828,7 @@ mod tests {
             ctx.rebuild_pipeline_cache_if_needed();
             // 820 -> 900 crosses it.
             resize(&mut ctx, 900);
-            assert_eq!(ctx.damage.level(), DamageLevel::Style, "the breakpoint flipped");
+            assert_eq!(ctx.page().damage.level(), DamageLevel::Style, "the breakpoint flipped");
         }
 
         /// A sheet using `vw`/`vh` resolves those at style-computation time, so every resize
@@ -6442,7 +7841,7 @@ mod tests {
             let mut ctx = built_context(html);
             resize(&mut ctx, 900);
             assert_eq!(
-                ctx.damage.level(),
+                ctx.page().damage.level(),
                 DamageLevel::Style,
                 "viewport units make any resize a restyle"
             );
@@ -6461,7 +7860,7 @@ mod tests {
             resize(&mut ctx, 900); // crosses the breakpoint -> Style
             resize(&mut ctx, 810); // back over it; on its own this would be Layout
             assert_eq!(
-                ctx.damage.level(),
+                ctx.page().damage.level(),
                 DamageLevel::Style,
                 "the restyle the first resize needed must not be lost"
             );
@@ -6481,25 +7880,29 @@ mod tests {
                 </body></html>"#;
             let mut ctx = built_context(html);
 
-            assert!(ctx.focus_step(false));
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let first = ctx.focused_node().expect("a focusable link");
             assert_eq!(
-                ctx.damage.level(),
+                ctx.page().damage.level(),
                 DamageLevel::Paint,
                 "focus must not escalate to a rebuild"
             );
-            assert_eq!(ctx.damage.nodes(), &[first], "only the newly focused element is stale");
+            assert_eq!(
+                ctx.page().damage.nodes(),
+                &[first],
+                "only the newly focused element is stale"
+            );
             assert!(
-                ctx.damage.bounding_rect().is_some(),
+                ctx.page().damage.bounding_rect().is_some(),
                 "the focused element's box should bound the repaint"
             );
 
             // Moving on records both the element losing focus and the one gaining it.
             ctx.rebuild_pipeline_cache_if_needed();
-            assert!(ctx.focus_step(false));
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let second = ctx.focused_node().expect("a second focusable link");
-            assert_eq!(ctx.damage.level(), DamageLevel::Paint);
-            assert_eq!(ctx.damage.nodes(), &[first, second]);
+            assert_eq!(ctx.page().damage.level(), DamageLevel::Paint);
+            assert_eq!(ctx.page().damage.nodes(), &[first, second]);
         }
 
         /// An image finishing its decode can move boxes but cannot change what any selector
@@ -6507,11 +7910,11 @@ mod tests {
         #[test]
         fn decoded_media_needs_layout_but_not_restyle() {
             let mut ctx = built_context(PLAIN);
-            ctx.damage.escalate(DamageLevel::Layout);
+            ctx.page_mut().damage.escalate(DamageLevel::Layout);
             // The tree must be rebuilt (the new intrinsic size is baked into it) but the
             // computed styles behind it are untouched.
-            assert!(ctx.damage.level().needs_layout_tree());
-            assert!(!ctx.damage.level().needs_restyle());
+            assert!(ctx.page().damage.level().needs_layout_tree());
+            assert!(!ctx.page().damage.level().needs_restyle());
         }
 
         /// The point of the whole exercise: a focus change must rasterize far fewer tiles than
@@ -6547,7 +7950,7 @@ mod tests {
 
             /// Tile identity: position plus layer, the key the repaint path carries tiles by.
             fn tile_keys(ctx: &BrowsingContext<DefaultRenderConfig>) -> Vec<(u64, u64, u64)> {
-                let Some(cache) = ctx.pipeline_cache.as_ref() else {
+                let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
                     unreachable!("a build must leave a pipeline cache");
                 };
                 let mut keys: Vec<(u64, u64, u64)> = cache
@@ -6594,8 +7997,8 @@ mod tests {
             assert!(full_rebuild_calls > 4, "the page should span several tiles");
 
             // Focus the first link and repaint.
-            assert!(ctx.focus_step(false));
-            assert_eq!(ctx.damage.level(), DamageLevel::Paint);
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
+            assert_eq!(ctx.page().damage.level(), DamageLevel::Paint);
             ctx.rebuild_pipeline_cache_if_needed();
             let repaint_calls = calls.swap(0, Ordering::Relaxed);
 
@@ -6771,8 +8174,10 @@ mod tests {
 
             // A repaint somewhere else on the page leaves them be.
             scales.lock().clear();
-            ctx.damage.escalate(DamageLevel::Paint);
-            ctx.damage.add_rect(PipelineRect::new(0.0, 2500.0, 512.0, 100.0));
+            ctx.page_mut().damage.escalate(DamageLevel::Paint);
+            ctx.page_mut()
+                .damage
+                .add_rect(PipelineRect::new(0.0, 2500.0, 512.0, 100.0));
             ctx.rebuild_pipeline_cache_if_needed();
             assert!(!ctx.update_zoom_tiles(&panned, true));
             assert!(
@@ -6789,8 +8194,10 @@ mod tests {
 
             // A repaint under them, mid-pinch: they show what was there, so the page's own tiles
             // take over until the zoom holds again.
-            ctx.damage.escalate(DamageLevel::Paint);
-            ctx.damage.add_rect(PipelineRect::new(0.0, 0.0, 1024.0, 4000.0));
+            ctx.page_mut().damage.escalate(DamageLevel::Paint);
+            ctx.page_mut()
+                .damage
+                .add_rect(PipelineRect::new(0.0, 0.0, 1024.0, 4000.0));
             ctx.rebuild_pipeline_cache_if_needed();
             assert!(!ctx.update_zoom_tiles(&further, false));
             let soft = ctx.placed_gpu_tiles(&further);
@@ -6962,7 +8369,7 @@ mod tests {
             // The window moves to 400..1000, over the red box.
             zoomed.lock().clear();
             ctx.set_scroll(0.0, 600.0);
-            assert!(ctx.raster_dirty, "scrolling past the slack must raster");
+            assert!(ctx.page().raster_dirty, "scrolling past the slack must raster");
             ctx.rebuild_pipeline_cache_if_needed();
             assert!(ctx.update_zoom_tiles(&view(600.0), true));
             let Some(&(_, after)) = zoomed.lock().iter().find(|(y, _)| *y == top) else {
@@ -6979,7 +8386,7 @@ mod tests {
         }
 
         /// Every point of the view lands on a tile that scrolls with the page: no hole.
-        fn assert_covered(tiles: &[PlacedGpuTile], view: &CompositeView) {
+        pub(super) fn assert_covered(tiles: &[PlacedGpuTile], view: &CompositeView) {
             use gosub_render_pipeline::render::backend::TileAnchor;
             let steps = 16;
             for i in 0..=steps {
@@ -6996,6 +8403,58 @@ mod tests {
             }
         }
 
+        /// A new document starts from the scene epoch the last one reached: the tab worker
+        /// skips presenting an epoch it already presented, so one handed out again would keep
+        /// the old page on screen.
+        #[test]
+        fn a_new_document_goes_on_from_the_last_scene_epoch() {
+            let mut ctx = built_context(PLAIN);
+            let presented = ctx.scene_epoch();
+
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>("<p>next</p>");
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            assert!(
+                ctx.scene_epoch() > presented,
+                "the new page's first frame is a new scene"
+            );
+        }
+
+        /// The document half starts where the tab stands: its viewport and scroll.
+        #[test]
+        fn a_new_document_starts_at_the_tabs_viewport_and_scroll() {
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            });
+            ctx.set_scroll(0.0, 120.0);
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(r#"<div style="height: 4000px"></div>"#);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+
+            assert_eq!((ctx.viewport().width, ctx.viewport().height), (640, 480));
+            assert_eq!(ctx.scroll_xy(), (0.0, 120.0));
+        }
+
+        /// Where the pointer rests is the tab's, not the document's: after a navigation under a
+        /// still mouse the wheel still goes to what is under it.
+        #[test]
+        fn the_pointer_stays_where_it_was_over_a_new_document() {
+            let mut ctx = built_context(PLAIN);
+            ctx.update_hover(10.0, 10.0);
+
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>("<p>next</p>");
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+
+            assert_eq!(ctx.pointer(), Some((10.0, 10.0)));
+        }
+
         /// A resize must re-run taffy over the tree it already has, not build a new one.
         ///
         /// Identity is the check: the retained `Arc<LayoutTree>` has to be the *same allocation*
@@ -7007,16 +8466,18 @@ mod tests {
         fn resize_reuses_the_layout_tree() {
             let mut ctx = built_context(PLAIN);
             let before = ctx
+                .page()
                 .retained_layout
                 .as_ref()
                 .map(|r| Arc::as_ptr(&r.layout_tree))
                 .expect("the first build retains a layout tree");
 
             resize(&mut ctx, 900);
-            assert_eq!(ctx.damage.level(), DamageLevel::Geometry);
+            assert_eq!(ctx.page().damage.level(), DamageLevel::Geometry);
             ctx.rebuild_pipeline_cache_if_needed();
 
             let after = ctx
+                .page()
                 .retained_layout
                 .as_ref()
                 .map(|r| Arc::as_ptr(&r.layout_tree))
@@ -7027,7 +8488,7 @@ mod tests {
             );
 
             // And the geometry really was recomputed against the new width.
-            let Some(cache) = ctx.pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
                 unreachable!("a resize must leave a pipeline cache");
             };
             assert!(cache.page_height > 0.0);
@@ -7040,15 +8501,17 @@ mod tests {
         fn stronger_damage_rebuilds_the_layout_tree() {
             let mut ctx = built_context(PLAIN);
             let before = ctx
+                .page()
                 .retained_layout
                 .as_ref()
                 .map(|r| Arc::as_ptr(&r.layout_tree))
                 .expect("the first build retains a layout tree");
 
-            ctx.damage.escalate(DamageLevel::Layout);
+            ctx.page_mut().damage.escalate(DamageLevel::Layout);
             ctx.rebuild_pipeline_cache_if_needed();
 
             let after = ctx
+                .page()
                 .retained_layout
                 .as_ref()
                 .map(|r| Arc::as_ptr(&r.layout_tree))
@@ -7065,18 +8528,21 @@ mod tests {
         #[test]
         fn navigation_rebuilds_and_drops_the_style_cache() {
             let mut ctx = built_context(PLAIN);
-            assert!(ctx.document_adapter.is_some(), "the first build creates an adapter");
+            assert!(
+                ctx.page().document_adapter.is_some(),
+                "the first build creates an adapter"
+            );
 
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(PLAIN);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
 
-            assert_eq!(ctx.damage.level(), DamageLevel::Rebuild);
+            assert_eq!(ctx.page().damage.level(), DamageLevel::Rebuild);
             assert!(
-                ctx.document_adapter.is_none(),
+                ctx.page().document_adapter.is_none(),
                 "the previous adapter must not be reused"
             );
-            assert!(ctx.style_fingerprint.is_none());
+            assert!(ctx.page().style_fingerprint.is_none());
         }
     }
 
@@ -7163,7 +8629,7 @@ mod tests {
 
             ctx.rebuild_pipeline_cache_if_needed();
 
-            let Some(cache) = ctx.pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
                 unreachable!("pipeline cache must exist after rebuild");
             };
             let Some(layer_list) = cache.layer_list.as_ref() else {
@@ -7239,7 +8705,7 @@ mod tests {
             ctx.rebuild_pipeline_cache_if_needed();
 
             let calls = raster_calls.swap(0, Ordering::Relaxed);
-            let Some(cache) = ctx.pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
                 unreachable!("pipeline cache must exist after rebuild");
             };
             assert!(cache.page_height >= 10_000.0, "page must lay out tall");
@@ -7280,13 +8746,13 @@ mod tests {
 
             // Inside the slack: composite-only.
             ctx.set_scroll(0.0, 50.0);
-            assert!(!ctx.raster_dirty, "small scroll must not schedule rasterization");
+            assert!(!ctx.page().raster_dirty, "small scroll must not schedule rasterization");
 
             // Past it: an extension, not a full re-render.
             ctx.set_scroll(0.0, 5000.0);
-            assert!(ctx.raster_dirty, "scrolling to unbaked content must raster");
+            assert!(ctx.page().raster_dirty, "scrolling to unbaked content must raster");
             assert!(
-                !ctx.damage.level().needs_geometry(),
+                !ctx.page().damage.level().needs_geometry(),
                 "extending the raster window must not force a re-layout"
             );
             assert!(
@@ -7297,7 +8763,7 @@ mod tests {
             ctx.rebuild_pipeline_cache_if_needed();
 
             let extend_pass = raster_calls.swap(0, Ordering::Relaxed);
-            let Some(cache) = ctx.pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
                 unreachable!("pipeline cache must exist after extend");
             };
             assert!(has_tile_near(cache, 5000.0, 256.0), "the new viewport must be baked");
@@ -7306,7 +8772,142 @@ mod tests {
                 "extending rastered {extend_pass} tiles, expected a window"
             );
             assert_eq!(ctx.page_height(), page_height, "extending must reuse the cached layout");
-            assert!(!ctx.raster_dirty, "the extension must satisfy the scroll");
+            assert!(!ctx.page().raster_dirty, "the extension must satisfy the scroll");
+        }
+
+        /// A scroll inside the window is composited from the frame the document half handed
+        /// over, not from what that half holds: on its own thread it may be rendering the next.
+        #[test]
+        fn a_scroll_is_composited_from_the_frame() {
+            let (mut ctx, _) = tall_page_context(128);
+            ctx.rebuild_pipeline_cache_if_needed();
+            let page_height = ctx.page_height();
+            assert!(page_height > 0.0);
+            ctx.page_mut().pipeline_cache = None;
+
+            ctx.set_scroll(0.0, 50.0);
+            let Some(ExternalHandle::TileCache {
+                scroll_y,
+                tiles,
+                page_height: handed_height,
+                ..
+            }) = ctx.take_scroll_handle()
+            else {
+                panic!("no scroll-only frame");
+            };
+            assert_eq!(scroll_y, 50.0);
+            assert!(!tiles.is_empty());
+            assert_eq!(f64::from(handed_height), page_height);
+            assert_eq!(ctx.page_height(), page_height);
+            assert!(ctx.tile_stats().0 > 0);
+            // and it is clamped to the frame's page
+            ctx.set_scroll(0.0, 1.0e9);
+            assert_eq!(ctx.scroll_xy().1, page_height - f64::from(ctx.viewport().height));
+        }
+
+        /// The null backend's display list is composited here too, at this half's scroll.
+        #[test]
+        fn the_render_list_is_composited_from_the_frame() {
+            let (mut ctx, _) = tall_page_context(128);
+            ctx.rebuild_render_list_if_needed();
+            ctx.page_mut().pipeline_cache = None;
+
+            ctx.set_scroll(0.0, 50.0);
+            ctx.rebuild_render_list_if_needed();
+            let blits: Vec<f32> = ctx
+                .render_list()
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Blit { y, .. } => Some(*y),
+                    _ => None,
+                })
+                .collect();
+            assert!(!blits.is_empty(), "nothing composited");
+            assert!(blits.contains(&-50.0), "not composited at the scroll: {blits:?}");
+        }
+
+        /// The GPU scene is the frame's: kept while the document half lets go of its own, and a
+        /// scroll alone is a new scene to present.
+        #[test]
+        fn the_gpu_scene_is_the_frames() {
+            let (mut ctx, _) = tall_page_context(128);
+            ctx.rebuild_scene_cache_if_needed();
+            let epoch = ctx.scene_epoch();
+            ctx.page_mut().scene_cache = None;
+
+            assert!(RenderContext::paint_scene(&ctx).is_some_and(|scene| scene.is::<PaintScene>()));
+            ctx.rebuild_scene_cache_if_needed();
+            assert_eq!(ctx.scene_epoch(), epoch, "nothing changed");
+            ctx.set_scroll(0.0, 1.0);
+            ctx.rebuild_scene_cache_if_needed();
+            assert_ne!(ctx.scene_epoch(), epoch, "a scroll is a new scene");
+            assert!(RenderContext::paint_scene(&ctx).is_some());
+        }
+
+        /// A DPR change drops the frame before the scroll path could hand its tiles out at the
+        /// new ratio, as a new screen size does before the page is laid out for it.
+        #[test]
+        fn a_dpr_or_screen_change_drops_the_frame() {
+            let (mut ctx, _) = tall_page_context(128);
+            ctx.set_display_scale(1.0);
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 50.0);
+            ctx.set_display_scale(2.0);
+            assert!(ctx.take_scroll_handle().is_none(), "tiles of the old ratio handed out");
+            assert_eq!(ctx.page_height(), 0.0);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.tile_cache_handle().is_some());
+
+            let screen = *ctx.viewport();
+            ctx.set_viewport(Viewport {
+                width: screen.width + 100,
+                ..screen
+            });
+            assert_eq!(ctx.page_height(), 0.0, "the page of the old screen kept");
+            ctx.set_scroll(0.0, 100.0);
+            assert!(ctx.take_scroll_handle().is_none());
+        }
+
+        /// A new document has nothing to composite until it renders: not the last one's tiles.
+        #[test]
+        fn a_new_document_starts_without_a_frame() {
+            let (mut ctx, _) = tall_page_context(128);
+            ctx.rebuild_render_list_if_needed();
+            assert!(ctx.tile_stats().0 > 0);
+            let blits = |ctx: &BrowsingContext<DefaultRenderConfig>| {
+                ctx.render_list()
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item, DisplayItem::Blit { .. }))
+                    .count()
+            };
+            assert!(blits(&ctx) > 0);
+
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>("<p>short</p>");
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            assert_eq!(ctx.page_height(), 0.0);
+            assert_eq!(ctx.page_width(), 0.0);
+            assert_eq!(ctx.tile_stats(), (0, 0));
+            assert!(ctx.tile_cache_handle().is_none());
+            assert_eq!(blits(&ctx), 0, "the last document's list kept");
+        }
+
+        /// Once the window is extended, a scroll inside the new window takes the fast path again.
+        #[test]
+        fn a_scroll_after_an_extension_is_composited_from_the_frame() {
+            let (mut ctx, _) = tall_page_context(128);
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 5000.0);
+            assert!(ctx.take_scroll_handle().is_none());
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            ctx.set_scroll(0.0, 5050.0);
+            assert!(
+                ctx.take_scroll_handle().is_some(),
+                "no scroll-only frame after the extension"
+            );
         }
 
         /// A page far wider than the viewport rasters only the columns around it, and a sideways
@@ -7323,7 +8924,8 @@ mod tests {
             // Three viewports of 512 px are 6 tile columns; the whole row would be ~80.
             assert!((1..=8).contains(&first_pass), "first paint rastered {first_pass} tiles");
             let has_column = |ctx: &BrowsingContext<DefaultRenderConfig>, x: f64| {
-                ctx.pipeline_cache
+                ctx.page()
+                    .pipeline_cache
                     .as_ref()
                     .is_some_and(|c| c.tiles.iter().any(|t| (t.page_x - x).abs() <= 256.0))
             };
@@ -7333,11 +8935,17 @@ mod tests {
             );
 
             ctx.set_scroll(100.0, 0.0);
-            assert!(!ctx.raster_dirty, "small scroll must not schedule rasterization");
+            assert!(!ctx.page().raster_dirty, "small scroll must not schedule rasterization");
 
             ctx.set_scroll(10_000.0, 0.0);
-            assert!(ctx.raster_dirty, "scrolling sideways to unbaked content must raster");
-            assert!(!ctx.damage.level().needs_geometry(), "extending must not re-lay out");
+            assert!(
+                ctx.page().raster_dirty,
+                "scrolling sideways to unbaked content must raster"
+            );
+            assert!(
+                !ctx.page().damage.level().needs_geometry(),
+                "extending must not re-lay out"
+            );
 
             ctx.rebuild_pipeline_cache_if_needed();
             let extend_pass = raster_calls.swap(0, Ordering::Relaxed);
@@ -7346,13 +8954,13 @@ mod tests {
                 extend_pass <= 8,
                 "extending rastered {extend_pass} tiles, expected a window"
             );
-            assert!(!ctx.raster_dirty, "the extension must satisfy the scroll");
+            assert!(!ctx.page().raster_dirty, "the extension must satisfy the scroll");
         }
 
         /// Every tile by layer and page position, with its id: a tile rebuilt in place gets a
         /// new id from the running counter, so this shows both a moved and a rebuilt grid.
         fn grid(ctx: &BrowsingContext<DefaultRenderConfig>) -> std::collections::BTreeMap<(u64, u64, u64), String> {
-            let Some(cache) = ctx.pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
                 unreachable!("pipeline cache must exist");
             };
             let Some(tile_list) = cache.tile_list.as_ref() else {
@@ -7382,7 +8990,7 @@ mod tests {
 
             // Past the slack, but still overlapping the first window.
             ctx.set_scroll(0.0, VP_H as f64 * 1.5);
-            assert!(ctx.raster_dirty, "scrolling past the slack must raster");
+            assert!(ctx.page().raster_dirty, "scrolling past the slack must raster");
             ctx.rebuild_pipeline_cache_if_needed();
             let after = grid(&ctx);
 
@@ -7401,7 +9009,7 @@ mod tests {
             while y < 10_000.0 {
                 ctx.set_scroll(0.0, y);
                 ctx.rebuild_pipeline_cache_if_needed();
-                let Some(cache) = ctx.pipeline_cache.as_ref() else {
+                let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
                     unreachable!("pipeline cache must exist while scrolling");
                 };
                 let Some(tile_list) = cache.tile_list.as_ref() else {
@@ -7425,7 +9033,7 @@ mod tests {
                 );
                 // Against the window last rastered: near the end of the page a step can stay
                 // inside it and run no pass.
-                let Some((lo, hi)) = ctx.tile_budget.rastered_band() else {
+                let Some((lo, hi)) = ctx.page().tile_budget.rastered_band() else {
                     unreachable!("a pass notes the window it rastered");
                 };
                 assert!(
@@ -7453,7 +9061,7 @@ mod tests {
                 raster_calls.swap(0, Ordering::Relaxed) > 0,
                 "the new window must be rastered"
             );
-            let Some(cache) = ctx.pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
                 unreachable!("pipeline cache must exist after extend");
             };
             assert!(
@@ -7462,7 +9070,7 @@ mod tests {
             );
 
             ctx.set_scroll(0.0, 0.0);
-            if ctx.raster_dirty {
+            if ctx.page().raster_dirty {
                 ctx.rebuild_pipeline_cache_if_needed();
             }
             assert_eq!(
@@ -7470,7 +9078,7 @@ mod tests {
                 0,
                 "scrolling back to baked rows must not raster them again"
             );
-            let Some(cache) = ctx.pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
                 unreachable!("pipeline cache must exist");
             };
             assert!(has_tile_near(cache, 0.0, 0.5), "the viewport must be baked");
@@ -7505,15 +9113,18 @@ mod tests {
             ctx.rebuild_pipeline_cache_if_needed();
 
             let baked_at = |ctx: &BrowsingContext<DefaultRenderConfig>, x: f64, y: f64| {
-                ctx.pipeline_cache
+                ctx.page()
+                    .pipeline_cache
                     .as_ref()
                     .is_some_and(|c| c.tiles.iter().any(|t| t.page_x == x && t.page_y == y))
             };
             assert!(baked_at(&ctx, 0.0, 0.0) && baked_at(&ctx, 256.0, 256.0));
 
             // Inside the tile at (256, 256) alone, far outside the grid around the viewport.
-            ctx.damage.escalate(DamageLevel::Paint);
-            ctx.damage.add_rect(PipelineRect::new(300.0, 300.0, 10.0, 10.0));
+            ctx.page_mut().damage.escalate(DamageLevel::Paint);
+            ctx.page_mut()
+                .damage
+                .add_rect(PipelineRect::new(300.0, 300.0, 10.0, 10.0));
             ctx.rebuild_pipeline_cache_if_needed();
 
             assert!(!baked_at(&ctx, 256.0, 256.0), "the damaged tile is stale and must go");
@@ -7536,7 +9147,7 @@ mod tests {
                 ctx.set_scroll(0.0, y);
                 ctx.rebuild_pipeline_cache_if_needed();
 
-                let Some(cache) = ctx.pipeline_cache.as_ref() else {
+                let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
                     unreachable!("pipeline cache must exist while scrolling");
                 };
                 assert!(
@@ -7580,7 +9191,7 @@ mod tests {
 
             ctx.rebuild_pipeline_cache_if_needed();
 
-            let Some(cache) = ctx.pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
                 unreachable!("pipeline cache must exist after rebuild");
             };
             let present: std::collections::HashSet<(i64, i64)> =
@@ -7615,7 +9226,7 @@ mod tests {
         #[test]
         fn viewport_change_keeps_every_visible_tile_baked() {
             fn missing_cells(ctx: &BrowsingContext<DefaultRenderConfig>, vw: u32, vh: u32) -> Vec<(i64, i64)> {
-                let cache = ctx.pipeline_cache.as_ref().expect("pipeline cache");
+                let cache = ctx.page().pipeline_cache.as_ref().expect("pipeline cache");
                 let present: std::collections::HashSet<(i64, i64)> =
                     cache.tiles.iter().map(|t| (t.page_x as i64, t.page_y as i64)).collect();
                 let mut missing = Vec::new();
@@ -7675,39 +9286,17 @@ mod tests {
             assert!(missing.is_empty(), "white tiles after the viewport change: {missing:?}");
         }
 
-        /// A hover repaint reuses the cached layout and carries unaffected tiles forward. If the
-        /// carry-over drops one, that tile turns white on screen and stays white until another
-        /// repaint happens to cover it -- which is exactly "the bottom-right tile is white until
-        /// I move the mouse".
-        #[test]
-        fn hover_repaint_does_not_drop_visible_tiles() {
-            const VW: u32 = 1000;
-            const VH: u32 = 700;
-
-            fn cells(ctx: &BrowsingContext<DefaultRenderConfig>) -> std::collections::BTreeSet<(i64, i64)> {
-                ctx.pipeline_cache
-                    .as_ref()
-                    .expect("pipeline cache")
-                    .tiles
-                    .iter()
-                    .map(|t| (t.page_x as i64, t.page_y as i64))
-                    .collect()
-            }
-
+        /// A tab at 1000x700 with a link at its top-left over a tall page, not rendered yet.
+        fn hover_context() -> BrowsingContext<DefaultRenderConfig> {
             let config = settings_store::default_config();
             let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(config);
             let calls = Arc::new(AtomicUsize::new(0));
-            ctx.set_rasterizer(
-                Box::new(SolidRasterizer {
-                    calls: Arc::clone(&calls),
-                }),
-                RasterStrategy::ParallelCached,
-            );
+            ctx.set_rasterizer(Box::new(SolidRasterizer { calls }), RasterStrategy::ParallelCached);
             ctx.set_viewport(Viewport {
                 x: 0,
                 y: 0,
-                width: VW,
-                height: VH,
+                width: 1000,
+                height: 700,
             });
 
             let html = r#"<html><body style="margin:0">
@@ -7717,16 +9306,68 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx
+        }
+
+        /// Where the document half has baked tiles.
+        fn baked_cells(page: &DocumentState<DefaultRenderConfig>) -> std::collections::BTreeSet<(i64, i64)> {
+            page.pipeline_cache
+                .as_ref()
+                .expect("pipeline cache")
+                .tiles
+                .iter()
+                .map(|t| (t.page_x as i64, t.page_y as i64))
+                .collect()
+        }
+
+        /// A hover repaint reuses the cached layout and carries unaffected tiles forward. If the
+        /// carry-over drops one, that tile turns white on screen and stays white until another
+        /// repaint happens to cover it -- which is exactly "the bottom-right tile is white until
+        /// I move the mouse".
+        #[test]
+        fn hover_repaint_does_not_drop_visible_tiles() {
+            let mut ctx = hover_context();
             ctx.rebuild_pipeline_cache_if_needed();
 
-            let before = cells(&ctx);
+            let before = baked_cells(ctx.page());
             assert!(!before.is_empty(), "nothing baked on the first pass");
 
             // Hover the link in the top-left, then repaint. Tiles far from the pointer must be
             // carried forward untouched, not dropped.
             let _ = ctx.update_hover(50.0, 50.0);
             ctx.rebuild_pipeline_cache_if_needed();
-            let after = cells(&ctx);
+            let after = baked_cells(ctx.page());
+
+            let lost: Vec<_> = before.difference(&after).copied().collect();
+            assert!(
+                lost.is_empty(),
+                "hover repaint dropped tiles that were baked before: {lost:?}"
+            );
+        }
+
+        /// The same with the document half on its thread: the hover is posted, its repaint asked
+        /// for with the reply, and the render that follows keeps the tiles too.
+        #[tokio::test(flavor = "current_thread")]
+        async fn hover_repaint_on_the_thread_does_not_drop_visible_tiles() {
+            use super::{ask, script_thread, settle};
+
+            let mut ctx = hover_context();
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let _ = ctx.take_page_notes();
+
+            let before = ask(&mut ctx, |page| baked_cells(page)).await;
+            assert!(!before.is_empty(), "nothing baked on the first pass");
+
+            let _ = ctx.update_hover(50.0, 50.0);
+            settle(&mut ctx).await;
+            assert!(ctx.take_page_notes().dirty, "the repaint is asked for");
+            let epoch = ctx.scene_epoch();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_eq!(ctx.scene_epoch(), epoch + 1, "repainted");
+            let after = ask(&mut ctx, |page| baked_cells(page)).await;
 
             let lost: Vec<_> = before.difference(&after).copied().collect();
             assert!(
@@ -7771,7 +9412,7 @@ mod tests {
 
             ctx.rebuild_pipeline_cache_if_needed();
 
-            let Some(cache) = ctx.pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
                 unreachable!("pipeline cache must exist after rebuild");
             };
             assert!(
@@ -7808,5 +9449,1755 @@ mod tests {
         // Malformed input falls back to opaque white
         let c = parse_clear_color("not-a-color");
         assert_eq!((c.r, c.g, c.b, c.a), (1.0, 1.0, 1.0, 1.0));
+    }
+
+    /// The document half on its own thread: the tab half posts to it and takes its frame and
+    /// facts from the replies.
+    mod thread_mode {
+        use super::super::*;
+        use super::{script_thread, settle};
+        use crate::engine::script::ScriptThread;
+        use crate::engine::settings_store;
+        use crate::fork_server::protocol::InputEvent;
+        use crate::html::DefaultRenderConfig;
+        use gosub_css3::system::Css3System;
+        #[cfg(feature = "js")]
+        use gosub_interface::script::{ScriptError, ScriptValue};
+
+        type Ctx = BrowsingContext<DefaultRenderConfig>;
+
+        /// A context at 800x600 with `body` parsed here, not rendered yet.
+        fn context(body: &str) -> Ctx {
+            let mut ctx: Ctx = BrowsingContext::new(settings_store::default_config());
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            });
+            let html = format!("<!DOCTYPE html><html><body>{body}</body></html>");
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(&html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            doc.url = Some(Url::parse("http://test.local/").unwrap());
+            ctx.set_document(Arc::new(doc), None);
+            ctx
+        }
+
+        /// `context`, with the document half moved onto a script thread of its own.
+        fn on_thread(body: &str) -> (Ctx, Arc<ScriptThread>) {
+            let mut ctx = context(body);
+            let thread = script_thread();
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            assert!(ctx.here().is_none(), "moved");
+            (ctx, thread)
+        }
+
+        const TALL: &str = r#"<div style="height:3000px">x</div>"#;
+
+        /// A render is posted; its frame lands with the reply and moves the scene on once. A
+        /// render with nothing to do sends no frame.
+        #[tokio::test(flavor = "current_thread")]
+        async fn the_frame_of_a_render_on_the_thread_lands_with_its_reply() {
+            let (mut ctx, _thread) = on_thread(TALL);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.page_height(), 0.0, "nothing back yet");
+            let before = ctx.scene_epoch();
+
+            settle(&mut ctx).await;
+            assert!(ctx.page_height() >= 3000.0, "the frame landed: {}", ctx.page_height());
+            assert_eq!(ctx.scene_epoch(), before + 1, "a new scene, once");
+            assert!(!ctx.page_needs_render(), "from the reply's facts");
+            let notes = ctx.take_page_notes();
+            assert!(notes.dirty && notes.render_now, "the tab worker draws it: {notes:?}");
+
+            // what the tab worker's draw does with it: no new frame, nothing asked again
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_eq!(ctx.scene_epoch(), before + 1, "nothing new rendered");
+            assert_eq!(ctx.take_page_notes(), PageNotes::default());
+            assert!(!ctx.page_replies_due());
+        }
+
+        /// Where the document half has the page scrolled to, once all that was posted is
+        /// answered.
+        async fn page_scroll(ctx: &mut Ctx) -> (f64, f64) {
+            let seen = Arc::new(parking_lot::Mutex::new(None));
+            let into = Arc::clone(&seen);
+            ctx.page_do(move |page| *into.lock() = Some(page.scroll_xy()));
+            settle(ctx).await;
+            let xy = seen.lock().take();
+            xy.expect("answered")
+        }
+
+        /// A scroll the frame held allows, past the end of the page a render posted before it
+        /// makes: the document half clamps it to that page, and the tab half and the tab worker
+        /// take where it put the page, so both draw and hit-test at the same offset.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_scroll_past_a_page_a_posted_render_shortens_ends_where_the_document_half_put_it() {
+            let words = "word ".repeat(3000);
+            let mut ctx = context(&words);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 600,
+            });
+            let thread = script_thread();
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let tall = ctx.page_height();
+            assert!(tall > 3000.0, "narrow: {tall}");
+            ctx.take_page_notes();
+
+            // wider, so shorter; its render is posted, its frame not back
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 1600,
+                height: 600,
+            });
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 1800.0);
+            assert_eq!(ctx.scroll_xy(), (0.0, 1800.0), "allowed by the frame held");
+            settle(&mut ctx).await;
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+
+            let short = ctx.page_height();
+            assert!(short < 1800.0 + 600.0, "the wide page is shorter: {short}");
+            let there = page_scroll(&mut ctx).await;
+            assert!(there.1 < 1800.0, "clamped there: {there:?}");
+            assert_eq!(ctx.scroll_xy(), there, "the tab half took it");
+            assert!(!ctx.take_scroll_clamped(), "told once, as a scroll answered");
+            assert!(ctx.take_page_notes().scroll_moved, "the tab worker is told");
+        }
+
+        /// A scroll of the tab after the one the document half clamped is newer than its
+        /// answer: it stays.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_later_scroll_of_the_tab_wins_over_the_document_halfs_clamp() {
+            let words = "word ".repeat(3000);
+            let mut ctx = context(&words);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 600,
+            });
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 1600,
+                height: 600,
+            });
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 1800.0);
+            ctx.set_scroll(0.0, 100.0);
+            settle(&mut ctx).await;
+            assert_eq!(ctx.scroll_xy(), (0.0, 100.0));
+            assert!(!ctx.take_page_notes().scroll_moved);
+        }
+
+        /// `context` with "word" 3000 times on a thread, laid out 300 px wide (tall) and
+        /// rendered, the render answered.
+        async fn narrow_words_on_thread() -> Ctx {
+            let words = "word ".repeat(3000);
+            let mut ctx = context(&words);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 600,
+            });
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+            ctx
+        }
+
+        fn screen_width(ctx: &mut Ctx, width: u32) {
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width,
+                height: 600,
+            });
+        }
+
+        /// A scroll of the tab while a render that shortens the page is out: the render's clamp
+        /// answers a command from before the scroll, and the scroll stays.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_scroll_during_a_render_wins_over_its_clamp() {
+            let mut ctx = narrow_words_on_thread().await;
+            ctx.set_scroll(0.0, 1800.0);
+            settle(&mut ctx).await;
+            assert_eq!(ctx.scroll_xy(), (0.0, 1800.0));
+            ctx.take_page_notes();
+
+            // wider, so shorter: its render pulls the document half's scroll back
+            screen_width(&mut ctx, 1600);
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 100.0);
+            settle(&mut ctx).await;
+
+            assert!(
+                ctx.page_height() - 600.0 < 1800.0,
+                "the render shortened it past the scroll: {}",
+                ctx.page_height()
+            );
+            assert_eq!(ctx.scroll_xy(), (0.0, 100.0));
+            assert!(!ctx.take_scroll_clamped(), "the render's clamp was not taken");
+            assert!(!ctx.take_page_notes().scroll_moved);
+            assert_eq!(
+                page_scroll(&mut ctx).await,
+                (0.0, 100.0),
+                "where the document half has it"
+            );
+        }
+
+        /// The tab took where the document half put a scroll; a render posted after that scroll
+        /// lays the page out shorter still and clamps again: the tab follows that too. Taking a
+        /// clamp is no command, so the answers after it still count.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_render_after_a_taken_clamp_still_clamps() {
+            let mut ctx = narrow_words_on_thread().await;
+            // wider, so shorter; its render is out
+            screen_width(&mut ctx, 1600);
+            ctx.rebuild_pipeline_cache_if_needed();
+            // allowed by the tall frame held, clamped there to the page that render makes
+            ctx.set_scroll(0.0, 1800.0);
+            // wider still, so shorter still; its render after the scroll
+            screen_width(&mut ctx, 3200);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+
+            let there = page_scroll(&mut ctx).await;
+            assert!(there.1 < 1800.0, "clamped there: {there:?}");
+            assert_eq!(ctx.scroll_xy(), there, "the tab half follows the last clamp");
+            assert!(
+                ctx.page_height() <= there.1 + 600.0 + 1.0,
+                "on the page: {}",
+                ctx.page_height()
+            );
+        }
+
+        /// A page left for another (its scroll reset) after a scroll the document half clamped
+        /// is at the top: the clamp answers a scroll the reset is newer than.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_reset_after_a_clamped_scroll_stays_at_the_top() {
+            let words = "word ".repeat(3000);
+            let mut ctx = context(&words);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 600,
+            });
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 1600,
+                height: 600,
+            });
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 1800.0);
+            ctx.reset_scroll();
+            settle(&mut ctx).await;
+            assert_eq!(ctx.scroll_xy(), (0.0, 0.0));
+            assert!(!ctx.take_page_notes().scroll_moved);
+        }
+
+        /// A scroll over the frame held is shown at once; the render it may ask for follows.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_scroll_on_the_thread_is_a_new_scene_at_once() {
+            let (mut ctx, _thread) = on_thread(TALL);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let before = ctx.scene_epoch();
+
+            ctx.set_scroll(0.0, 100.0);
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            assert_eq!(ctx.scene_epoch(), before + 1, "before any reply");
+            assert_eq!(ctx.scroll_xy(), (0.0, 100.0));
+            settle(&mut ctx).await;
+        }
+
+        /// A render is not posted behind one that is out with nothing posted between them, nor
+        /// after one that left nothing to do; one is, after something else was posted.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_render_is_not_posted_behind_one_that_covers_it() {
+            let (mut ctx, _thread) = on_thread(TALL);
+            ctx.rebuild_pipeline_cache_if_needed();
+            let first = ctx.page_seq();
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.page_seq(), first, "one is out");
+            settle(&mut ctx).await;
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.page_seq(), first, "it left nothing to do");
+
+            ctx.set_scroll(0.0, 100.0);
+            let scrolled = ctx.page_seq();
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.page_seq(), scrolled + 1, "a render after what was posted since");
+            settle(&mut ctx).await;
+        }
+
+        fn handle_scale(ctx: &Ctx) -> Option<f64> {
+            match ctx.tile_cache_handle()? {
+                ExternalHandle::TileCache { scale, .. } => Some(scale),
+                _ => None,
+            }
+        }
+
+        /// A change of DPR drops what the document half rendered, but the frame the tab half
+        /// holds stays until the render at the new DPR lands, drawn at the DPR it was painted
+        /// at: no gap with nothing to draw.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_dpr_change_on_the_thread_keeps_the_frame_until_the_next_one_lands() {
+            let (mut ctx, _thread) = on_thread(TALL);
+            ctx.set_display_scale(1.0);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let height = ctx.page_height();
+            assert!(height > 0.0);
+
+            ctx.set_display_scale(2.0);
+            settle(&mut ctx).await;
+            assert!(ctx.page_needs_render(), "dropped there");
+            assert_eq!(ctx.page_height(), height, "held here");
+            assert_eq!(handle_scale(&ctx), Some(1.0), "at the scale it was painted at");
+
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_eq!(handle_scale(&ctx), Some(2.0), "the new frame");
+        }
+
+        /// The same change with the document half here drops the frame at once.
+        #[test]
+        fn a_dpr_change_here_drops_the_frame() {
+            let mut ctx = context(TALL);
+            ctx.set_display_scale(1.0);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.page_height() > 0.0);
+            ctx.set_display_scale(2.0);
+            assert_eq!(ctx.page_height(), 0.0);
+        }
+
+        /// A CPU rasterizer that paints every tile, so the render list has blits to count.
+        struct Solid;
+        impl Rasterable for Solid {
+            fn rasterize(
+                &self,
+                tile: &gosub_render_pipeline::tiler::Tile,
+                _scale: f64,
+                store: &mut gosub_render_pipeline::common::texture_store::TextureStore,
+                _media: &MediaStore,
+            ) -> Option<gosub_render_pipeline::common::texture::TextureId> {
+                let (w, h) = (tile.rect.width as usize, tile.rect.height as usize);
+                Some(store.add(
+                    w,
+                    h,
+                    vec![0xFFu8; w * h * 4],
+                    gosub_render_pipeline::render::backend::PixelFormat::PreMulArgb32,
+                ))
+            }
+        }
+
+        fn blits(ctx: &Ctx) -> usize {
+            let items = &ctx.render_list().items;
+            items.iter().filter(|i| matches!(i, DisplayItem::Blit { .. })).count()
+        }
+
+        /// The render list is built again for a frame that lands with a reply, and draws what
+        /// the same page draws with the document half here.
+        #[tokio::test(flavor = "current_thread")]
+        async fn the_render_list_draws_the_frame_that_lands() {
+            let mut here = context(TALL);
+            here.set_rasterizer(Box::new(Solid), RasterStrategy::ParallelCached);
+            here.rebuild_render_list_if_needed();
+            assert!(blits(&here) > 0);
+
+            let (mut ctx, _thread) = on_thread(TALL);
+            ctx.set_rasterizer(Box::new(Solid), RasterStrategy::ParallelCached);
+            ctx.rebuild_render_list_if_needed();
+            assert_eq!(blits(&ctx), 0, "nothing back yet");
+            settle(&mut ctx).await;
+            ctx.rebuild_render_list_if_needed();
+
+            assert_eq!(blits(&ctx), blits(&here));
+        }
+
+        /// The GPU scene path: the scene lands with the reply.
+        #[tokio::test(flavor = "current_thread")]
+        async fn the_scene_of_a_render_on_the_thread_lands_with_its_reply() {
+            let (mut ctx, _thread) = on_thread(TALL);
+            ctx.rebuild_scene_cache_if_needed();
+            assert!(ctx.paint_scene().is_none(), "nothing back yet");
+            settle(&mut ctx).await;
+
+            assert!(ctx.paint_scene().is_some());
+            assert!(ctx.page_height() >= 3000.0);
+        }
+
+        /// The scene path holds its frame through a resize too, until the scene laid out for the
+        /// new size lands.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_resize_on_the_thread_keeps_the_scene_until_the_next_one_lands() {
+            let scene = |ctx: &Ctx| ctx.paint_scene().map(|scene| scene as *const dyn Any as *const u8);
+            let (mut ctx, _thread) = on_thread(r#"<div style="width:100%;height:50px">x</div>"#);
+            ctx.rebuild_scene_cache_if_needed();
+            settle(&mut ctx).await;
+            let old = scene(&ctx).expect("a scene");
+
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 600,
+                height: 500,
+            });
+            settle(&mut ctx).await;
+            assert_eq!(scene(&ctx), Some(old), "held");
+            ctx.rebuild_scene_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_ne!(scene(&ctx), Some(old), "the new scene");
+            assert!(scene(&ctx).is_some());
+            assert_eq!(ctx.page_width(), 600.0);
+        }
+
+        /// A new screen goes to the document half on its thread: the page is laid out for it.
+        /// The frame of the old size stays until the new one lands, and a scroll meanwhile is
+        /// clamped to it.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_new_screen_reaches_the_document_half_on_its_thread() {
+            let (mut ctx, _thread) = on_thread(r#"<div style="width:100%;height:1000px">x</div>"#);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_eq!(ctx.page_width(), 800.0);
+
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 600,
+                height: 500,
+            });
+            settle(&mut ctx).await;
+            assert_eq!(ctx.page_width(), 800.0, "the old frame stays");
+            ctx.set_scroll(0.0, 99999.0);
+            assert_eq!(
+                ctx.scroll_xy(),
+                (0.0, ctx.page_height() - 500.0),
+                "clamped to it, in the new viewport"
+            );
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+
+            assert_eq!(ctx.viewport().width, 600);
+            assert_eq!(ctx.page_width(), 600.0);
+        }
+
+        /// A thread that is gone refuses the document half at once, and it stays here.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_thread_that_is_gone_leaves_the_document_half_here() {
+            let mut ctx = context(TALL);
+            let thread = script_thread();
+            thread.run_task(Box::new(|_| panic!("the thread ends"))).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while thread.run_task(Box::new(|_| {})).is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            assert!(ctx.move_page_to_thread(thread).is_err());
+            assert!(ctx.here().is_some(), "still here");
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.page_height() >= 3000.0, "and renders here");
+        }
+
+        /// A thread that ends after the move: what was posted is not waited for.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_thread_that_ends_after_the_move_is_reported_gone() {
+            let (mut ctx, thread) = on_thread(TALL);
+            thread.run_task(Box::new(|_| panic!("the thread ends"))).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            let settled = tokio::time::timeout(std::time::Duration::from_secs(10), ctx.settle_page())
+                .await
+                .unwrap();
+            let ended = || Err(PageGone("the document thread ended".to_owned()));
+            assert_eq!(settled, ended());
+            assert_eq!(ctx.apply_page_replies(), ended());
+        }
+
+        /// A call into the document half that panics on its thread ends the thread, and the tab
+        /// half is told what it said.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_call_that_panics_on_the_thread_says_why_it_is_gone() {
+            let (mut ctx, _thread) = on_thread(TALL);
+            ctx.page_do(|_| -> () { panic!("a layout that fails") });
+            let settled = tokio::time::timeout(std::time::Duration::from_secs(10), ctx.settle_page())
+                .await
+                .unwrap();
+            assert_eq!(settled, Err(PageGone("a layout that fails".to_owned())));
+        }
+
+        const TARGETS: &str =
+            r#"<div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:2000px"></div>"#;
+
+        /// A fragment's target on a page whose document half is on its thread is found at once,
+        /// in the frame it handed over, at the same place as here; nothing is asked of it.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_fragment_target_on_the_thread_is_found_in_its_frame() {
+            let mut here = context(TARGETS);
+            here.rebuild_pipeline_cache_if_needed();
+            let expected = here.fragment_target_y("t").expect("a target here");
+            let (mut ctx, _thread) = on_thread(TARGETS);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+
+            assert_eq!(ctx.fragment_target_y("t"), Some(expected));
+            assert_eq!(ctx.fragment_target_y("top"), Some(0.0));
+            assert_eq!(ctx.fragment_target_y(""), Some(0.0));
+            assert_eq!(ctx.fragment_target_y("nope"), None);
+            assert!(!ctx.page_replies_due(), "nothing asked of the thread");
+        }
+
+        /// A frame carries the fragment targets of its layout, taken once per layer list.
+        #[test]
+        fn a_frame_takes_the_fragment_targets_once_per_layout() {
+            let mut ctx = context(TARGETS);
+            ctx.rebuild_pipeline_cache_if_needed();
+            let page = ctx.here().expect("here");
+            let first = page.frame().and_then(|f| f.fragment_targets).expect("targets");
+            let again = page.frame().and_then(|f| f.fragment_targets).expect("targets");
+            assert!(Arc::ptr_eq(&first, &again));
+            let expected = page.fragment_target_y("t");
+            assert_eq!(
+                crate::fork_server::protocol::find_fragment_target(&first, "t"),
+                expected
+            );
+        }
+
+        /// The document's diagnostics are gathered on its thread, once; the reply says they
+        /// are in. The next document's are its own.
+        #[tokio::test(flavor = "current_thread")]
+        async fn diagnostics_on_the_thread_are_gathered_there_once() {
+            let body = "<style>p { width: bogus } p { colr: red }</style><p>a</p>";
+            let mut here = context(body);
+            here.rebuild_pipeline_cache_if_needed();
+            let expected = here.page_diagnostics().expect("gathered here");
+            assert!(expected.css_dropped_count > 0, "{expected:?}");
+            let (mut ctx, _thread) = on_thread(body);
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            assert_eq!(ctx.page_diagnostics(), None, "gathered there");
+            assert_eq!(ctx.page_diagnostics(), None);
+            settle(&mut ctx).await;
+            assert!(ctx.take_page_notes().diagnostics);
+            assert_eq!(ctx.page_diagnostics(), Some(expected.clone()));
+            assert!(!ctx.page_replies_due(), "asked once");
+
+            let next = context("<p>clean</p>");
+            ctx.set_document(Arc::clone(next.page().document().expect("parsed")), None);
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            assert_eq!(ctx.page_diagnostics(), None, "not the last document's");
+            assert!(ctx.page_replies_due(), "asked again");
+            settle(&mut ctx).await;
+            assert_ne!(ctx.page_diagnostics(), Some(expected));
+        }
+
+        /// `@media (scripting)` goes by the flag the document on the thread was parsed with.
+        #[test]
+        fn the_scripting_media_feature_follows_the_document_on_its_thread() {
+            use gosub_shared::byte_stream::{ByteStream, Encoding};
+
+            for scripting in [true, false] {
+                let mut ctx = context("");
+                let mut stream = ByteStream::from_str("<html><body><p>page</p></body></html>", Encoding::UTF8);
+                let mut doc =
+                    gosub_html5::document::builder::DocumentBuilderImpl::new_document::<DefaultRenderConfig>(None);
+                let options = gosub_html5::parser::Html5ParserOptions {
+                    scripting_enabled: scripting,
+                    ..Default::default()
+                };
+                let _ = gosub_html5::parser::Html5Parser::<DefaultRenderConfig>::parse_document(
+                    &mut stream,
+                    &mut doc,
+                    Some(options),
+                );
+                ctx.set_document(Arc::new(doc), None);
+                ctx.move_page_to_thread(script_thread()).unwrap();
+                assert_eq!(ctx.media_environment().scripting, scripting);
+            }
+        }
+
+        /// GPU tiles, numbered as they are made.
+        struct Gpu;
+        impl Rasterable for Gpu {
+            fn rasterize(
+                &self,
+                tile: &gosub_render_pipeline::tiler::Tile,
+                scale: f64,
+                store: &mut gosub_render_pipeline::common::texture_store::TextureStore,
+                _media: &MediaStore,
+            ) -> Option<gosub_render_pipeline::common::texture::TextureId> {
+                static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let id = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let px = |v: f64| (v * scale).round() as usize;
+                Some(store.add_gpu(
+                    px(tile.rect.width),
+                    px(tile.rect.height),
+                    gosub_render_pipeline::common::texture::GpuTile::untracked(id),
+                    gosub_render_pipeline::render::backend::PixelFormat::Rgba8,
+                ))
+            }
+        }
+
+        const ZOOMABLE: &str = r#"<div style="position:fixed;top:0;height:40px;width:100%;background:#00f"></div>
+            <p>Some text to read</p><div style="height:3000px;background:#eee"></div>"#;
+
+        /// `context` with GPU tiles, rendered at DPR 1; on a thread of its own when `thread` is
+        /// given.
+        async fn zoomable(thread: Option<Arc<ScriptThread>>) -> Ctx {
+            let mut ctx = context(ZOOMABLE);
+            ctx.set_rasterizer(Box::new(Gpu), RasterStrategy::Sequential);
+            if let Some(thread) = thread {
+                ctx.move_page_to_thread(thread).unwrap();
+            }
+            ctx.set_display_scale(1.0);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+            ctx
+        }
+
+        /// The tab worker's draw on each path, the page held still: once its frame is in, a draw
+        /// posts no render. The GPU tile path still posts its zoom fill, one per draw.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_draw_of_a_page_held_still_posts_no_render() {
+            async fn posts_in_three_draws(ctx: &mut Ctx, draw: impl Fn(&mut Ctx)) -> u64 {
+                for _ in 0..3 {
+                    draw(ctx);
+                    settle(ctx).await;
+                }
+                let before = ctx.page_seq();
+                for _ in 0..3 {
+                    draw(ctx);
+                    settle(ctx).await;
+                }
+                ctx.page_seq() - before
+            }
+
+            // in the order the tab worker's draw makes them, `apply_viewport` included
+            let screen = || Viewport {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            };
+            let (mut cpu, _thread) = on_thread(TALL);
+            let cpu_tiles = |ctx: &mut Ctx| {
+                ctx.set_display_scale(1.0);
+                let _ = ctx.take_scroll_handle();
+                ctx.set_viewport(screen());
+                ctx.rebuild_pipeline_cache_if_needed();
+            };
+            assert_eq!(posts_in_three_draws(&mut cpu, cpu_tiles).await, 0, "CPU tiles");
+
+            let mut gpu = zoomable(Some(script_thread())).await;
+            let gpu_tiles = |ctx: &mut Ctx| {
+                ctx.set_viewport(screen());
+                ctx.set_display_scale(1.0);
+                ctx.rebuild_pipeline_cache_if_needed();
+                ctx.update_zoom_tiles(&ZOOMED, true);
+            };
+            assert_eq!(
+                posts_in_three_draws(&mut gpu, gpu_tiles).await,
+                3,
+                "GPU tiles: the fill"
+            );
+
+            let (mut scene, _thread) = on_thread(TALL);
+            let scene_path = |ctx: &mut Ctx| {
+                ctx.set_viewport(screen());
+                ctx.rebuild_scene_cache_if_needed();
+            };
+            assert_eq!(posts_in_three_draws(&mut scene, scene_path).await, 0, "scene");
+        }
+
+        /// The same screen is not posted again, but a page scale the document half does not
+        /// have is: mobile viewport handling turned on lays the page out at 980px.
+        #[tokio::test(flavor = "current_thread")]
+        async fn the_same_screen_is_posted_again_only_for_a_new_page_scale() {
+            let screen = Viewport {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            };
+            let (mut ctx, _thread) = on_thread(TALL);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let posts = ctx.page_seq();
+            ctx.set_viewport(screen);
+            assert_eq!(ctx.page_seq(), posts, "told already");
+
+            ctx.config_store
+                .set_transient("useragent.viewport.mobile", gosub_config::settings::Setting::Bool(true))
+                .expect("the setting is known");
+            ctx.set_viewport(screen);
+            assert_eq!(ctx.page_seq(), posts + 1);
+            settle(&mut ctx).await;
+            assert_eq!(ctx.viewport().width, 980);
+        }
+
+        /// Where each placed tile goes and how big it is drawn. Sorted: two renders of a page
+        /// may list a layer's tiles in another order.
+        fn spots(tiles: &[PlacedGpuTile]) -> Vec<String> {
+            let mut spots = tiles
+                .iter()
+                .map(|t| {
+                    format!(
+                        "{} {} {}x{} {} {:?}",
+                        t.page_x, t.page_y, t.width, t.height, t.opacity, t.anchor
+                    )
+                })
+                .collect::<Vec<_>>();
+            spots.sort();
+            spots
+        }
+
+        fn sharp(tiles: &[PlacedGpuTile]) -> usize {
+            tiles.iter().filter(|t| t.width == 128.0).count()
+        }
+
+        /// A quarter of the width at 4x, a way down the page.
+        const ZOOMED: CompositeView = CompositeView {
+            scroll: (0.0, 500.0),
+            origin: (100.0, 200.0),
+            size: (128.0, 256.0),
+            scale: 4.0,
+        };
+
+        /// The tab half places the frame's tiles itself: as the document half here places them,
+        /// zoom tiles included once a fill for the view is answered; the page's own tiles until
+        /// then, with no hole.
+        #[tokio::test(flavor = "current_thread")]
+        async fn zoom_tiles_on_the_thread_are_placed_as_here() {
+            let mut here = zoomable(None).await;
+            let mut ctx = zoomable(Some(script_thread())).await;
+            let unzoomed = CompositeView::unzoomed((800, 600), (0.0, 0.0), 1.0);
+            assert!(!ctx.placed_gpu_tiles(&unzoomed).is_empty(), "the frame's tiles");
+            assert_eq!(
+                spots(&ctx.placed_gpu_tiles(&unzoomed)),
+                spots(&here.placed_gpu_tiles(&unzoomed))
+            );
+
+            assert!(here.update_zoom_tiles(&ZOOMED, true));
+            assert!(!ctx.update_zoom_tiles(&ZOOMED, true), "posted, nothing at once");
+            let soft = ctx.placed_gpu_tiles(&ZOOMED);
+            assert_eq!(sharp(&soft), 0);
+            super::invalidation::assert_covered(&soft, &ZOOMED);
+
+            settle(&mut ctx).await;
+            let notes = ctx.take_page_notes();
+            assert!(notes.dirty && notes.render_now, "the tab worker draws them: {notes:?}");
+            assert!(ctx.update_zoom_tiles(&ZOOMED, true), "the fill changed the tiles");
+            let placed = ctx.placed_gpu_tiles(&ZOOMED);
+            assert!(sharp(&placed) > 0);
+            assert_eq!(spots(&placed), spots(&here.placed_gpu_tiles(&ZOOMED)));
+
+            // the draw of them asked again, at a scale that holds: what is kept around the view
+            // is filled too
+            settle(&mut ctx).await;
+            assert!(ctx.take_page_notes().dirty);
+            assert!(ctx.update_zoom_tiles(&ZOOMED, true));
+            assert_eq!(
+                spots(&ctx.placed_gpu_tiles(&ZOOMED)),
+                spots(&here.placed_gpu_tiles(&ZOOMED))
+            );
+
+            // holding still: asked again, nothing changes
+            settle(&mut ctx).await;
+            assert_eq!(ctx.take_page_notes(), PageNotes::default());
+            assert!(!ctx.update_zoom_tiles(&ZOOMED, true));
+            settle(&mut ctx).await;
+
+            // back out: the page's own tiles again
+            here.update_zoom_tiles(&unzoomed, true);
+            ctx.update_zoom_tiles(&unzoomed, true);
+            settle(&mut ctx).await;
+            assert!(ctx.update_zoom_tiles(&unzoomed, true));
+            assert_eq!(
+                spots(&ctx.placed_gpu_tiles(&ZOOMED)),
+                spots(&here.placed_gpu_tiles(&ZOOMED))
+            );
+            settle(&mut ctx).await;
+        }
+
+        /// Views asked for while a fill is posted wait for its answer; the last one is filled.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_zoom_fill_on_the_thread_is_posted_one_at_a_time() {
+            let mut here = zoomable(None).await;
+            let mut ctx = zoomable(Some(script_thread())).await;
+            let panned = CompositeView {
+                origin: (300.0, 200.0),
+                ..ZOOMED
+            };
+            let further = CompositeView {
+                origin: (600.0, 300.0),
+                ..ZOOMED
+            };
+            here.update_zoom_tiles(&further, true);
+
+            ctx.update_zoom_tiles(&ZOOMED, true);
+            ctx.update_zoom_tiles(&panned, true);
+            ctx.update_zoom_tiles(&further, true);
+            assert!(ctx.zoom_fill_out());
+            assert!(ctx.zoom_fill.next == Some((further, true)), "the last view waits");
+            settle(&mut ctx).await;
+            assert!(ctx.zoom_fill_out(), "the last view, posted with the answer");
+            assert!(ctx.zoom_fill.next.is_none());
+            settle(&mut ctx).await;
+            assert!(!ctx.zoom_fill_out());
+            assert!(ctx.update_zoom_tiles(&further, true));
+            assert!(sharp(&ctx.placed_gpu_tiles(&further)) > 0);
+            assert_eq!(
+                spots(&ctx.placed_gpu_tiles(&further)),
+                spots(&here.placed_gpu_tiles(&further))
+            );
+            settle(&mut ctx).await;
+        }
+
+        /// A repaint under some of the zoom tiles lets go of those: the frame of that render comes
+        /// with the zoom tiles the document half kept, not the ones the tab half held.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_repaint_on_the_thread_takes_the_zoom_tiles_it_dropped() {
+            let mut here = zoomable(None).await;
+            let mut ctx = zoomable(Some(script_thread())).await;
+            here.update_zoom_tiles(&ZOOMED, true);
+            ctx.update_zoom_tiles(&ZOOMED, true);
+            settle(&mut ctx).await;
+            assert!(sharp(&ctx.placed_gpu_tiles(&ZOOMED)) > 0);
+
+            let repaint = |page: &mut DocumentState<DefaultRenderConfig>| {
+                page.damage.escalate(DamageLevel::Paint);
+                // under the page's layer on screen, not the fixed header's
+                page.damage.add_rect(PipelineRect::new(0.0, 700.0, 1024.0, 100.0));
+            };
+            here.run_on_page(repaint);
+            here.rebuild_pipeline_cache_if_needed();
+            ctx.page_do(repaint);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+
+            let placed = ctx.placed_gpu_tiles(&ZOOMED);
+            assert_eq!(spots(&placed), spots(&here.placed_gpu_tiles(&ZOOMED)));
+            let header = |t: &&PlacedGpuTile| t.anchor != gosub_render_pipeline::render::backend::TileAnchor::Scroll;
+            assert!(placed.iter().any(|t| header(&t)));
+            assert!(
+                placed.iter().filter(header).all(|t| t.width == 128.0),
+                "the header's are kept"
+            );
+            assert!(
+                placed.iter().filter(|t| !header(t)).all(|t| t.width != 128.0),
+                "the page's were painted again"
+            );
+            super::invalidation::assert_covered(&placed, &ZOOMED);
+        }
+
+        /// A fill posted for a document that is gone does not hold up the next one's.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_new_document_on_the_thread_fills_its_own_zoom_tiles() {
+            let mut ctx = zoomable(Some(script_thread())).await;
+            ctx.update_zoom_tiles(&ZOOMED, true);
+
+            let html = format!("<!DOCTYPE html><html><body>{ZOOMABLE}</body></html>");
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(&html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+
+            assert!(!ctx.update_zoom_tiles(&ZOOMED, true));
+            settle(&mut ctx).await;
+            assert!(ctx.take_page_notes().dirty, "filled");
+            assert!(ctx.update_zoom_tiles(&ZOOMED, true));
+            assert!(sharp(&ctx.placed_gpu_tiles(&ZOOMED)) > 0);
+            settle(&mut ctx).await;
+        }
+
+        /// Zoom tiles the document half made here go onto its thread with it: the frame the tab
+        /// half places from has them at once, where a fill would answer "unchanged".
+        #[tokio::test(flavor = "current_thread")]
+        async fn zoom_tiles_made_here_are_placed_once_the_page_is_on_its_thread() {
+            let mut here = zoomable(None).await;
+            here.update_zoom_tiles(&ZOOMED, true);
+            let mut ctx = zoomable(None).await;
+            assert!(ctx.update_zoom_tiles(&ZOOMED, true));
+            // a render after the fill, off screen: its frame is made while the zoom tiles are there
+            ctx.run_on_page(|page| {
+                page.damage.escalate(DamageLevel::Paint);
+                page.damage.add_rect(PipelineRect::new(0.0, 2500.0, 512.0, 100.0));
+            });
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(sharp(&ctx.placed_gpu_tiles(&ZOOMED)) > 0, "kept by the document half");
+            assert!(
+                matches!(
+                    ctx.frame.as_ref().map(|f| &f.content),
+                    Some(FrameContent::Tiles { placing, .. }) if placing.zoom.is_none()
+                ),
+                "here the document half places them: the frame keeps no copy"
+            );
+
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            let placed = ctx.placed_gpu_tiles(&ZOOMED);
+            assert!(sharp(&placed) > 0, "sharp before any fill is answered");
+            assert_eq!(spots(&placed), spots(&here.placed_gpu_tiles(&ZOOMED)));
+            assert!(!ctx.update_zoom_tiles(&ZOOMED, true));
+            settle(&mut ctx).await;
+            assert_eq!(spots(&ctx.placed_gpu_tiles(&ZOOMED)), spots(&placed));
+        }
+
+        /// At a zoom that holds, a fill on the thread rasterizes what is kept around the view
+        /// too: a pan stays sharp while the fill for it is out.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_pan_at_a_zoom_on_the_thread_stays_sharp_before_the_fill_is_answered() {
+            let mut ctx = zoomable(Some(script_thread())).await;
+            ctx.update_zoom_tiles(&ZOOMED, true);
+            settle(&mut ctx).await;
+            // the draw of the tiles that landed asks again, at the scale that holds now
+            assert!(ctx.update_zoom_tiles(&ZOOMED, true));
+            settle(&mut ctx).await;
+
+            for step in 1..=5 {
+                let view = CompositeView {
+                    origin: (
+                        ZOOMED.origin.0 + 12.0 * f64::from(step),
+                        ZOOMED.origin.1 + 12.0 * f64::from(step),
+                    ),
+                    ..ZOOMED
+                };
+                ctx.update_zoom_tiles(&view, true);
+                let placed = ctx.placed_gpu_tiles(&view);
+                assert!(
+                    placed.iter().all(|t| t.width == 128.0),
+                    "step {step}: no layer fell back to the page's own tiles"
+                );
+                super::invalidation::assert_covered(&placed, &view);
+                settle(&mut ctx).await;
+            }
+        }
+
+        /// A script sent to the page's thread (ExecuteScript) is lent the document half's
+        /// document to change, also once a render shares it: the change is news for the tab
+        /// half, which has the page rendered again.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_script_on_the_thread_changes_the_document_before_and_after_it_is_rendered() {
+            use gosub_interface::script::{ScriptError, ScriptValue};
+
+            async fn run(thread: &ScriptThread, source: &str) -> Result<ScriptValue, ScriptError> {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                let sent = thread.submit(
+                    source.to_owned(),
+                    gosub_interface::script::ScriptOrigin::default(),
+                    Box::new(move |result| {
+                        let _ = reply.send(result);
+                    }),
+                );
+                sent.unwrap();
+                answer.await.unwrap()
+            }
+            fn text(value: &str) -> Result<ScriptValue, ScriptError> {
+                Ok(ScriptValue::String(value.to_owned()))
+            }
+
+            let (mut ctx, thread) = on_scripted_thread("<p id=a>one</p>");
+
+            let changed = run(
+                &thread,
+                "const a = document.getElementById('a'); a.textContent = 'two'; a.textContent",
+            );
+            assert_eq!(changed.await, text("two"));
+            let held = super::ask(&mut ctx, |page| {
+                let doc = page.document().unwrap();
+                let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+                doc.text_value(doc.children(a)[0]).map(str::to_owned)
+            })
+            .await;
+            assert_eq!(held.as_deref(), Some("two"), "changed in the document half's hands");
+
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert!(!ctx.page_needs_render());
+            let rendered = ctx.scene_epoch;
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent").await,
+                text("two")
+            );
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent = 'three'").await,
+                text("three")
+            );
+            ctx.page_replies_ready().await;
+            ctx.apply_page_replies().unwrap();
+            assert!(ctx.page_needs_render(), "the change is news");
+            assert!(ctx.take_page_notes().dirty);
+
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_ne!(ctx.scene_epoch, rendered, "rendered again");
+            let held = super::ask(&mut ctx, |page| {
+                let doc = page.document().unwrap();
+                let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+                doc.text_value(doc.children(a)[0]).map(str::to_owned)
+            })
+            .await;
+            assert_eq!(held.as_deref(), Some("three"));
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent").await,
+                text("three")
+            );
+
+            // text data alone is a change too
+            assert_eq!(
+                run(&thread, "document.getElementById('a').firstChild.data = 'four'").await,
+                text("four")
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(10), ctx.page_replies_ready())
+                .await
+                .expect("the text change is news");
+            ctx.apply_page_replies().unwrap();
+            assert!(ctx.page_needs_render(), "the text change is news");
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent").await,
+                text("four")
+            );
+
+            // a node one script makes is there for the next, also when nothing shown changed
+            assert_eq!(
+                run(&thread, "globalThis.kept = document.createElement('b'); kept.nodeName").await,
+                text("B")
+            );
+            assert_eq!(
+                run(
+                    &thread,
+                    "const t = document.createTextNode('x'); document.body.appendChild(kept); \
+                     [t === kept, kept.nodeName, kept.parentNode === document.body].join()"
+                )
+                .await,
+                text("false,B,true")
+            );
+
+            // a write that shows nothing, then a change: the render is made from the change
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_eq!(
+                run(&thread, "globalThis.more = document.createElement('i'); more.nodeName").await,
+                text("I")
+            );
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent = 'five'").await,
+                text("five")
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(10), ctx.page_replies_ready())
+                .await
+                .expect("the change is news");
+            ctx.apply_page_replies().unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let rendered = super::ask(&mut ctx, |page| {
+                let doc = &page.document_adapter.as_ref().unwrap().doc;
+                let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+                doc.text_value(doc.children(a)[0]).map(str::to_owned)
+            })
+            .await;
+            assert_eq!(
+                rendered.as_deref(),
+                Some("five"),
+                "the render reads the changed document"
+            );
+        }
+
+        /// `on_thread`, with a thread that makes the page a V8 host as a navigation does.
+        #[cfg(feature = "js")]
+        fn on_scripted_thread(body: &str) -> (Ctx, Arc<ScriptThread>) {
+            let mut ctx = context(body);
+            let thread = Arc::new(ScriptThread::new(
+                Box::new(|| {
+                    let limits = crate::engine::script::ScriptLimits {
+                        heap_bytes: 32 * 1024 * 1024,
+                        single_threaded: false,
+                    };
+                    crate::engine::script::page_host::<DefaultRenderConfig>(
+                        limits,
+                        &crate::engine::script::Navigator::new(String::new(), None),
+                        Arc::new(|_, _| {}),
+                        None,
+                        None,
+                    )
+                }),
+                crate::engine::page_lender::<DefaultRenderConfig>(),
+                Arc::default(),
+            ));
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            (ctx, thread)
+        }
+
+        /// Runs `script` on the page's thread and waits for its news.
+        #[cfg(feature = "js")]
+        async fn run_script(ctx: &mut Ctx, thread: &ScriptThread, script: &str) -> Result<ScriptValue, ScriptError> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            thread
+                .submit(
+                    script.to_owned(),
+                    gosub_interface::script::ScriptOrigin::default(),
+                    Box::new(move |result| {
+                        let _ = tx.send(result);
+                    }),
+                )
+                .unwrap();
+            let result = rx.await.unwrap();
+            ctx.apply_page_replies().unwrap();
+            result
+        }
+
+        /// A press and a release on the page, taken in turn on its thread.
+        #[cfg(feature = "js")]
+        async fn press_and_release(ctx: &mut Ctx, x: f64, y: f64) -> Vec<crate::fork_server::protocol::Effect> {
+            use crate::engine::events::MouseButton;
+            ctx.update_hover(x, y);
+            let down = InputEvent::PointerDown {
+                x,
+                y,
+                button: MouseButton::Left,
+            };
+            assert_eq!(ctx.input(down), Some(InputTaken::Posted));
+            let up = InputEvent::PointerUp {
+                x,
+                y,
+                button: MouseButton::Left,
+            };
+            assert_eq!(ctx.input(up), Some(InputTaken::Posted));
+            settle(ctx).await;
+            ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect()
+        }
+
+        /// The page's scripts read the viewport the tab lays it out in, and the computed values
+        /// of its elements, also after they change the document.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn scripts_read_the_viewport_and_computed_styles() {
+            let (mut ctx, thread) = on_scripted_thread(
+                "<style>p { color: rgb(0, 128, 0) } .wide { width: 50vw }</style>\
+                 <p id=a style=\"margin-left: 2em\">a</p>",
+            );
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            for (script, expected) in [
+                ("[innerWidth, innerHeight, outerWidth, devicePixelRatio].join()", "800,600,800,1"),
+                ("[scrollX, scrollY, pageYOffset].join()", "0,0,0"),
+                ("[screen.width, screen.height, visualViewport.width].join()", "800,600,800"),
+                ("getComputedStyle(document.getElementById('a')).color", "rgb(0, 128, 0)"),
+                ("getComputedStyle(document.getElementById('a')).getPropertyValue('margin-left')", "32px"),
+                ("getComputedStyle(document.body).display", "block"),
+                ("getComputedStyle(document.head).display", "none"),
+                ("getComputedStyle(document.querySelector('style')).display", "none"),
+                ("getComputedStyle(document.querySelector('style')).color", "rgb(0, 0, 0)"),
+                // the document as the script changed it
+                (
+                    "const a = document.getElementById('a'); a.className = 'wide'; getComputedStyle(a).width",
+                    "400px",
+                ),
+                (
+                    "document.getElementById('a').style.color = 'blue'; getComputedStyle(document.getElementById('a')).color",
+                    "rgb(0, 0, 255)",
+                ),
+                (
+                    "try { getComputedStyle(document.body).color = 'red'; 'set' } catch (e) { e.name }",
+                    "NoModificationAllowedError",
+                ),
+                ("try { getComputedStyle(document) } catch (e) { e.name }", "TypeError"),
+                ("getComputedStyle(document.body).length > 100", "true"),
+                // CSSOM 7.2: no element in the document, no pseudo-element selector: no style
+                ("const d = getComputedStyle(document.createElement('div')); [d.display, d.length].join()", ",0"),
+                ("const g = document.createElement('p'); document.body.append(g); const gs = getComputedStyle(g); g.remove(); [gs.color, gs.length].join()", ",0"),
+                ("const n = getComputedStyle(document.body, '::nonsense'); [n.display, n.length].join()", ",0"),
+                ("getComputedStyle(document.getElementById('a'), 'before').color", "rgb(0, 0, 255)"),
+                ("getComputedStyle(document.getElementById('a'), ':hover').display", ""),
+                // keywords as the values they stand for
+                ("getComputedStyle(document.body).color", "rgb(0, 0, 0)"),
+                ("getComputedStyle(document.getElementById('a')).borderTopWidth", "0px"),
+                ("const b = document.getElementById('a'); b.style.border = 'medium solid'; getComputedStyle(b).borderTopWidth", "3px"),
+                ("getComputedStyle(document.getElementById('a')).borderTopColor", "rgb(0, 0, 255)"),
+                ("getComputedStyle(document.body).fontWeight", "400"),
+                ("getComputedStyle(document.body).backgroundColor", "rgba(0, 0, 0, 0)"),
+                // a sheet's text changed in the same call
+                ("const s = getComputedStyle(document.body); const before = s.color; \
+                  document.querySelector('style').firstChild.data = 'body { color: rgb(2, 2, 2) }'; \
+                  [before, s.color].join(' ')", "rgb(0, 0, 0) rgb(2, 2, 2)"),
+            ] {
+                let value = run_script(&mut ctx, &thread, &format!("String(eval({script:?}))")).await;
+                assert_eq!(value, Ok(ScriptValue::String(expected.to_owned())), "{script}");
+            }
+        }
+
+        /// A scroll of the tab reaches the page's scripts, and so does a resize.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn scripts_read_where_the_tab_scrolled_and_its_size() {
+            let (mut ctx, thread) = on_scripted_thread(TALL);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.set_scroll(0.0, 120.0);
+            settle(&mut ctx).await;
+            assert_eq!(
+                run_script(&mut ctx, &thread, "[scrollX, scrollY, pageYOffset].join()").await,
+                Ok(ScriptValue::String("0,120,120".to_owned()))
+            );
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            });
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_eq!(
+                run_script(&mut ctx, &thread, "[innerWidth, innerHeight].join()").await,
+                Ok(ScriptValue::String("640,480".to_owned()))
+            );
+        }
+
+        const LINKS: &str = r#"<a id=go href="/next" style="display:block;height:40px">go</a><a id=stay href="/no" style="display:block;height:40px"><span id=in>stay</span></a>"#;
+
+        fn navigates(effects: &[crate::fork_server::protocol::Effect]) -> Vec<String> {
+            effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    crate::fork_server::protocol::Effect::Navigate { url, .. } => Some(url.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// A press and release on a page with scripts fire mousedown, mouseup and click at the
+        /// element under the pointer; the link is followed at the click, unless a listener
+        /// canceled it.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_click_on_the_page_reaches_its_listeners_and_a_canceled_one_follows_no_link() {
+            let (mut ctx, thread) = on_scripted_thread(LINKS);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            run_script(
+                &mut ctx,
+                &thread,
+                "globalThis.seen = []; \
+                 for (const kind of ['mousedown', 'mouseup', 'click', 'dblclick']) \
+                     document.addEventListener(kind, (e) => seen.push(kind + ' ' + e.target.id + ' ' + e.isTrusted + ' ' + e.detail)); \
+                 document.getElementById('stay').addEventListener('click', (e) => e.preventDefault())",
+            )
+            .await
+            .unwrap();
+
+            let effects = press_and_release(&mut ctx, 20.0, 20.0).await;
+            assert_eq!(navigates(&effects), vec!["/next".to_owned()], "followed at the click");
+            let effects = press_and_release(&mut ctx, 20.0, 60.0).await;
+            assert_eq!(navigates(&effects), Vec::<String>::new(), "canceled");
+            assert_eq!(
+                run_script(&mut ctx, &thread, "seen.join()").await,
+                Ok(ScriptValue::String(
+                    "mousedown go true 1,mouseup go true 1,click go true 1,\
+                     mousedown in true 1,mouseup in true 1,click in true 1"
+                        .to_owned()
+                ))
+            );
+        }
+
+        #[cfg(feature = "js")]
+        const FORM: &str = r#"<form id=f action="/go"><input id=q name=q value=x style="display:block;height:30px;margin:0"><button id=b style="display:block;height:30px;margin:0">go</button></form>"#;
+
+        /// A form a click on its submit button or Enter in its field submits gets a `submit`
+        /// event first; when a listener cancels it, nothing is navigated to.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_submit_a_listener_cancels_navigates_nowhere() {
+            let (mut ctx, thread) = on_scripted_thread(FORM);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            run_script(
+                &mut ctx,
+                &thread,
+                "globalThis.seen = []; globalThis.cancel = true; \
+                 document.addEventListener('submit', (e) => { \
+                     seen.push(e.type + ' ' + e.target.id + ' ' + e.isTrusted + ' ' + e.cancelable); \
+                     if (cancel) e.preventDefault() })",
+            )
+            .await
+            .unwrap();
+
+            let button = press_and_release(&mut ctx, 20.0, 55.0).await;
+            assert_eq!(
+                navigates(&button),
+                Vec::<String>::new(),
+                "the click's submit was canceled"
+            );
+
+            let field = press_and_release(&mut ctx, 20.0, 20.0).await;
+            assert_eq!(navigates(&field), Vec::<String>::new());
+            let enter = InputEvent::KeyDown {
+                key: "Enter".to_owned(),
+                modifiers: 0,
+            };
+            assert_eq!(ctx.input(enter.clone()), Some(InputTaken::Posted));
+            settle(&mut ctx).await;
+            let effects: Vec<_> = ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect();
+            assert_eq!(navigates(&effects), Vec::<String>::new(), "Enter's submit was canceled");
+
+            run_script(&mut ctx, &thread, "cancel = false").await.unwrap();
+            assert_eq!(ctx.input(enter), Some(InputTaken::Posted));
+            settle(&mut ctx).await;
+            let effects: Vec<_> = ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect();
+            assert_eq!(navigates(&effects).len(), 1, "not canceled: submitted");
+            assert!(navigates(&effects)[0].contains("/go?q=x"), "{effects:?}");
+            assert_eq!(
+                run_script(&mut ctx, &thread, "seen.join()").await,
+                Ok(ScriptValue::String(
+                    "submit f true true,submit f true true,submit f true true".to_owned()
+                ))
+            );
+        }
+
+        /// Without scripts a press on a link follows it at once, as before.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_press_on_a_link_of_a_page_without_scripts_follows_it() {
+            let (mut ctx, _thread) = on_thread(LINKS);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.update_hover(20.0, 20.0);
+            let down = InputEvent::PointerDown {
+                x: 20.0,
+                y: 20.0,
+                button: crate::engine::events::MouseButton::Left,
+            };
+            assert_eq!(ctx.input(down), Some(InputTaken::Posted));
+            settle(&mut ctx).await;
+            let effects: Vec<_> = ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect();
+            assert_eq!(navigates(&effects), vec!["/next".to_owned()], "at the press");
+        }
+
+        /// A timer a script set runs on the page's thread when it is due, also after the
+        /// render: what it changes is news, and the page is rendered again.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_timer_changes_the_rendered_document_on_its_own() {
+            let mut ctx = context("<p id=a>one</p>");
+            let thread = Arc::new(ScriptThread::new(
+                Box::new(|| {
+                    let limits = crate::engine::script::ScriptLimits {
+                        heap_bytes: 32 * 1024 * 1024,
+                        single_threaded: false,
+                    };
+                    crate::engine::script::page_host::<DefaultRenderConfig>(
+                        limits,
+                        &crate::engine::script::Navigator::new(String::new(), None),
+                        Arc::new(|_, _| {}),
+                        None,
+                        None,
+                    )
+                }),
+                crate::engine::page_lender::<DefaultRenderConfig>(),
+                Arc::default(),
+            ));
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+            let rendered = ctx.scene_epoch;
+
+            thread
+                .submit(
+                    "setTimeout(() => { document.getElementById('a').textContent = 'late' }, 30)".to_owned(),
+                    gosub_interface::script::ScriptOrigin::default(),
+                    Box::new(|_| {}),
+                )
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), ctx.page_replies_ready())
+                .await
+                .unwrap();
+            ctx.apply_page_replies().unwrap();
+            assert!(ctx.take_page_notes().dirty, "the timer's change is news");
+
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_ne!(ctx.scene_epoch, rendered, "rendered again");
+            let held = super::ask(&mut ctx, |page| {
+                let doc = page.document().unwrap();
+                let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+                doc.text_value(doc.children(a)[0]).map(str::to_owned)
+            })
+            .await;
+            assert_eq!(held.as_deref(), Some("late"));
+        }
+
+        /// A script after the render that changes nothing leaves the render as it is.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_script_that_reads_the_rendered_document_renders_nothing() {
+            let mut ctx = context("<p id=a>one</p>");
+            let thread = Arc::new(ScriptThread::new(
+                Box::new(|| {
+                    let limits = crate::engine::script::ScriptLimits {
+                        heap_bytes: 32 * 1024 * 1024,
+                        single_threaded: false,
+                    };
+                    crate::engine::script::page_host::<DefaultRenderConfig>(
+                        limits,
+                        &crate::engine::script::Navigator::new(String::new(), None),
+                        Arc::new(|_, _| {}),
+                        None,
+                        None,
+                    )
+                }),
+                crate::engine::page_lender::<DefaultRenderConfig>(),
+                Arc::default(),
+            ));
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            thread
+                .submit(
+                    "document.getElementById('a').textContent".to_owned(),
+                    gosub_interface::script::ScriptOrigin::default(),
+                    Box::new(move |result| {
+                        let _ = reply.send(result);
+                    }),
+                )
+                .unwrap();
+            assert!(answer.await.unwrap().is_ok());
+            // a post after the script: its answer comes after any news of the script
+            settle(&mut ctx).await;
+            ctx.page_do(|_| ());
+            settle(&mut ctx).await;
+            assert!(!ctx.page_needs_render());
+            assert!(!ctx.take_page_notes().dirty);
+        }
+
+        /// A page script thread with the engine's own host, and the context's page moved onto it.
+        #[cfg(feature = "js")]
+        fn with_scripts(body: &str) -> (Ctx, Arc<ScriptThread>) {
+            let mut ctx = context(body);
+            let thread = Arc::new(ScriptThread::new(
+                Box::new(|| {
+                    let limits = crate::engine::script::ScriptLimits {
+                        heap_bytes: 32 * 1024 * 1024,
+                        single_threaded: false,
+                    };
+                    crate::engine::script::page_host::<DefaultRenderConfig>(
+                        limits,
+                        &crate::engine::script::Navigator::new(String::new(), None),
+                        Arc::new(|_, _| {}),
+                        None,
+                        None,
+                    )
+                }),
+                crate::engine::page_lender::<DefaultRenderConfig>(),
+                Arc::default(),
+            ));
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            (ctx, thread)
+        }
+
+        /// `source`'s value as text, or what it threw.
+        #[cfg(feature = "js")]
+        async fn script(thread: &ScriptThread, source: &str) -> String {
+            use gosub_interface::script::ScriptValue;
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let sent = thread.submit(
+                source.to_owned(),
+                gosub_interface::script::ScriptOrigin::default(),
+                Box::new(move |result| {
+                    let _ = reply.send(result);
+                }),
+            );
+            sent.unwrap();
+            match answer.await.unwrap() {
+                Ok(ScriptValue::String(text)) => text,
+                Ok(other) => format!("{other:?}"),
+                Err(error) => error.message,
+            }
+        }
+
+        /// What the user types reaches the page's key and form listeners, in the order a
+        /// browser fires them, and the value they read is what was typed.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn typing_fires_key_input_and_change_events() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<input id=f value=x><input id=o>");
+            let setup = "window.log = []; const f = document.getElementById('f');
+                for (const k of ['keydown', 'keypress', 'keyup']) f.addEventListener(k, e =>
+                    log.push(e.type + ':' + e.key + ':' + e.keyCode + ':' + e.which + ':' + e.isTrusted));
+                for (const k of ['input', 'change']) f.addEventListener(k, e => log.push(e.type + ':' + f.value));
+                for (const k of ['focus', 'blur', 'focusin', 'focusout']) f.addEventListener(k, e =>
+                    log.push(e.type + ':' + (e.relatedTarget ? e.relatedTarget.id : null)));
+                f.focus(); log.push('active:' + document.activeElement.id); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            let key = |key: &str| InputEvent::KeyDown {
+                key: key.to_owned(),
+                modifiers: 0,
+            };
+            ctx.input(key("a"));
+            ctx.input(InputEvent::KeyUp {
+                key: "a".to_owned(),
+                modifiers: 0,
+            });
+            ctx.input(key("Enter"));
+            ctx.input(key("Tab"));
+            settle(&mut ctx).await;
+            assert_eq!(
+                script(&thread, "log.join(' ')").await,
+                "focus:null focusin:null active:f \
+                 keydown:a:65:65:true keypress:a:97:97:true input:xa keyup:a:65:65:true \
+                 keydown:Enter:13:13:true keypress:Enter:13:13:true change:xa \
+                 keydown:Tab:9:9:true blur:o focusout:o"
+            );
+        }
+
+        /// Escape leaves the focus where it is: an edit's keyup Escape handler sees the field
+        /// still focused, and the only blur is its own.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn escape_keeps_the_focus() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<input id=f>");
+            let setup = "window.log = []; const f = document.getElementById('f');
+                f.addEventListener('keyup', e => { log.push('keyup:' + (document.activeElement === f)); f.blur(); });
+                f.addEventListener('blur', () => log.push('blur')); f.focus(); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            ctx.input(InputEvent::KeyDown {
+                key: "Escape".to_owned(),
+                modifiers: 0,
+            });
+            ctx.input(InputEvent::KeyUp {
+                key: "Escape".to_owned(),
+                modifiers: 0,
+            });
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "log.join(' ')").await, "keyup:true blur");
+        }
+
+        /// A keyup listener that blurs the field (TodoMVC's Escape) fires the blur once.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_blur_from_a_keyup_listener_is_fired_once() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<input id=f>");
+            let setup = "window.log = []; const f = document.getElementById('f');
+                f.addEventListener('keyup', () => f.blur());
+                for (const k of ['blur', 'focusout']) f.addEventListener(k, () => log.push(k)); f.focus(); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            ctx.input(InputEvent::KeyUp {
+                key: "Escape".to_owned(),
+                modifiers: 0,
+            });
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "log.join(' ')").await, "blur focusout");
+        }
+
+        /// Enter in a textarea is a new line: the change waits for the blur.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn enter_in_a_textarea_does_not_commit_it() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<textarea id=f></textarea><input id=o>");
+            let setup = "window.log = []; const f = document.getElementById('f');
+                for (const k of ['input', 'change']) f.addEventListener(k, () => log.push(k)); f.focus(); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            for key in ["a", "Enter", "b", "Tab"] {
+                ctx.input(InputEvent::KeyDown {
+                    key: key.to_owned(),
+                    modifiers: 0,
+                });
+            }
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "log.join(' ')").await, "input input input change");
+        }
+
+        /// A canceled keydown or keypress keeps the key from the field.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_canceled_key_is_not_typed() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<input id=f>");
+            let setup = "const f = document.getElementById('f'); f.focus();
+                f.addEventListener('keydown', e => { if (e.key === 'b') e.preventDefault(); });
+                f.addEventListener('keypress', e => { if (e.key === 'c') e.preventDefault(); }); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            for k in ["a", "b", "c", "d"] {
+                ctx.input(InputEvent::KeyDown {
+                    key: k.to_owned(),
+                    modifiers: 0,
+                });
+            }
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "f.value").await, "ad");
+        }
+
+        /// Space on a focused checkbox toggles it with input and change; a radio button checked
+        /// by the user fires them, the one it unchecked does not.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_toggled_control_fires_input_and_change() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts(
+                "<input id=c type=checkbox><input id=r1 type=radio name=g checked><input id=r2 type=radio name=g>",
+            );
+            let setup = "window.log = [];
+                for (const el of document.querySelectorAll('input'))
+                    for (const k of ['input', 'change']) el.addEventListener(k, e => log.push(k + ':' + el.id + ':' + el.checked));
+                document.getElementById('c').focus(); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            let space = || InputEvent::KeyDown {
+                key: " ".to_owned(),
+                modifiers: 0,
+            };
+            ctx.input(space());
+            assert_eq!(
+                script(&thread, "document.getElementById('r2').focus(); 'ok'").await,
+                "ok"
+            );
+            ctx.input(space());
+            settle(&mut ctx).await;
+            assert_eq!(
+                script(&thread, "log.join(' ') + ' ' + document.getElementById('r1').checked").await,
+                "input:c:true change:c:true input:r2:true change:r2:true false"
+            );
+        }
+
+        /// A script that changes a value, a checkedness or the focus of a rendered page has it
+        /// rendered again; one that only reads them does not.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_script_changing_the_form_state_damages_the_page() {
+            let (mut ctx, thread) = with_scripts("<input id=f><input id=c type=checkbox>");
+            // the realm gets its document from a script before the render, as a page's own do
+            assert_eq!(script(&thread, "document.body.tagName").await, "BODY");
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let damaged = |page: &mut DocumentState<DefaultRenderConfig>| page.facts().needs_render;
+            assert!(!super::ask(&mut ctx, damaged).await, "rendered");
+            for change in [
+                "document.getElementById('f').value",
+                "document.getElementById('f').value = 'x'",
+                "document.getElementById('c').checked = true",
+                "document.getElementById('f').focus()",
+            ] {
+                let answer = script(&thread, change).await;
+                assert!(!answer.contains("Error"), "{change}: {answer}");
+                let read_only = !change.contains('=') && !change.contains("focus");
+                assert_eq!(super::ask(&mut ctx, damaged).await, !read_only, "{change}");
+                ctx.rebuild_pipeline_cache_if_needed();
+                settle(&mut ctx).await;
+            }
+        }
+
+        /// A fragment navigation tells the page's popstate listeners, then its hashchange
+        /// listeners the URLs.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_fragment_navigation_fires_popstate_and_hashchange() {
+            let (mut ctx, thread) = with_scripts("<p>x</p>");
+            let setup = "window.log = [];
+                window.addEventListener('popstate', e =>
+                    log.push(e.constructor.name + ' ' + e.state + ' ' + location.hash));
+                window.addEventListener('hashchange', e =>
+                    log.push(e.constructor.name + ' ' + e.oldURL + ' ' + e.newURL + ' ' + e.bubbles)); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            ctx.same_document_navigated(
+                "http://test.local/".to_owned(),
+                "http://test.local/#/active".to_owned(),
+                None,
+            );
+            settle(&mut ctx).await;
+            assert_eq!(
+                script(&thread, "log.join()").await,
+                "PopStateEvent null #/active,HashChangeEvent http://test.local/ http://test.local/#/active false"
+            );
+        }
+
+        /// A same-document navigation whose listener changes the page asks for a render now,
+        /// with the reply; one whose listeners change nothing does not.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_same_document_navigation_that_changes_the_page_asks_for_a_render() {
+            let (mut ctx, thread) = with_scripts("<p id='p'>x</p>");
+            let setup = "window.addEventListener('hashchange', () => {
+                    if (location.hash == '#change') document.getElementById('p').textContent = 'y';
+                }); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+
+            ctx.same_document_navigated(
+                "http://test.local/".to_owned(),
+                "http://test.local/#same".to_owned(),
+                None,
+            );
+            settle(&mut ctx).await;
+            assert!(!ctx.take_page_notes().render_now, "nothing changed");
+
+            ctx.same_document_navigated(
+                "http://test.local/#same".to_owned(),
+                "http://test.local/#change".to_owned(),
+                None,
+            );
+            assert!(!ctx.take_page_notes().render_now, "nothing back yet");
+            settle(&mut ctx).await;
+            let notes = ctx.take_page_notes();
+            assert!(notes.dirty && notes.render_now, "{notes:?}");
+        }
+
+        /// A traversal to an entry the page pushed gives it back its state, and fires no
+        /// hashchange when the fragment stays.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_traversal_in_the_document_gives_the_state_back() {
+            let (mut ctx, thread) = with_scripts("<p>x</p>");
+            let setup = "window.log = [];
+                history.pushState({ step: 1 }, '', '?step=1');
+                history.pushState({ step: 2 }, '', '?step=2');
+                window.addEventListener('popstate', e =>
+                    log.push(e.state.step + ' ' + history.state.step + ' ' + location.search));
+                window.addEventListener('hashchange', () => log.push('hashchange')); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            // the first pushState's key
+            ctx.same_document_navigated(
+                "http://test.local/?step=2".to_owned(),
+                "http://test.local/?step=1".to_owned(),
+                Some(0),
+            );
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "log.join()").await, "1 1 ?step=1");
+        }
     }
 }

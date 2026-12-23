@@ -11,6 +11,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
+use gosub_interface::script::PageResponse;
 use gosub_shared::timing_guard;
 use gosub_sonar::ReferrerPolicy;
 use http::Method;
@@ -150,6 +151,9 @@ pub struct HtmlPipelineImpl<C: RenderConfiguration> {
     scripts: Option<Arc<dyn crate::html::ScriptHostSource>>,
     /// What the last parse's web font load kept back; see [`HtmlPipeline::take_deferred_fonts`].
     deferred_fonts: super::webfonts::DeferredFonts,
+    /// The decoder process layout decodes images in, if it has one; the size of an image a
+    /// script asks about is read there too.
+    image_decoder: Option<Arc<dyn gosub_interface::media_decoder::ImageDecoder>>,
 }
 
 impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
@@ -168,6 +172,12 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
     /// Run the document's inline scripts through hosts from `scripts`.
     pub fn scripts(mut self, scripts: Option<Arc<dyn crate::html::ScriptHostSource>>) -> Self {
         self.scripts = scripts;
+        self
+    }
+
+    /// Read the size of a script's images in `decoder`, not in this process.
+    pub fn image_decoder(mut self, decoder: Option<Arc<dyn gosub_interface::media_decoder::ImageDecoder>>) -> Self {
+        self.image_decoder = decoder;
         self
     }
 
@@ -199,6 +209,7 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
             scripting: true,
             scripts: None,
             deferred_fonts: super::webfonts::DeferredFonts::default(),
+            image_decoder: None,
         }
     }
 
@@ -267,6 +278,8 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
             scripting_enabled: self.scripting,
             scripts: self.scripts.clone(),
             script_sources: None,
+            page_fetch: None,
+            media_environment: Some(self.media_environment),
         };
 
         let io_tx = self.io_tx.clone();
@@ -286,7 +299,7 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
         // The same for scripts, when this parse runs them: each `<script src>` the scan
         // finds is fetched once, and the parser takes it from here when it gets there.
         let script_bodies: ScriptBodies = Arc::new(Mutex::new(HashMap::new()));
-        let scripts_run = self.scripts.is_some();
+        let scripts_run = self.scripts.as_ref().is_some_and(|scripts| scripts.runs_scripts());
 
         let child_handles_for_closure = child_handles.clone();
         let child_tasks_for_closure = child_tasks.clone();
@@ -429,9 +442,11 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
             referrer: doc_url.clone(),
             referrer_policy: settled_policy,
             header_policy,
+            image_decoder: self.image_decoder.clone(),
         });
         if scripts_run {
             cfg.script_sources = Some(gate.clone());
+            cfg.page_fetch = Some(crate::html::PageFetcher(gate.page_fetch()));
         }
         cfg.stylesheets = Some(gate);
 
@@ -569,6 +584,8 @@ struct ParseSheetGate {
     referrer_policy: Arc<std::sync::OnceLock<gosub_sonar::ReferrerPolicy>>,
     /// The response header's policy, should the document's never have been settled.
     header_policy: gosub_sonar::ReferrerPolicy,
+    /// Where the size of a script's image is read; `None` reads it here, as layout does then.
+    image_decoder: Option<Arc<dyn gosub_interface::media_decoder::ImageDecoder>>,
 }
 
 impl ParseSheetGate {
@@ -580,12 +597,27 @@ impl ParseSheetGate {
         url: &str,
         kind: crate::net::types::ResourceKind,
     ) -> SheetBody {
+        self.body_at(waiting, url, kind, crate::net::types::Priority::High, None)
+            .await
+    }
+
+    /// [`Self::body`], a new fetch going at `priority`, under the element's referrer `policy`
+    /// if it has one, else the document's.
+    async fn body_at(
+        &self,
+        waiting: Option<tokio::sync::oneshot::Receiver<SheetBody>>,
+        url: &str,
+        kind: crate::net::types::ResourceKind,
+        priority: crate::net::types::Priority,
+        policy: Option<ReferrerPolicy>,
+    ) -> SheetBody {
         match waiting {
             Some(rx) => rx.await.ok().flatten(),
             None => {
-                fetch_subresource(
+                fetch_subresource_at(
                     url,
                     kind,
+                    priority,
                     &SubFetch {
                         zone_id: self.zone_id,
                         tab_id: self.tab_id,
@@ -594,7 +626,9 @@ impl ParseSheetGate {
                         parent_cancel: &self.parent_cancel,
                         headers: &self.headers,
                         referrer: &self.referrer,
-                        referrer_policy: self.referrer_policy.get().copied().unwrap_or(self.header_policy),
+                        referrer_policy: policy
+                            .or_else(|| self.referrer_policy.get().copied())
+                            .unwrap_or(self.header_policy),
                     },
                 )
                 .await
@@ -605,9 +639,10 @@ impl ParseSheetGate {
 
 impl gosub_html5::parser::StylesheetSource for ParseSheetGate {
     fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>> {
-        // `block_on` from inside a `spawn_blocking` thread, which is allowed precisely
-        // because it is not a runtime worker: this thread is meant to sit still. The same
-        // call from a worker would deadlock the runtime it is waiting on.
+        // `block_on` from the parse's thread: the document's script thread, or a
+        // `spawn_blocking` one when it has none. Allowed precisely because neither is a
+        // runtime worker: this thread is meant to sit still. The same call from a worker
+        // would deadlock the runtime it is waiting on.
         self.runtime.block_on(async {
             let mut out = Vec::with_capacity(urls.len());
             for url in urls {
@@ -624,7 +659,7 @@ impl gosub_html5::parser::StylesheetSource for ParseSheetGate {
 
 impl gosub_html5::parser::ScriptSource for ParseSheetGate {
     fn fetch_blocking(&self, url: &str) -> Option<String> {
-        // on the parse's blocking thread, like the stylesheets above
+        // on the parse's thread, which is no runtime worker, like the stylesheets above
         let waiting = self.scripts.lock().get_mut(url).and_then(|fetches| fetches.pop_front());
         let fetched = self.runtime.block_on(self.body(
             waiting,
@@ -634,6 +669,124 @@ impl gosub_html5::parser::ScriptSource for ParseSheetGate {
 
         Some(script_text(&fetched.bytes))
     }
+
+    fn image_size_blocking(&self, url: &str, referrer_policy: &str) -> Option<(u32, u32)> {
+        // on a fetch thread of the script host, which is no runtime worker either; at the
+        // priority layout fetches images at, and under the policy the image's own fetch has
+        let fetched = self.runtime.block_on(self.body_at(
+            None,
+            url,
+            crate::net::types::ResourceKind::Image { imageset: false },
+            crate::net::types::Priority::Low,
+            crate::html::policy_token(referrer_policy),
+        ))?;
+        image_size(
+            self.image_decoder.as_deref(),
+            fetched.content_type.as_deref(),
+            &fetched.bytes,
+        )
+    }
+}
+
+/// The most bytes of a response a page's script gets; a longer one is a network error.
+const PAGE_RESPONSE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+impl ParseSheetGate {
+    /// Makes a request of the page's scripts with the document's cookies and referrer,
+    /// blocking. Only to the document's own origin over http(s), redirects included: no CORS
+    /// yet, so anything else is a network error and is not sent. A method a script may not
+    /// use refuses the request; a header it may not set is dropped.
+    fn request_blocking(&self, request: &gosub_interface::script::PageRequest) -> Option<PageResponse> {
+        use gosub_sonar::net::cors::{is_forbidden_method, is_forbidden_request_header_value};
+
+        let url = url::Url::parse(&request.url).ok()?;
+        if !matches!(url.scheme(), "http" | "https") || url.origin() != self.referrer.origin() {
+            log::info!(
+                "refusing a script's request for {url} from {}: not same-origin",
+                self.referrer
+            );
+            return None;
+        }
+        let method = Method::from_bytes(request.method.as_bytes()).ok()?;
+        if is_forbidden_method(&method) {
+            return None;
+        }
+        let mut headers = self.headers.clone();
+        for (name, value) in &request.headers {
+            let (Ok(name), Ok(value)) = (
+                http::HeaderName::from_bytes(name.as_bytes()),
+                http::HeaderValue::from_str(value),
+            ) else {
+                return None;
+            };
+            if !is_forbidden_request_header_value(&name, &value) {
+                headers.append(name, value);
+            }
+        }
+
+        let kind = crate::net::types::ResourceKind::Fetch;
+        let req_id = RequestId::new();
+        REF_REGISTRY.register_request(req_id, kind, Initiator::Script);
+        let mut req = FetchRequest::builder(method, url)
+            .with_req_id(req_id)
+            .with_reference(self.parent_ref)
+            .with_priority(crate::net::types::Priority::High)
+            .with_initiator(Initiator::Script.to_net())
+            .with_kind(kind.to_net())
+            .with_headers(headers)
+            .subresource_of(
+                &self.referrer,
+                self.referrer_policy.get().copied().unwrap_or(self.header_policy),
+                kind,
+            )
+            // sonar refuses a hop off the origin, a redirect too
+            .with_mode(gosub_sonar::RequestMode::SameOrigin)
+            .with_max_bytes(PAGE_RESPONSE_MAX_BYTES)
+            .with_streaming(false)
+            .with_auto_decode(true);
+        if let Some(body) = &request.body {
+            req = req.with_body(crate::net::types::RequestBody::bytes(body.clone()));
+        }
+        let req = req.build();
+
+        // on a fetch thread of the script host, which is no runtime worker
+        let started = std::time::Instant::now();
+        let result = self.runtime.block_on(async {
+            match submit_to_io(
+                self.zone_id,
+                Some(self.tab_id),
+                req,
+                self.io_tx.clone(),
+                Some(self.parent_cancel.clone()),
+            )
+            .await
+            {
+                Ok((_handle, rx)) => rx.await.ok(),
+                Err(_) => None,
+            }
+        });
+        crate::telemetry::net_load(&request.url, Some(self.tab_id), started, result.as_ref());
+        match result {
+            Some(FetchResult::Buffered { meta, body }) => Some(PageResponse {
+                url: meta.final_url.to_string(),
+                status: meta.status,
+                status_text: meta.status_text.clone(),
+                headers: meta
+                    .readable_headers(false)
+                    .iter()
+                    .filter_map(|(name, value)| Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned())))
+                    .collect(),
+                body: body.to_vec(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// [`Self::request_blocking`] for the page's script host.
+    pub(crate) fn page_fetch(self: &Arc<Self>) -> gosub_interface::script::PageFetch {
+        let gate = Arc::clone(self);
+        Arc::new(move |request| gate.request_blocking(request))
+    }
 }
 
 /// The bytes of a script as text: UTF-8, without a byte order mark. A `charset` on the
@@ -642,6 +795,49 @@ pub(crate) fn script_text(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
 
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The natural width and height of an image of type `content_type`, for its `img` element's
+/// `load` event; `None` for bytes no decoder of layout takes, which is its `error`. Read where
+/// layout decodes: in `decoder`, the decoder process, when there is one, else here with the
+/// decoders layout uses. A raster image's size comes from its header when that can be read;
+/// an SVG is parsed, and a dimension it does not give is 0.
+pub(crate) fn image_size(
+    decoder: Option<&dyn gosub_interface::media_decoder::ImageDecoder>,
+    content_type: Option<&str>,
+    bytes: &[u8],
+) -> Option<(u32, u32)> {
+    use gosub_interface::media_decoder::BrokeredDecode;
+    use gosub_render_pipeline::common::media::{DecodedMedia, MediaDecoderRegistry, RasterDecoder, SvgDecoder};
+
+    let px = |length: Option<f32>| length.map_or(0, |length| length.round() as u32);
+    if let Some(decoder) = decoder {
+        if let Ok(size) = decoder.dimensions(content_type, bytes) {
+            return Some(size);
+        }
+        // the child answers the size of no SVG, nor of a raster whose header it cannot read
+        let BrokeredDecode::Raster(image) = decoder.decode(content_type, bytes).ok()?;
+        return Some(match image.natural {
+            Some(natural) => (px(natural.width), px(natural.height)),
+            None => (image.intrinsic_width, image.intrinsic_height),
+        });
+    }
+
+    static DECODERS: std::sync::OnceLock<MediaDecoderRegistry> = std::sync::OnceLock::new();
+    let decoders = DECODERS.get_or_init(|| {
+        let mut registry = MediaDecoderRegistry::new();
+        registry.register(Box::new(RasterDecoder));
+        // fonts only matter to `<text>`, which is not drawn here
+        registry.register(Box::new(SvgDecoder::without_system_fonts()));
+        registry
+    });
+    if let Some(size) = decoders.dimensions(content_type, bytes) {
+        return Some(size);
+    }
+    match decoders.decode(content_type, bytes).ok()? {
+        DecodedMedia::Raster(image) => Some((image.intrinsic_width(), image.intrinsic_height())),
+        DecodedMedia::Vector(_, natural) => Some((px(natural.width), px(natural.height))),
+    }
 }
 
 /// What the post-parse stages need to fetch something the document scan missed.
@@ -902,6 +1098,92 @@ mod tests {
     use tokio::time::sleep;
     use url::Url;
 
+    #[test]
+    fn an_image_size_comes_from_the_decoders_layout_uses() {
+        let mut png = Vec::new();
+        image::RgbaImage::new(3, 2)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode");
+        assert_eq!(image_size(None, Some("image/png"), &png), Some((3, 2)));
+        // the content type is a hint only
+        assert_eq!(image_size(None, Some("text/plain"), &png), Some((3, 2)));
+        let svg = |root: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' {root}></svg>").into_bytes();
+        assert_eq!(
+            image_size(None, Some("image/svg+xml"), &svg("width='24' height='12.4px'")),
+            Some((24, 12))
+        );
+        assert_eq!(image_size(None, None, &svg("width='1in' height='2em'")), Some((96, 32)));
+        // only a viewBox: loaded, without a natural size
+        assert_eq!(image_size(None, None, &svg("viewBox='0 0 10 10'")), Some((0, 0)));
+        assert_eq!(
+            image_size(
+                None,
+                Some("text/html"),
+                b"<!DOCTYPE html><p>gone</p><svg width='3' height='3'></svg>"
+            ),
+            None
+        );
+        assert_eq!(image_size(None, None, b""), None);
+    }
+
+    /// A decoder process that answers the size of no SVG, as the real one.
+    #[derive(Debug)]
+    struct Child;
+
+    impl gosub_interface::media_decoder::ImageDecoder for Child {
+        fn decode(
+            &self,
+            _mime: Option<&str>,
+            bytes: &[u8],
+        ) -> Result<gosub_interface::media_decoder::BrokeredDecode, gosub_interface::media_decoder::DecodeError>
+        {
+            use gosub_interface::media_decoder::{BrokeredDecode, DecodeError, NaturalSize, RasterImage};
+            if !bytes.starts_with(b"<svg") {
+                return Err(DecodeError::Unsupported("not an image".into()));
+            }
+            Ok(BrokeredDecode::Raster(RasterImage {
+                width: 1,
+                height: 1,
+                intrinsic_width: 300,
+                intrinsic_height: 150,
+                natural: Some(NaturalSize {
+                    width: Some(24.0),
+                    height: None,
+                    ratio: None,
+                }),
+                rgba: bytes::Bytes::from_static(&[0; 4]),
+            }))
+        }
+
+        fn dimensions(
+            &self,
+            _mime: Option<&str>,
+            bytes: &[u8],
+        ) -> Result<(u32, u32), gosub_interface::media_decoder::DecodeError> {
+            match bytes {
+                b"raster" => Ok((5, 6)),
+                _ => Err(gosub_interface::media_decoder::DecodeError::Unsupported(
+                    "no size".into(),
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn with_a_decoder_process_an_image_size_is_read_there() {
+        // bytes this process could not read: the answer is the child's
+        assert_eq!(image_size(Some(&Child), Some("image/png"), b"raster"), Some((5, 6)));
+        // an SVG: the child decodes it and says what it gives of its own size
+        assert_eq!(image_size(Some(&Child), None, b"<svg width='24'/>"), Some((24, 0)));
+        assert_eq!(image_size(Some(&Child), None, b"neither"), None);
+        // a PNG this process reads is still asked of the child
+        let mut png = Vec::new();
+        image::RgbaImage::new(3, 2)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode");
+        assert_eq!(image_size(Some(&Child), None, &png), None);
+    }
+
     // Minimal HTML that triggers 3 resource discoveries: link/script/img + a title.
     const HTML_WITH_RESOURCES: &str = r#"
         <html>
@@ -1063,6 +1345,156 @@ mod tests {
         });
 
         (tx, asked)
+    }
+
+    /// A gate for `https://example.com/dir/page` whose IO answers every request with a 404 and
+    /// `Set-Cookie`, on a runtime of its own; the requests that reach the IO are kept.
+    fn page_gate() -> (
+        tokio::runtime::Runtime,
+        Arc<ParseSheetGate>,
+        Arc<Mutex<Vec<FetchRequest>>>,
+    ) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<IoCommand>();
+        let asked: Arc<Mutex<Vec<FetchRequest>>> = Arc::default();
+        let recorded = Arc::clone(&asked);
+        runtime.spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                if let IoCommand::Fetch { req, reply_tx, .. } = cmd {
+                    let mut meta = test_meta(req.url.as_str());
+                    meta.status = 404;
+                    meta.status_text = "Not Found".into();
+                    meta.headers.insert("x-a", http::HeaderValue::from_static("1"));
+                    meta.headers.insert("set-cookie", http::HeaderValue::from_static("s=1"));
+                    recorded.lock().push(req);
+                    let _ = reply_tx.send(FetchResult::Buffered {
+                        meta,
+                        body: Bytes::from_static(b"gone"),
+                    });
+                }
+            }
+        });
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::ACCEPT_LANGUAGE, http::HeaderValue::from_static("nl"));
+        let gate = Arc::new(ParseSheetGate {
+            bodies: Arc::default(),
+            scripts: Arc::default(),
+            runtime: runtime.handle().clone(),
+            zone_id: ZoneId::new(),
+            tab_id: TabId::new(),
+            io_tx: tx,
+            parent_ref: REF_REGISTRY.to_net(RequestReference::Navigation(NavigationId::new())),
+            parent_cancel: tokio_util::sync::CancellationToken::new(),
+            headers,
+            referrer: Url::parse("https://example.com/dir/page").unwrap(),
+            referrer_policy: Arc::new(std::sync::OnceLock::new()),
+            header_policy: ReferrerPolicy::NoReferrer,
+            image_decoder: None,
+        });
+        (runtime, gate, asked)
+    }
+
+    fn page_request(method: &str, url: &str, headers: &[(&str, &str)]) -> gosub_interface::script::PageRequest {
+        gosub_interface::script::PageRequest {
+            method: method.to_owned(),
+            url: url.to_owned(),
+            headers: headers
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+                .collect(),
+            body: None,
+        }
+    }
+
+    /// A script's request goes out as the page's: its referrer, policy and reference (for the
+    /// cookies), same-origin mode so no redirect leaves the origin, and a cap on the body. The
+    /// answer has any status and no `Set-Cookie`.
+    #[test]
+    fn a_page_request_goes_out_as_the_documents_and_comes_back_with_its_status() {
+        let (_runtime, gate, asked) = page_gate();
+        let mut request = page_request(
+            "POST",
+            "https://example.com/vote?id=1",
+            &[("X-B", "2"), ("content-type", "a/b")],
+        );
+        request.body = Some(b"how=up".to_vec());
+
+        let response = gate.page_fetch()(&request).expect("an answer");
+        assert_eq!(response.status, 404);
+        assert_eq!(response.status_text, "Not Found");
+        assert_eq!(response.url, "https://example.com/vote?id=1");
+        assert_eq!(response.body, b"gone");
+        assert_eq!(response.headers, [("x-a".to_owned(), "1".to_owned())]);
+
+        let asked = asked.lock();
+        let req = &asked[0];
+        assert_eq!(req.method, Method::POST);
+        assert_eq!(
+            req.referrer.as_ref().map(Url::as_str),
+            Some("https://example.com/dir/page")
+        );
+        assert_eq!(req.referrer_policy, ReferrerPolicy::NoReferrer);
+        assert_eq!(req.reference, gate.parent_ref);
+        assert_eq!(req.mode, gosub_sonar::RequestMode::SameOrigin);
+        assert_eq!(req.max_bytes, Some(PAGE_RESPONSE_MAX_BYTES));
+        assert_eq!(req.headers.get("x-b").unwrap(), "2");
+        assert_eq!(req.headers.get("content-type").unwrap(), "a/b");
+        assert_eq!(req.headers.get("accept-language").unwrap(), "nl");
+        assert_eq!(
+            req.body.as_ref().and_then(|b| b.as_bytes()).map(|b| &b[..]),
+            Some(&b"how=up"[..])
+        );
+    }
+
+    /// What a script may not ask for is not sent: another origin, another scheme, a forbidden
+    /// method. A header it may not set is dropped from a request that is sent.
+    #[test]
+    fn a_page_request_stays_on_the_documents_origin() {
+        let (_runtime, gate, asked) = page_gate();
+        let fetch = gate.page_fetch();
+
+        for url in [
+            "https://other.example/x",
+            "http://example.com/x",
+            "https://example.com:8443/x",
+            "file:///etc/passwd",
+            "data:text/plain,x",
+            "about:blank",
+            "not a url",
+        ] {
+            assert_eq!(fetch(&page_request("GET", url, &[])), None, "{url}");
+        }
+        for method in ["CONNECT", "trace", "TRACK", "not a method"] {
+            assert_eq!(
+                fetch(&page_request(method, "https://example.com/x", &[])),
+                None,
+                "{method}"
+            );
+        }
+        assert!(asked.lock().is_empty(), "nothing was sent");
+
+        let sent = fetch(&page_request(
+            "GET",
+            "https://example.com/x",
+            &[
+                ("Cookie", "a=1"),
+                ("Host", "evil"),
+                ("Referer", "https://evil/"),
+                ("Sec-X", "1"),
+                ("X-Ok", "1"),
+            ],
+        ));
+        assert!(sent.is_some());
+        let asked = asked.lock();
+        let headers = &asked[0].headers;
+        assert_eq!(headers.get("x-ok").unwrap(), "1");
+        for name in ["cookie", "host", "referer", "sec-x"] {
+            assert!(headers.get(name).is_none(), "{name} was sent");
+        }
     }
 
     /// A redirected stylesheet is the stylesheet at the URL it was redirected to: its relative

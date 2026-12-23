@@ -2,23 +2,37 @@
 //!
 //! The page is parsed once, up front, and then every `<script>` in it is evaluated in tree
 //! order - so unlike a browser, scripts see the whole document rather than only the part
-//! parsed so far. There is no navigation, and the event loop is a pumped virtual-time timer
-//! queue: `done()` is called once the last script has run, then timers are fired until the
-//! harness reports or the queue drains.
+//! parsed so far. There is no navigation. The scripts run on V8, with the bindings the
+//! browser has (`gosub_js_dom`), and `done()` is called once the last script has run.
+//!
+//! There are no timers yet. testharness's `step_timeout` then waits in real time through
+//! promise jobs; a test that calls `setTimeout` itself fails or is left unrun (it is not
+//! defined), and one that waits for an event that never comes is timed out once the scripts
+//! have run.
 //!
 //! Usage: `gosub-wpt <wpt-root> <test.html>...`
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 
 use anyhow::{bail, Context as _};
 use clap::Parser;
 use cow_utils::CowUtils;
-use gosub_domjs::parse_document;
-use gosub_domjs::timers::{self, TimerState, Timers};
+use gosub_css3::system::Css3System;
+use gosub_html5::document::builder::DocumentBuilderImpl;
+use gosub_html5::document::document_impl::DocumentImpl;
+use gosub_html5::parser::Html5Parser;
+use gosub_interface::config::ModuleConfiguration;
 use gosub_interface::document::Document as _;
+use gosub_js::{
+    Caught, Ended, ProcessOptions, PropertyFlags, Realm as _, RealmOptions, Runtime, Scope as _, ScriptOrigin,
+    Terminator as _, ValueKind,
+};
+use gosub_js_api::console::{ConsoleObject, LogLevel, Printer};
+use gosub_shared::byte_stream::{ByteStream, Encoding};
 use gosub_shared::node::NodeId;
-use rquickjs::{CatchResultExt, Context, Ctx, Function, Runtime};
 use serde::Deserialize;
 
 /// Installed after testharness.js: the shell environment completes on an explicit `done()`,
@@ -36,9 +50,8 @@ const EXPECTATIONS_HEADER: &str = "\
 #
 #   gosub-wpt <wpt-root> <paths...> --write-expectations > this-file
 #
-# This records what PASSES, not what fails. The engine fails most of the corpus, so the pass
-# list is a fifteenth the size of the failure list would be, and \"these subtests pass and must
-# keep passing\" is the property worth committing. A fix then shows up as added lines.
+# This records what PASSES, not what fails: \"these subtests pass and must keep passing\" is
+# the property worth committing, and a fix then shows up as added lines.
 #
 # One record per line:
 #   FILE    <path>            a suite this baseline covers. Listed explicitly, so adding files
@@ -128,10 +141,9 @@ struct Expectations {
     loaded: bool,
     files: Vec<String>,
     /// Subtests recorded as passing, indexed by the suite they belong to. The file lists passes
-    /// rather than failures because the engine fails most of the corpus: at 2,348 of 50,310 the
-    /// pass list is a fifteenth the size, and "these pass and must keep passing" is the property
-    /// worth committing. It also makes a fix read as added lines rather than as thousands
-    /// vanishing from a 48k file.
+    /// rather than failures because the engine fails most of the corpus, so the pass list is the
+    /// smaller one, and "these pass and must keep passing" is the property worth committing. It
+    /// also makes a fix read as added lines rather than as thousands vanishing.
     ///
     /// Grouped per suite rather than kept as one flat set so that a run can tell which records
     /// went unmatched. A subtest that stops being reported at all - renamed upstream, or its
@@ -245,19 +257,26 @@ fn status_name(status: u32) -> &'static str {
     }
 }
 
-/// Evaluate a classic script the way a page does, in sloppy mode.
-///
-/// rquickjs defaults to `strict: true`, which is the wrong default for wpt. Its tests are
-/// classic scripts, not modules, so `onload = ...` on an undeclared name creates a global and
-/// `for (unitEntry in units)` needs no declaration. Forced into strict mode both raise a
-/// ReferenceError, and the suite dies on a line every browser runs without complaint - a
-/// failure that says nothing at all about the engine.
-fn eval_classic(ctx: &Ctx<'_>, code: &[u8]) -> rquickjs::Result<()> {
-    // `EvalOptions` is #[non_exhaustive], so the one field is changed on a default rather than
-    // the struct being written out.
-    let mut options = rquickjs::context::EvalOptions::default();
-    options.strict = false;
-    ctx.eval_with_options(code, options)
+/// Parse-only module configuration: no renderer, no font system, no layout.
+#[derive(Clone, Debug, PartialEq)]
+struct DomConfig;
+
+impl ModuleConfiguration for DomConfig {
+    type CssSystem = Css3System;
+    type Document = DocumentImpl<Self>;
+    type HtmlParser = Html5Parser<'static, Self>;
+}
+
+type Doc = DocumentImpl<DomConfig>;
+
+/// Parse `html` into a document. Parse errors are dropped: a WPT test is allowed to contain
+/// markup the parser complains about.
+fn parse_document(html: &str) -> anyhow::Result<Rc<RefCell<Doc>>> {
+    let mut stream = ByteStream::from_str(html, Encoding::UTF8);
+    let mut doc = DocumentBuilderImpl::new_document::<DomConfig>(None);
+    Html5Parser::<DomConfig>::parse_document(&mut stream, &mut doc, None)
+        .map_err(|e| anyhow::anyhow!("html parse failed: {e}"))?;
+    Ok(Rc::new(RefCell::new(doc)))
 }
 
 /// A `<script>` in the document: either a source path to load, or inline text.
@@ -266,7 +285,7 @@ enum Script {
     Inline(String),
 }
 
-fn collect_scripts(doc: &gosub_domjs::Doc) -> Vec<Script> {
+fn collect_scripts(doc: &Doc) -> Vec<Script> {
     let mut out = Vec::new();
     let mut stack: Vec<NodeId> = doc.children(doc.root()).iter().rev().copied().collect();
     while let Some(id) = stack.pop() {
@@ -299,37 +318,6 @@ fn resolve(wpt_root: &Path, test_dir: &Path, src: &str) -> PathBuf {
         Some(rest) => wpt_root.join(rest),
         None => test_dir.join(src),
     }
-}
-
-/// How many timer callbacks one test may fire before the driver gives up: a `setInterval`
-/// that nothing clears would otherwise run forever.
-const TIMER_BUDGET: usize = 100_000;
-
-/// Run queued microtasks. testharness marks itself loaded from a promise callback, so
-/// nothing completes until these have run. Real timers are still missing - the async tests
-/// need a fake timer queue before they can pass.
-fn drain_jobs(ctx: &Ctx<'_>) {
-    for _ in 0..10_000 {
-        if !ctx.execute_pending_job() {
-            return;
-        }
-    }
-}
-
-fn install_console(ctx: &Ctx<'_>, mode: Reporting) -> rquickjs::Result<()> {
-    let console = rquickjs::Object::new(ctx.clone())?;
-    // A test's own logging is a diagnostic like any other, so `--shortlist` drops it: that run
-    // is a listing, and a stray `console.log` in the middle of the table reads as part of it.
-    let quiet = mode.is_quiet();
-    let log = Function::new(ctx.clone(), move |msg: String| {
-        if !quiet {
-            eprintln!("  [console] {msg}");
-        }
-    })?;
-    console.set("log", log.clone())?;
-    console.set("warn", log.clone())?;
-    console.set("error", log)?;
-    ctx.globals().set("console", console)
 }
 
 /// The file's key in an expectations file: its path relative to the wpt root.
@@ -382,110 +370,307 @@ impl Reporting {
     }
 }
 
+/// The heap a realm may grow to before its script is ended: the engine's default
+/// `scripting.heap_limit_bytes`.
+const HEAP_LIMIT: usize = 512 * 1024 * 1024;
+
+/// How long one script, or one run of the promise jobs, may take before the driver ends it.
+///
+/// Without timers testharness's `step_timeout` waits by queueing promise jobs until its time
+/// is up (`fake_set_timeout`), so a test that polls for something that never happens keeps the
+/// jobs running for ever. V8 runs the whole queue in one call, so the bound here is time, and
+/// generous, so that only such a loop reaches it.
+const STEP_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The suite's scripts on runtime `R`, with `gosub_js_dom`. `None` when the harness never
+/// reported.
+///
+/// The realm is set up as `gosub_js_host::JsHost::new` sets up a page's: interpreter only, the
+/// engine's heap limit, `console` on the global. The host has no document to give a realm yet,
+/// so the runner makes its own.
+fn run_js<R: Runtime>(
+    doc: gosub_js_dom::DocHandle,
+    harness: &str,
+    scripts: &[(String, String)],
+    mode: Reporting,
+    step_time: std::time::Duration,
+) -> anyhow::Result<Option<HarnessResults>> {
+    // The first initialization in a process decides, and every suite asks for the same.
+    R::init(&ProcessOptions {
+        jitless: true,
+        ..Default::default()
+    });
+    // The document's `style` reads the property definitions, which load once per process and
+    // take longer than a step may: load them here, before any step is timed.
+    let _ = gosub_css3::matcher::property_definitions::get_css_definitions();
+    let mut realm = R::Realm::new(&RealmOptions {
+        heap_limit: Some(HEAP_LIMIT),
+    })
+    .map_err(|e| anyhow::anyhow!("no realm: {e}"))?;
+
+    let quiet = mode.is_quiet();
+    let setup = timed::<R, _>(&mut realm, step_time, |s| -> anyhow::Result<()> {
+        s.try_catch(|s| install_js_console::<R>(s, quiet))
+            .map_err(|e| anyhow::anyhow!("console: {}", caught_text::<R>(e)))?;
+        // testharness.js needs `self`, but must not see `document` yet: it picks its environment
+        // by looking for one, and the window environment expects a message-passing browser we do
+        // not have. `document` comes right after, still before any test runs.
+        evaluate::<R>(s, "globalThis.self = globalThis;", "globals")?;
+        evaluate::<R>(s, harness, "testharness.js")?;
+        evaluate::<R>(s, RESULTS_HOOK, "results hook")?;
+        s.try_catch(|s| gosub_js_dom::install::<R>(s, doc))
+            .map_err(|e| anyhow::anyhow!("document: {}", caught_text::<R>(e)))?;
+        Ok(())
+    });
+    setup?;
+    // Whether the driver ended a step. Such a suite did not finish, whatever the harness says
+    // afterwards: in a browser its timeout would have fired.
+    let mut ended_any = run_jobs::<R>(&mut realm, mode, step_time)?;
+
+    for (label, code) in scripts {
+        let origin = ScriptOrigin {
+            url: label.clone(),
+            ..Default::default()
+        };
+        let thrown = timed::<R, _>(&mut realm, step_time, |s| {
+            match s.try_catch(|s| s.evaluate(code, &origin).map(|_| ())) {
+                Ok(()) => Ok(None),
+                Err(Caught::Exception { message, position, .. }) => {
+                    let at = match (position.line, position.column) {
+                        (Some(line), Some(column)) => format!(" (at {label}:{line}:{column})"),
+                        (Some(line), None) => format!(" (at {label}:{line})"),
+                        _ => String::new(),
+                    };
+                    Ok(Some((message, at)))
+                }
+                Err(Caught::Terminated(by)) => Err(by),
+            }
+        });
+        match thrown {
+            Ok(None) => {}
+            // One line unless `-v`. A corpus run trips hundreds of these, mostly a Web API the
+            // engine has not got yet, and a stack under every one buries the results.
+            Ok(Some((message, at))) => {
+                if mode.is_verbose() {
+                    eprintln!("  script {label} threw: {message}{at}");
+                } else if !mode.is_quiet() {
+                    eprintln!(
+                        "  script {label} threw: {}",
+                        message.lines().next().unwrap_or("").trim()
+                    );
+                }
+            }
+            Err(by) => {
+                step_ended::<R>(&mut realm, by, &format!("script {label}"), mode, step_time)?;
+                ended_any = true;
+            }
+        }
+        ended_any |= run_jobs::<R>(&mut realm, mode, step_time)?;
+    }
+
+    timed::<R, _>(&mut realm, step_time, |s| {
+        evaluate::<R>(s, "done()", "done()").map(|_| ())
+    })?;
+    ended_any |= run_jobs::<R>(&mut realm, mode, step_time)?;
+
+    // No timers here, so nothing that waits for one can still arrive: the driver times the
+    // suite out, as a browser's timeout would.
+    let reported = timed::<R, _>(&mut realm, step_time, |s| {
+        evaluate::<R>(s, "__wpt_results !== null", "results").map(|value| s.to_boolean(value))
+    });
+    if !reported? {
+        timed::<R, _>(&mut realm, step_time, |s| {
+            evaluate::<R>(s, "timeout()", "timeout()").map(|_| ())
+        })?;
+        ended_any |= run_jobs::<R>(&mut realm, mode, step_time)?;
+    }
+
+    let json = timed::<R, _>(&mut realm, step_time, |s| -> anyhow::Result<Option<String>> {
+        let json = evaluate::<R>(
+            s,
+            "__wpt_results === null ? null : JSON.stringify(__wpt_results)",
+            "reading results",
+        )?;
+        if s.kind(json) == ValueKind::Null {
+            return Ok(None);
+        }
+        s.try_catch(|s| s.to_string(json))
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("reading results: {}", caught_text::<R>(e)))
+    });
+    let mut results: Option<HarnessResults> = json?.map(|json| serde_json::from_str(&json)).transpose()?;
+    if let Some(results) = results.as_mut().filter(|results| ended_any && results.status == 0) {
+        results.status = 2;
+        results.message = Some(format!("a step was ended after {}s", step_time.as_secs()));
+    }
+    Ok(results)
+}
+
+/// Runs `f` in the realm, and ends it when it takes longer than `limit`. A request that came
+/// too late to end `f` is dropped, so it does not end the next step. Whether `f` was ended is
+/// for `f` to say: that the watchdog asked does not mean that it was.
+fn timed<R: Runtime, T>(
+    realm: &mut R::Realm,
+    limit: std::time::Duration,
+    f: impl for<'s> FnOnce(&mut R::Scope<'s>) -> T,
+) -> T {
+    let terminator = realm.terminator();
+    let (finished, wait) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        wait.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) && terminator.terminate()
+    });
+    let out = realm.enter(f);
+    drop(finished);
+    // A watchdog that panicked asked for nothing.
+    if watchdog.join().unwrap_or(false) {
+        realm.forget_termination();
+    }
+    out
+}
+
+/// Runs the queued promise jobs. Jobs that run past `step_time` are ended and the rest
+/// dropped; only the heap limit is an error. Gives whether the jobs were ended.
+fn run_jobs<R: Runtime>(realm: &mut R::Realm, mode: Reporting, step_time: std::time::Duration) -> anyhow::Result<bool> {
+    match timed::<R, _>(realm, step_time, |s| s.run_jobs()) {
+        Ok(()) => Ok(false),
+        Err(by) => step_ended::<R>(realm, by, "promise jobs", mode, step_time).map(|()| true),
+    }
+}
+
+/// A step that did not return: one the driver ended lets the suite go on, one that reached
+/// the heap limit is an error, also when the driver asked to end it in the same moment. The
+/// ended step's queued jobs are dropped, as the host drops a script's after ending it.
+fn step_ended<R: Runtime>(
+    realm: &mut R::Realm,
+    by: Ended,
+    what: &str,
+    mode: Reporting,
+    step_time: std::time::Duration,
+) -> anyhow::Result<()> {
+    match by {
+        Ended::Requested => {
+            realm.drop_jobs();
+            if !mode.is_quiet() {
+                eprintln!("  {what} ended after {}s", step_time.as_secs());
+            }
+            Ok(())
+        }
+        // the realm cannot go on
+        Ended::OutOfMemory => bail!("{what}: {by}"),
+    }
+}
+
+/// Evaluates driver code in the realm; an exception is an error named `label`.
+fn evaluate<'s, R: Runtime>(s: &mut R::Scope<'s>, code: &str, label: &str) -> anyhow::Result<R::Value<'s>> {
+    let origin = ScriptOrigin {
+        url: label.to_owned(),
+        ..Default::default()
+    };
+    s.try_catch(|s| s.evaluate(code, &origin))
+        .map_err(|e| anyhow::anyhow!("{label}: {}", caught_text::<R>(e)))
+}
+
+fn caught_text<R: Runtime>(caught: Caught<'_, R>) -> String {
+    match caught {
+        Caught::Exception { message, .. } => message,
+        Caught::Terminated(by) => by.to_string(),
+    }
+}
+
+/// `console` as the host puts it on a page's global, printing to stderr. `quiet` drops the
+/// output, for the modes that print a listing.
+fn install_js_console<'s, R: Runtime>(s: &mut R::Scope<'s>, quiet: bool) -> gosub_js::JsResult<()> {
+    let global = s.global();
+    let console = ConsoleObject::new(Box::new(StderrPrinter { quiet }));
+    let namespace = s.new_namespace::<ConsoleObject>(console)?;
+    // As WebIDL defines a namespace on the global: not enumerable.
+    s.define(
+        global,
+        "console",
+        namespace.into(),
+        PropertyFlags {
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        },
+    )
+}
+
+struct StderrPrinter {
+    quiet: bool,
+}
+
+impl Printer for StderrPrinter {
+    fn print(&mut self, _log_level: LogLevel, args: &[&dyn std::fmt::Display], _options: &[&str]) {
+        if !self.quiet {
+            let text = args.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+            // Not `eprintln!`: its panic on a closed stderr cannot unwind out of V8's callback,
+            // and would abort the run. A line that cannot be written is dropped.
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "  [console] {text}");
+        }
+    }
+
+    fn clear(&mut self) {}
+
+    fn end_group(&mut self) {}
+}
+
+/// Each subtest's name as the baseline writes it, and whether it counts as passing. A suite
+/// may give two subtests the same name, and the baseline knows a subtest by its name only, so
+/// a name passes when every subtest of that name does.
+fn passing_by_name(tests: &[SubtestResult]) -> Vec<(String, bool)> {
+    let failing: std::collections::HashSet<String> = tests
+        .iter()
+        .filter(|test| test.status != 0)
+        .map(|test| escape(&test.name))
+        .collect();
+    tests
+        .iter()
+        .map(|test| {
+            let name = escape(&test.name);
+            let passed = test.status == 0 && !failing.contains(&name);
+            (name, passed)
+        })
+        .collect()
+}
+
 fn run_test(wpt_root: &Path, test_path: &Path, expect: &Expectations, mode: Reporting) -> anyhow::Result<Outcome> {
     let source = std::fs::read_to_string(test_path).with_context(|| format!("reading {}", test_path.display()))?;
-    let (doc, _parse_errors) = parse_document(&source, None)?;
-    let scripts = collect_scripts(&doc.borrow());
+    let doc = parse_document(&source)?;
 
     let test_dir = test_path.parent().unwrap_or(Path::new("."));
+    let mut scripts = Vec::new();
+    for script in collect_scripts(&doc.borrow()) {
+        match script {
+            Script::External(src) if is_harness_script(&src) => continue,
+            Script::External(src) => {
+                let path = resolve(wpt_root, test_dir, &src);
+                let code = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+                scripts.push((src, code));
+            }
+            Script::Inline(code) => scripts.push(("<inline>".to_string(), code)),
+        }
+    }
     let harness = std::fs::read_to_string(wpt_root.join("resources/testharness.js"))
         .with_context(|| format!("reading testharness.js under {}", wpt_root.display()))?;
 
-    let runtime = Runtime::new()?;
-    let context = Context::full(&runtime)?;
-
-    let results = context.with(|ctx| -> anyhow::Result<Option<HarnessResults>> {
-        install_console(&ctx, mode)?;
-
-        // testharness.js needs `self` to exist, but must not see `document` yet: it picks its
-        // environment by looking for one, and the window environment expects a message-passing
-        // browser we do not have. `document` is installed right after, still before any test runs.
-        ctx.eval::<(), _>("globalThis.self = globalThis;")
-            .catch(&ctx)
-            .map_err(|e| anyhow::anyhow!("globals: {e}"))?;
-        eval_classic(&ctx, harness.as_bytes())
-            .catch(&ctx)
-            .map_err(|e| anyhow::anyhow!("testharness.js: {e}"))?;
-        ctx.eval::<(), _>(RESULTS_HOOK)
-            .catch(&ctx)
-            .map_err(|e| anyhow::anyhow!("results hook: {e}"))?;
-
-        let timers: Timers = std::rc::Rc::new(std::cell::RefCell::new(TimerState::default()));
-        gosub_domjs::install(&ctx, doc.clone(), &timers)?;
-        drain_jobs(&ctx);
-
-        for script in &scripts {
-            let (label, code) = match script {
-                Script::External(src) if is_harness_script(src) => continue,
-                Script::External(src) => {
-                    let path = resolve(wpt_root, test_dir, src);
-                    let code = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-                    (src.clone(), code)
-                }
-                Script::Inline(code) => ("<inline>".to_string(), code.clone()),
-            };
-            if let Err(e) = eval_classic(&ctx, code.as_bytes()).catch(&ctx) {
-                // One line by default. A corpus run trips hundreds of these - mostly a Web API
-                // the engine has not got yet - and a stack under every one buries the results
-                // they are meant to annotate. `-v` keeps the full trace for investigating one,
-                // and `--shortlist` wants none of it: that run is a listing, not a diagnosis.
-                let text = e.to_string();
-                if mode.is_verbose() {
-                    eprintln!("  script {label} threw: {text}");
-                } else if !mode.is_quiet() {
-                    eprintln!("  script {label} threw: {}", text.lines().next().unwrap_or("").trim());
-                }
-            }
-            drain_jobs(&ctx);
-        }
-
-        ctx.eval::<(), _>("done()")
-            .catch(&ctx)
-            .map_err(|e| anyhow::anyhow!("done(): {e}"))?;
-        drain_jobs(&ctx);
-
-        // Async tests finish from a timer callback, so keep pumping until the harness
-        // reports or nothing is left to fire.
-        for _ in 0..TIMER_BUDGET {
-            if ctx.eval::<bool, _>("__wpt_results !== null").unwrap_or(false) {
-                break;
-            }
-            if !timers::run_next(&ctx, &timers)? {
-                break;
-            }
-        }
-
-        // An async test whose event never arrives would otherwise hang forever: the shell
-        // environment has no default timeout, so nothing marks it. Once the queue is dry the
-        // driver plays the part of the timeout the browser would have applied.
-        if !ctx.eval::<bool, _>("__wpt_results !== null").unwrap_or(false) {
-            ctx.eval::<(), _>("timeout()")
-                .catch(&ctx)
-                .map_err(|e| anyhow::anyhow!("timeout(): {e}"))?;
-            drain_jobs(&ctx);
-        }
-
-        let json: Option<String> = ctx
-            .eval::<Option<String>, _>("__wpt_results === null ? null : JSON.stringify(__wpt_results)")
-            .catch(&ctx)
-            .map_err(|e| anyhow::anyhow!("reading results: {e}"))?;
-
-        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
-    })?;
-
+    let results = run_js::<gosub_js_v8::V8>(doc, &harness, &scripts, mode, STEP_TIME)?;
     let Some(results) = results else {
         bail!("the harness never reported: no completion callback ran");
     };
 
     let key = expectation_key(wpt_root, test_path);
+    let passes = passing_by_name(&results.tests);
     if mode.is_record() {
         println!("FILE {key}");
         if results.status != 0 {
             println!("HARNESS {key}");
         }
-        for test in &results.tests {
-            if test.status == 0 {
-                println!("PASS {key} :: {}", escape(&test.name));
+        let mut written = std::collections::HashSet::new();
+        for (name, passed) in &passes {
+            if *passed && written.insert(name) {
+                println!("PASS {key} :: {name}");
             }
         }
         return Ok(Outcome {
@@ -504,15 +689,15 @@ fn run_test(wpt_root: &Path, test_path: &Path, expect: &Expectations, mode: Repo
     // Which of this suite's records the run actually saw. What is left over at the end is a
     // subtest the baseline expects to pass that the suite no longer reports at all.
     let mut unseen: std::collections::HashSet<&str> = recorded_here.iter().map(String::as_str).collect();
-    for test in &results.tests {
-        let escaped = escape(&test.name);
-        let recorded = recorded_here.contains(&escaped);
+    for (test, (escaped, passes_now)) in results.tests.iter().zip(&passes) {
+        let recorded = recorded_here.contains(escaped);
         unseen.remove(escaped.as_str());
         let detail = || match test.message.as_deref().unwrap_or("") {
+            "" if test.status == 0 => " - another subtest of that name fails".to_string(),
             "" => String::new(),
             message => format!(" - {message}"),
         };
-        match (test.status == 0, recorded) {
+        match (*passes_now, recorded) {
             (true, true) => passed += 1,
             (true, false) => {
                 unexpected_pass += 1;
@@ -537,7 +722,7 @@ fn run_test(wpt_root: &Path, test_path: &Path, expect: &Expectations, mode: Repo
                 }
             }
         }
-        if mode.is_verbose() && test.status == 0 && !(expect.loaded && recorded) {
+        if mode.is_verbose() && *passes_now && !(expect.loaded && recorded) {
             println!("  PASS {}", test.name);
         }
     }
@@ -626,15 +811,23 @@ thread_local! {
     static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Route panic messages into `LAST_PANIC` instead of stderr.
+/// Route panic messages into `LAST_PANIC`, and one line of each to stderr: a panic in a binding
+/// cannot unwind out of V8's callback to the runner that reads `LAST_PANIC`, the process aborts,
+/// and the line on stderr is all that is left of it.
 fn capture_panics() {
     std::panic::set_hook(Box::new(|info| {
+        use std::io::Write as _;
         let payload = info
             .payload()
             .downcast_ref::<&str>()
             .map(|message| (*message).to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "panicked".to_string());
+        let at = info
+            .location()
+            .map(|at| format!(" at {}:{}", at.file(), at.line()))
+            .unwrap_or_default();
+        let _ = writeln!(std::io::stderr(), "panicked{at}: {payload}");
         let detail = match info.location() {
             Some(at) => format!("{payload} (at {}:{})", at.file(), at.line()),
             None => payload,
@@ -747,7 +940,9 @@ fn run_or_expect_error(wpt_root: &Path, path: &Path, expect: &Expectations, mode
     // A panic in engine code must not take the rest of the corpus with it: one bad property
     // definition would otherwise end a 309-suite run at whichever file reached it first, and
     // the report would silently describe only the part before the crash. The runtime is built
-    // inside `run_test` and dropped as the panic unwinds, so the next suite starts clean.
+    // inside `run_test` and dropped as the panic unwinds, so the next suite starts clean. A
+    // panic inside a binding does not unwind past V8's callback but aborts the process, so it
+    // gives no CRASH record: the run ends there.
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_test(wpt_root, path, expect, mode)));
     let outcome = match caught {
         Ok(outcome) => outcome,
@@ -833,7 +1028,7 @@ fn read_test_list(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
 ///
 /// wpt keeps four kinds of file in one tree and only one of them means anything here: the
 /// reference halves of reftests, the `conformance-checkers/` fixtures and the manual tests
-/// all parse fine, report zero subtests, and cost a QuickJS context each. Selecting on the
+/// all parse fine, report zero subtests, and cost a realm each. Selecting on the
 /// harness script rather than on the path is what makes `gosub-wpt <root> css/css-values` a
 /// run of 270 suites rather than of 518 files.
 fn discover(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
@@ -1032,9 +1227,8 @@ fn main() -> ExitCode {
         env!("CARGO_PKG_VERSION")
     );
 
-    capture_panics();
-
     let args = Args::parse();
+    capture_panics();
     // Record wins over shortlist: it is the mode that writes a file, and getting a shortlist
     // into a committed baseline would be worse than ignoring a flag.
     let mode = match (args.write_expectations, args.shortlist, args.verbose) {
@@ -1134,5 +1328,252 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gosub_js_v8::V8;
+
+    /// What the driver needs of testharness.js: `test`, `done`, `timeout` and the completion
+    /// callbacks. `done` reports with harness status 0, `timeout` with 2.
+    const HARNESS: &str = "
+        var tests_run = [], callbacks = [];
+        function setup() {}
+        function add_completion_callback(f) { callbacks.push(f) }
+        function test(f, name) {
+            var t = { name: name, status: 0, message: null };
+            try { f() } catch (e) { t.status = 1; t.message = String(e) }
+            tests_run.push(t);
+        }
+        function report(status) { callbacks.forEach(function (f) { f(tests_run, { status: status, message: null }) }) }
+        function done() { report(0) }
+        function timeout() { report(2) }
+    ";
+
+    fn run(scripts: &[&str]) -> HarnessResults {
+        let doc = parse_document("<!DOCTYPE html><p id=p>text</p>").unwrap();
+        let scripts: Vec<(String, String)> = scripts
+            .iter()
+            .map(|code| ("<inline>".to_string(), code.to_string()))
+            .collect();
+        run_js::<V8>(doc, HARNESS, &scripts, Reporting::Quiet, STEP_TIME)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_suite_runs_on_the_document_and_reports() {
+        let results = run(&[
+            "test(function () { if (document.getElementById('p').textContent !== 'text') throw 'no' }, 'document')",
+            "throw new Error('a script that throws')",
+            "test(function () { if (window !== self) throw 'no' }, 'after a throw')",
+        ]);
+        assert_eq!(results.status, 0);
+        let names: Vec<(&str, u32)> = results.tests.iter().map(|t| (t.name.as_str(), t.status)).collect();
+        assert_eq!(names, [("document", 0), ("after a throw", 0)]);
+    }
+
+    #[test]
+    fn a_name_passes_only_when_every_subtest_of_that_name_does() {
+        let results = run(&[
+            "test(function () {}, 'twice'); test(function () { throw 'no' }, 'twice')",
+            "test(function () {}, 'once'); test(function () {}, 'both'); test(function () {}, 'both')",
+            "done()",
+        ]);
+        assert_eq!(
+            passing_by_name(&results.tests),
+            [
+                ("twice".to_string(), false),
+                ("twice".to_string(), false),
+                ("once".to_string(), true),
+                ("both".to_string(), true),
+                ("both".to_string(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_suite_that_does_not_finish_is_timed_out() {
+        // As an async test whose event never comes: `done` does not report.
+        let results = run(&["done = function () {}", "test(function () {}, 'ran')"]);
+        assert_eq!(results.status, 2);
+        assert_eq!(results.tests.len(), 1);
+    }
+
+    #[test]
+    fn a_script_past_its_time_is_ended_and_the_suite_goes_on() {
+        let doc = parse_document("<!DOCTYPE html>").unwrap();
+        let scripts: Vec<(String, String)> = [
+            "test(function () {}, 'before')",
+            "while (true) {}",
+            "test(function () {}, 'after')",
+        ]
+        .iter()
+        .map(|code| ("<inline>".to_string(), code.to_string()))
+        .collect();
+        let limit = std::time::Duration::from_millis(200);
+        let results = run_js::<V8>(doc, HARNESS, &scripts, Reporting::Quiet, limit)
+            .unwrap()
+            .unwrap();
+        // `done` reported, but the suite did not finish: it is timed out, not clean.
+        assert_eq!(results.status, 2);
+        let names: Vec<&str> = results.tests.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["before", "after"]);
+    }
+
+    #[test]
+    fn a_suite_whose_jobs_are_ended_is_timed_out() {
+        let doc = parse_document("<!DOCTYPE html>").unwrap();
+        let scripts: Vec<(String, String)> = [
+            "test(function () {}, 'passes')",
+            "(function spin() { Promise.resolve().then(spin) })()",
+        ]
+        .iter()
+        .map(|code| ("<inline>".to_string(), code.to_string()))
+        .collect();
+        let limit = std::time::Duration::from_millis(200);
+        let results = run_js::<V8>(doc, HARNESS, &scripts, Reporting::Quiet, limit)
+            .unwrap()
+            .unwrap();
+        assert_eq!(results.status, 2);
+        let names: Vec<(&str, u32)> = results.tests.iter().map(|t| (t.name.as_str(), t.status)).collect();
+        assert_eq!(names, [("passes", 0)]);
+    }
+
+    #[test]
+    fn only_a_step_the_driver_ended_lets_the_suite_go_on() {
+        let mut realm = realm();
+        let limit = std::time::Duration::from_millis(200);
+        assert!(step_ended::<V8>(&mut realm, Ended::Requested, "script", Reporting::Quiet, limit).is_ok());
+        let heap = step_ended::<V8>(&mut realm, Ended::OutOfMemory, "script", Reporting::Quiet, limit);
+        assert_eq!(heap.unwrap_err().to_string(), "script: script reached the heap limit");
+    }
+
+    #[test]
+    fn a_step_past_its_time_is_ended_and_the_next_one_runs() {
+        let mut realm = realm();
+        let limit = std::time::Duration::from_millis(200);
+        // testharness's fake_set_timeout, waiting for something that never happens.
+        let queued = timed::<V8, _>(&mut realm, limit, |s| {
+            evaluate::<V8>(s, "(function spin() { Promise.resolve().then(spin) })()", "spin").is_ok()
+        });
+        assert!(queued);
+        assert!(run_jobs::<V8>(&mut realm, Reporting::Quiet, limit).unwrap());
+        let next = timed::<V8, _>(&mut realm, limit, |s| {
+            let value = evaluate::<V8>(s, "6 * 7", "next").unwrap();
+            s.number_value(value)
+        });
+        assert_eq!(next, Some(42.0));
+        // The dropped jobs do not come back.
+        assert!(!run_jobs::<V8>(&mut realm, Reporting::Quiet, limit).unwrap());
+    }
+
+    #[test]
+    fn a_step_that_returned_keeps_its_jobs_when_the_watchdog_fires_late() {
+        let mut realm = realm();
+        let limit = std::time::Duration::from_millis(50);
+        // The script is done; the watchdog fires before the step is over.
+        timed::<V8, _>(&mut realm, limit, |s| {
+            evaluate::<V8>(
+                s,
+                "Promise.resolve().then(function () { globalThis.ran = true })",
+                "queue",
+            )
+            .unwrap();
+            std::thread::sleep(limit * 4);
+        });
+        assert!(!run_jobs::<V8>(&mut realm, Reporting::Quiet, limit).unwrap());
+        let ran = timed::<V8, _>(&mut realm, limit, |s| {
+            let value = evaluate::<V8>(s, "globalThis.ran === true", "ran").unwrap();
+            s.to_boolean(value)
+        });
+        assert!(ran);
+    }
+
+    #[test]
+    fn console_log_does_not_abort_when_stderr_is_closed() {
+        const CHILD: &str = "GOSUB_WPT_TEST_CLOSED_STDERR";
+        if std::env::var_os(CHILD).is_some() {
+            let mut realm = realm();
+            // Long enough for the parent to close the pipe.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            timed::<V8, _>(&mut realm, STEP_TIME, |s| {
+                install_js_console::<V8>(s, false).unwrap();
+                evaluate::<V8>(s, "console.log('to nobody')", "log").map(|_| ())
+            })
+            .unwrap();
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::console_log_does_not_abort_when_stderr_is_closed",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        let status = child.wait().unwrap();
+        assert!(status.success(), "the run ended with {status}");
+    }
+
+    #[test]
+    fn a_binding_panic_on_v8_leaves_its_message_on_stderr() {
+        const CHILD: &str = "GOSUB_WPT_TEST_BINDING_PANIC";
+        struct Panicking;
+        impl Printer for Panicking {
+            fn print(&mut self, _: LogLevel, _: &[&dyn std::fmt::Display], _: &[&str]) {
+                panic!("a binding gave up");
+            }
+            fn clear(&mut self) {}
+            fn end_group(&mut self) {}
+        }
+        if std::env::var_os(CHILD).is_some() {
+            capture_panics();
+            let mut realm = realm();
+            timed::<V8, _>(&mut realm, STEP_TIME, |s| {
+                let global = s.global();
+                let console = s
+                    .new_namespace::<ConsoleObject>(ConsoleObject::new(Box::new(Panicking)))
+                    .unwrap();
+                let flags = PropertyFlags {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                };
+                s.define(global, "console", console.into(), flags).unwrap();
+                let _ = evaluate::<V8>(s, "console.log('x')", "log");
+            });
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::a_binding_panic_on_v8_leaves_its_message_on_stderr",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        // V8 does not let the panic unwind: the run aborts.
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("panicked at") && stderr.contains("a binding gave up"),
+            "stderr: {stderr}"
+        );
+    }
+
+    fn realm() -> <V8 as Runtime>::Realm {
+        V8::init(&ProcessOptions {
+            jitless: true,
+            ..Default::default()
+        });
+        <V8 as Runtime>::Realm::new(&RealmOptions::default()).unwrap()
     }
 }

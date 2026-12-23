@@ -32,8 +32,10 @@ zone, sandboxed child processes for parsing and rendering, and an event bus. You
 | `gosub_renderer_dynamic` | Picks one of the render backends at runtime |
 | `gosub_svg` | SVG rendering |
 | `gosub_fontmanager` | Font system - text shaping and measurement |
-| `gosub_jsapi` | Browser Web API implementations (console, fetch, DOM, ...) |
-| `gosub_v8` | V8 JavaScript engine bindings |
+| `gosub_js_api` | Browser Web API implementations (console, fetch, DOM, ...) |
+| `gosub_js_v8` | V8 JavaScript engine bindings |
+| `gosub_js_host` | The page script host, generic over the JavaScript engine |
+| `gosub_js_dom` | The DOM bindings: `document`, nodes, elements and events for page scripts |
 | `gosub_config` | Configuration store |
 | `gosub_sandbox` | OS-level sandboxing: syscall filters, namespaces, child-process spawning |
 | `gosub_ipc` | Transport between the engine and its child processes |
@@ -62,9 +64,10 @@ The engine is under active development. What works today:
 **[`docs/status.md`](docs/status.md) is the detailed version of this list** - per component,
 what works and what does not, with the numbers.
 
-Not there yet: scripting is not wired into the engine. The V8 and web-API crates exist and
-build, but no page runs JavaScript - see [docs/javascript.md](docs/javascript.md). WPT drives
-the DOM through a separate test-only QuickJS binding (`gosub_domjs`).
+Scripting is partly there: with the cargo feature `js` a page's scripts run in V8 while it is
+parsed, with `document` and a few window APIs, but there is no event loop yet (timers never
+fire, no events after the load) - see [docs/javascript.md](docs/javascript.md). WPT drives
+the DOM through the same V8 bindings (`gosub_js_dom`).
 
 
 ## Gosub Beacon

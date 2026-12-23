@@ -80,10 +80,10 @@ fn a_face_that_lands_after_the_frame_that_wanted_it_is_registered_on_landing() {
     assert!(registered.lock().is_empty(), "not in yet");
     assert!(!ctx.poll_deferred_fonts(), "nothing landed");
 
-    ctx.deferred_fonts.land_for_test();
+    ctx.page_mut().deferred_fonts.land_for_test();
     assert!(ctx.poll_deferred_fonts(), "the landing wakes the frame loop");
     assert_eq!(*registered.lock(), ["Wide"]);
-    assert!(!ctx.damage.is_none(), "and the page is to be laid out again");
+    assert!(!ctx.page().damage.is_none(), "and the page is to be laid out again");
     assert!(!ctx.poll_deferred_fonts(), "once");
 }
 
@@ -93,11 +93,53 @@ fn a_face_that_lands_after_the_frame_that_wanted_it_is_registered_on_landing() {
 fn a_face_that_lands_while_it_does_not_apply_waits() {
     let (mut ctx, registered) = page_at(500, false);
     ctx.rebuild_pipeline_cache_if_needed();
-    ctx.deferred_fonts.land_for_test();
+    ctx.page_mut().deferred_fonts.land_for_test();
     assert!(!ctx.poll_deferred_fonts(), "nothing to lay out again for");
     assert!(registered.lock().is_empty());
 
     ctx.set_viewport(viewport(900));
     ctx.rebuild_pipeline_cache_if_needed();
+    assert_eq!(*registered.lock(), ["Wide"]);
+}
+
+/// `a_face_that_lands_after_the_frame_that_wanted_it_is_registered_on_landing` with the document
+/// half on its thread: the landing is taken here, the face registered there, and the reply asks
+/// for the frame.
+#[tokio::test(flavor = "current_thread")]
+async fn a_face_landing_for_the_document_half_on_its_thread_comes_back_with_the_reply() {
+    use crate::engine::context::tests::{ask, script_thread, settle};
+    let (mut ctx, registered) = page_at(900, false);
+    ctx.rebuild_pipeline_cache_if_needed();
+    ctx.move_page_to_thread(script_thread()).unwrap();
+    assert!(!ctx.poll_deferred_fonts(), "nothing landed");
+    assert!(!ctx.page_replies_due(), "nothing posted");
+
+    ask(&mut ctx, |page| page.deferred_fonts.land_for_test()).await;
+    assert!(!ctx.poll_deferred_fonts(), "the answer comes with the reply");
+    settle(&mut ctx).await;
+    assert!(ctx.take_page_notes().dirty, "the landing wakes the frame loop");
+    assert_eq!(*registered.lock(), ["Wide"]);
+    assert!(ctx.page_needs_render(), "and the page is to be laid out again");
+    assert!(!ctx.poll_deferred_fonts(), "once");
+    assert!(!ctx.page_replies_due());
+}
+
+/// A face landing for the document half on its thread while a render is owed already: the reply
+/// still wakes the frame loop, though the page needed a render before it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_face_landing_on_the_thread_while_a_render_is_owed_wakes_the_frame_loop() {
+    use crate::engine::context::tests::{ask, script_thread, settle};
+    let (mut ctx, registered) = page_at(900, false);
+    ctx.rebuild_pipeline_cache_if_needed();
+    ctx.move_page_to_thread(script_thread()).unwrap();
+    ask(&mut ctx, |page| page.damage.rebuild()).await;
+    assert!(ctx.page_needs_render());
+    ctx.take_page_notes();
+
+    ask(&mut ctx, |page| page.deferred_fonts.land_for_test()).await;
+    assert!(!ctx.take_page_notes().dirty, "nothing new yet");
+    assert!(!ctx.poll_deferred_fonts(), "the answer comes with the reply");
+    settle(&mut ctx).await;
+    assert!(ctx.take_page_notes().dirty, "the landing wakes the frame loop");
     assert_eq!(*registered.lock(), ["Wide"]);
 }

@@ -538,16 +538,8 @@ fn sets_property(name: &str, property: &str) -> bool {
         })
 }
 
-fn unquote(s: &str) -> String {
-    let b = s.as_bytes();
-    if b.len() >= 2 && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'')) {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
-}
-
-/// `None` only for `none`/`normal`, which suppress the box entirely.
+/// The text a keyword in `content` stands for. `None` only for `none`/`normal`, which suppress
+/// the box entirely. A quoted string is its own text and does not come here.
 fn content_token_to_string(s: &str) -> Option<String> {
     match s {
         "none" | "normal" => None,
@@ -555,7 +547,7 @@ fn content_token_to_string(s: &str) -> Option<String> {
         "open-quote" => Some("\u{201C}".to_string()),
         "close-quote" => Some("\u{201D}".to_string()),
         "no-open-quote" | "no-close-quote" => Some(String::new()),
-        _ => Some(unquote(s)),
+        _ => Some(s.to_string()),
     }
 }
 
@@ -584,13 +576,16 @@ fn resolve_content_function<S: CssSystem>(name: &str, args: &[S::Value], counter
             .iter()
             .map(|&value| list_marker::counter_text(&style, value))
             .collect();
-        parts.join(text(1).unwrap_or(""))
+        parts.join(args.get(1).and_then(|arg| arg.as_quoted_string()).unwrap_or(""))
     } else {
         String::new()
     }
 }
 
 fn content_value_to_string<S: CssSystem>(v: &S::Value, counters: CounterValues) -> Option<String> {
+    if let Some(text) = v.as_quoted_string() {
+        return Some(text.to_string());
+    }
     if let Some(s) = v.as_string() {
         return content_token_to_string(s);
     }
@@ -611,7 +606,10 @@ fn content_value_to_string<S: CssSystem>(v: &S::Value, counters: CounterValues) 
 
 /// `None` => generate no box (`content: none | normal`); `Some("")` => an empty box.
 fn resolve_content<S: CssSystem>(p: &S::Property, counters: CounterValues) -> Option<String> {
-    // A single string/keyword token.
+    // A single string or keyword.
+    if let Some(text) = p.as_quoted_string() {
+        return Some(text.to_string());
+    }
     if let Some(s) = p.as_string() {
         return content_token_to_string(s);
     }
@@ -637,7 +635,7 @@ fn resolve_content<S: CssSystem>(p: &S::Property, counters: CounterValues) -> Op
 fn content_generates_box<S: CssSystem>(p: &S::Property) -> bool {
     match p.as_string() {
         Some(token) => content_token_to_string(token).is_some(),
-        None => p.as_list().is_some() || p.as_function().is_some(),
+        None => p.as_quoted_string().is_some() || p.as_list().is_some() || p.as_function().is_some(),
     }
 }
 
@@ -812,6 +810,80 @@ fn assign_to_slots<C: HasDocument>(doc: &C::Document, host: NodeId, shadow_root:
     }
 }
 
+/// The nodes whose computed style was dropped since it was last asked: what may paint
+/// differently now, so what a reader that keeps a fact per node (whether it is visible, say) has
+/// to read again. `all` when the whole cache went, or the list grew past what is cheaper than
+/// reading everything again.
+#[derive(Debug, Default)]
+pub struct Restyled {
+    pub all: bool,
+    pub nodes: Vec<NodeId>,
+}
+
+impl Restyled {
+    /// Past this many, reading every node again is no dearer than looking each one up.
+    const MAX_NODES: usize = 4096;
+
+    fn note(&mut self, id: NodeId) {
+        if self.all {
+            return;
+        }
+        if self.nodes.len() == Self::MAX_NODES {
+            self.everything();
+        } else {
+            self.nodes.push(id);
+        }
+    }
+
+    fn everything(&mut self) {
+        self.all = true;
+        self.nodes = Vec::new();
+    }
+}
+
+/// The typed style per node, and which ones were dropped since [`GosubDocumentAdapter::take_restyled`].
+#[derive(Default)]
+struct ComputedCache {
+    styles: HashMap<NodeId, Arc<ComputedStyle>>,
+    restyled: Restyled,
+}
+
+impl ComputedCache {
+    fn get(&self, id: &NodeId) -> Option<&Arc<ComputedStyle>> {
+        self.styles.get(id)
+    }
+
+    fn contains_key(&self, id: &NodeId) -> bool {
+        self.styles.contains_key(id)
+    }
+
+    fn insert(&mut self, id: NodeId, style: Arc<ComputedStyle>) {
+        self.styles.insert(id, style);
+    }
+
+    fn remove(&mut self, id: &NodeId) {
+        if self.styles.remove(id).is_some() {
+            self.restyled.note(*id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.styles.clear();
+        self.restyled.everything();
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&NodeId) -> bool) {
+        let restyled = &mut self.restyled;
+        self.styles.retain(|id, _| {
+            let kept = keep(id);
+            if !kept {
+                restyled.note(*id);
+            }
+            kept
+        });
+    }
+}
+
 pub struct GosubDocumentAdapter<C>
 where
     C: HasDocument,
@@ -826,7 +898,7 @@ where
     /// The typed style each node resolved to, built from `style_cache` and the parent's struct.
     /// This is what the pipeline reads; the map behind it stays for the cascade's own questions
     /// (custom-property scope, which origin won a declaration) and for `getComputedStyle`.
-    computed_cache: Mutex<HashMap<NodeId, Arc<ComputedStyle>>>,
+    computed_cache: Mutex<ComputedCache>,
     /// Materialized `::before` / `::after` / `::marker` pseudo-boxes, keyed by owner and kind.
     /// `None` means "no generated box". Populated lazily.
     #[allow(clippy::type_complexity)]
@@ -860,6 +932,11 @@ where
     C::Document: Send + Sync,
     <C::CssSystem as CssSystem>::PropertyMap: Send + Sync,
 {
+    /// The nodes whose computed style was dropped since the last call (see [`Restyled`]).
+    pub fn take_restyled(&self) -> Restyled {
+        std::mem::take(&mut self.computed_cache.lock().restyled)
+    }
+
     fn parent_uncached(&self, id: NodeId) -> Option<NodeId> {
         // Synthetic anonymous boxes: parent is the members' real parent when it provides the
         // right context, else the next synthetic wrapper up - located by finding the enclosing
@@ -956,7 +1033,7 @@ where
             doc,
             interaction: Mutex::default(),
             style_cache: Mutex::new(HashMap::new()),
-            computed_cache: Mutex::new(HashMap::new()),
+            computed_cache: Mutex::default(),
             pseudo_cache: Mutex::new(HashMap::new()),
             pseudo_style_cache: Mutex::new(HashMap::new()),
             counters: Mutex::new(None),
@@ -1040,22 +1117,33 @@ where
     /// css-lists/counter-order-display-contents). Unlike [`Self::push_flattened`] it builds no
     /// pseudo-box.
     fn push_counted(&self, node: NodeId, out: &mut Vec<Item>) {
-        if self.doc.node_type(node) != GosubNodeType::ElementNode {
-            return;
-        }
-        if !self.is_spliced_away(node) {
-            out.push(Item::Element(node));
-            return;
-        }
-        let contents = self.is_spliced_contents(node);
-        if contents {
-            out.push(Item::Pseudo(node, PseudoKind::Before));
-        }
-        for &child in self.element_tree_children(node) {
-            self.push_counted(child, out);
-        }
-        if contents {
-            out.push(Item::Pseudo(node, PseudoKind::After));
+        // A stack, not recursion: a script can nest `display: contents` elements deeper than the
+        // thread's stack allows. `None` stands for a node to expand, `Some` for an item whose
+        // turn has come.
+        let mut work = vec![(node, None)];
+        while let Some((node, item)) = work.pop() {
+            if let Some(item) = item {
+                out.push(item);
+                continue;
+            }
+            if self.doc.node_type(node) != GosubNodeType::ElementNode {
+                continue;
+            }
+            if !self.is_spliced_away(node) {
+                out.push(Item::Element(node));
+                continue;
+            }
+            let contents = self.is_spliced_contents(node);
+            if contents {
+                out.push(Item::Pseudo(node, PseudoKind::Before));
+                work.push((node, Some(Item::Pseudo(node, PseudoKind::After))));
+            }
+            work.extend(
+                self.element_tree_children(node)
+                    .iter()
+                    .rev()
+                    .map(|&child| (child, None)),
+            );
         }
     }
 
@@ -1132,37 +1220,56 @@ where
     /// Appends `node` to `out`, or - when it is a slot that generates no box, or a
     /// `display: contents` element - whatever stands in its place.
     ///
-    /// The expansion recurses because what a slot projects can be another slot: a `<slot>` in
+    /// The expansion goes on through what a slot projects, which can be another slot: a `<slot>` in
     /// the light DOM of a nested host is a slottable of the inner tree *and* a slot of the
     /// outer one, so content flows through both. It always terminates - projection steps move
     /// strictly outwards through the host nesting, fallback steps strictly down the tree.
     fn push_flattened(&self, node: NodeId, out: &mut Vec<NodeId>) {
-        if self.is_spliced_contents(node) {
-            // Its children were flattened already, so a `contents` among them is spliced too.
-            out.extend(self.box_children(node));
-            return;
+        // A stack, not recursion: a script can nest `display: contents` elements and slots
+        // deeper than the thread's stack allows. `None` stands for a node to expand, `Some` for
+        // a box whose turn has come.
+        let mut work = vec![(node, None)];
+        while let Some((node, boxed)) = work.pop() {
+            if let Some(boxed) = boxed {
+                out.push(boxed);
+                continue;
+            }
+            if self.is_spliced_contents(node) {
+                // Its box children, as `box_children` has them, a `contents` among them spliced
+                // in turn. It is no slot, so `flat_children` would take its children as they are.
+                for kind in [PseudoKind::Marker, PseudoKind::Before] {
+                    if self.pseudo_box(node, kind).is_some() {
+                        out.push(encode_pseudo(node, kind.element_role()));
+                    }
+                }
+                if self.pseudo_box(node, PseudoKind::After).is_some() {
+                    work.push((node, Some(encode_pseudo(node, ROLE_AFTER_ELEM))));
+                }
+                let source = self.doc.shadow_root(node).unwrap_or(node);
+                work.extend(self.doc.children(source).iter().rev().map(|&child| (child, None)));
+                continue;
+            }
+            if !self.is_slot(node) || self.slot_generates_a_box(node) {
+                out.push(node);
+                continue;
+            }
+            work.extend(self.slot_content(node).iter().rev().map(|&n| (n, None)));
         }
-        if !self.is_slot(node) || self.slot_generates_a_box(node) {
-            out.push(node);
-            return;
-        }
-        self.push_slot_content(node, out);
     }
 
     /// Appends what a slot projects: the nodes assigned to it, or - when nothing was assigned -
     /// its own children, which are the slot's fallback content.
     fn push_slot_content(&self, slot: NodeId, out: &mut Vec<NodeId>) {
+        for &n in self.slot_content(slot) {
+            self.push_flattened(n, out);
+        }
+    }
+
+    /// What a slot projects, before any of it is flattened.
+    fn slot_content(&self, slot: NodeId) -> &[NodeId] {
         match self.slots.assigned.get(&slot) {
-            Some(assigned) if !assigned.is_empty() => {
-                for &n in assigned {
-                    self.push_flattened(n, out);
-                }
-            }
-            _ => {
-                for &n in self.doc.children(slot) {
-                    self.push_flattened(n, out);
-                }
-            }
+            Some(assigned) if !assigned.is_empty() => assigned,
+            _ => self.doc.children(slot),
         }
     }
 
@@ -2165,6 +2272,8 @@ where
             // A shadow root generates no box of its own; the flattened traversal yields its
             // children in the host's place, so this is only a belt-and-braces answer.
             GosubNodeType::ShadowRootNode => PipelineNodeKind::Comment,
+            // Template contents, never in the rendered tree.
+            GosubNodeType::DocumentFragmentNode => PipelineNodeKind::Comment,
         }
     }
 
@@ -2275,9 +2384,7 @@ where
         // An anonymous box inherits from its box parent, which is not its DOM parent and can be
         // another element after the change (one that became `display: contents`), so none of
         // their styles is kept. They are few and have nothing of their own to compute.
-        self.computed_cache
-            .lock()
-            .retain(|id, _| !is_anon_box_id(u64::from(*id)));
+        self.computed_cache.lock().retain(|id| !is_anon_box_id(u64::from(*id)));
         self.box_children_cache.lock().clear();
         self.white_space_cache.lock().clear();
     }
@@ -2450,7 +2557,66 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{sets_property, split_declarations};
+    use super::{sets_property, split_declarations, ComputedCache, Restyled};
+    use gosub_interface::style::ComputedStyle;
+    use gosub_shared::node::NodeId;
+    use std::sync::Arc;
+
+    fn node(id: u64) -> NodeId {
+        NodeId::from(id)
+    }
+
+    fn cache_of(ids: impl IntoIterator<Item = u64>) -> ComputedCache {
+        let mut cache = ComputedCache::default();
+        let style = Arc::new(ComputedStyle::initial());
+        for id in ids {
+            cache.insert(node(id), Arc::clone(&style));
+        }
+        cache
+    }
+
+    #[test]
+    fn the_computed_cache_notes_what_it_drops() {
+        let mut cache = cache_of([1, 2, 3]);
+        // Inserting and asking drop nothing.
+        assert!(cache.get(&node(1)).is_some());
+        assert!(!cache.restyled.all && cache.restyled.nodes.is_empty());
+
+        // A node that was not cached was not painted from the cache: nothing to note.
+        cache.remove(&node(9));
+        assert!(cache.restyled.nodes.is_empty());
+        cache.remove(&node(2));
+        assert_eq!(cache.restyled.nodes, [node(2)]);
+        assert!(!cache.contains_key(&node(2)));
+
+        cache.retain(|id| *id != node(3));
+        assert_eq!(cache.restyled.nodes, [node(2), node(3)]);
+        assert!(cache.contains_key(&node(1)));
+
+        // Taking it leaves nothing noted.
+        let taken = std::mem::take(&mut cache.restyled);
+        assert_eq!(taken.nodes.len(), 2);
+        assert!(!cache.restyled.all && cache.restyled.nodes.is_empty());
+
+        cache.clear();
+        assert!(cache.restyled.all && cache.restyled.nodes.is_empty());
+        assert!(!cache.contains_key(&node(1)));
+    }
+
+    #[test]
+    fn restyled_gives_up_on_the_list_past_its_cap() {
+        let mut restyled = Restyled::default();
+        for id in 0..Restyled::MAX_NODES as u64 {
+            restyled.note(node(id));
+        }
+        assert!(!restyled.all);
+        assert_eq!(restyled.nodes.len(), Restyled::MAX_NODES);
+        restyled.note(NodeId::from(1_000_000u64));
+        assert!(restyled.all && restyled.nodes.is_empty());
+        // Once everything, more notes change nothing.
+        restyled.note(node(1));
+        assert!(restyled.all && restyled.nodes.is_empty());
+    }
 
     #[test]
     fn style_attribute_declarations() {

@@ -5496,6 +5496,786 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// The threads noted under `names` (`script::test_gate::note_thread`), once all are.
+    async fn noted_threads(names: &[&str]) -> Vec<crate::engine::script::test_gate::Noted> {
+        use crate::engine::script::test_gate;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let noted: Option<Vec<_>> = names.iter().map(|name| test_gate::thread_of(name)).collect();
+                if let Some(noted) = noted {
+                    return noted;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("not all of {names:?} were noted"))
+    }
+
+    /// A document parsed here is held after the parse by the thread that parsed it, and a
+    /// script sent to the page later runs there too: one thread, the document's script thread,
+    /// not the tab worker's. The next document gets a thread of its own.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_document_is_held_and_scripted_on_the_thread_that_parsed_it() {
+        use crate::events::TabCommand;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(
+            &tab,
+            &mut events,
+            "<script>console.log('thread:held-parse')</script><p>x</p>",
+        )
+        .await;
+        tab.send(TabCommand::ExecuteScript {
+            source: "console.log('thread:held-script')".into(),
+        })
+        .await
+        .expect("script");
+        tab.send(TabCommand::NoteThreadsForTest {
+            document: "held-document",
+            script: "held-tab-script",
+        })
+        .await
+        .expect("note");
+        let noted = noted_threads(&["held-parse", "held-script", "held-document", "held-tab-script"]).await;
+        assert!(noted.iter().all(|thread| thread == &noted[0]), "{noted:?}");
+        assert_eq!(noted[0].1.as_deref(), Some("gosub-script"));
+
+        load_html(
+            &tab,
+            &mut events,
+            "<script>console.log('thread:held-parse-next')</script>",
+        )
+        .await;
+        tab.send(TabCommand::NoteThreadsForTest {
+            document: "held-document-next",
+            script: "held-tab-script-next",
+        })
+        .await
+        .expect("note");
+        let next = noted_threads(&["held-parse-next", "held-document-next", "held-tab-script-next"]).await;
+        assert!(next.iter().all(|thread| thread == &next[0]), "{next:?}");
+        assert_ne!(next[0].0, noted[0].0, "a thread of its own");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A page whose parse runs no script lives on a thread of its own all the same, the tab's
+    /// script thread for it, and the next document on another. When the tab may run scripts
+    /// (a `js` build, JavaScript on in the zone), the first one sent to the page runs on that
+    /// thread too instead of starting one; otherwise it runs nowhere.
+    async fn document_without_scripts_threads(javascript_enabled: bool, prefix: &str) {
+        use crate::engine::script::test_gate;
+        use crate::events::TabCommand;
+
+        let name = |what: &str| -> &'static str { format!("{prefix}-{what}").leak() };
+        let (mut engine, mut events, tab) = script_tab(javascript_enabled).await;
+        load_html(&tab, &mut events, "<p>x</p>").await;
+        let script = name("script");
+        script_answer(&tab, &mut events, &format!("console.log('thread:{script}')")).await;
+        tab.send(TabCommand::NoteThreadsForTest {
+            document: name("document"),
+            script: name("tab-script"),
+        })
+        .await
+        .expect("note");
+        let noted = noted_threads(&[name("document"), name("tab-script")]).await;
+        assert_eq!(noted[0], noted[1]);
+        assert_eq!(noted[0].1.as_deref(), Some("gosub-script"));
+        if cfg!(feature = "js") && javascript_enabled {
+            assert_eq!(test_gate::thread_of(script).as_ref(), Some(&noted[0]));
+        } else {
+            assert_eq!(test_gate::thread_of(script), None);
+        }
+
+        load_html(&tab, &mut events, "<p>y</p>").await;
+        tab.send(TabCommand::NoteThreadsForTest {
+            document: name("document-next"),
+            script: name("tab-script-next"),
+        })
+        .await
+        .expect("note");
+        let next = noted_threads(&[name("document-next"), name("tab-script-next")]).await;
+        assert_eq!(next[0], next[1]);
+        assert_ne!(next[0].0, noted[0].0, "a thread of its own");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_document_without_scripts_keeps_its_thread_for_a_later_script() {
+        document_without_scripts_threads(true, "own").await;
+    }
+
+    #[tokio::test]
+    async fn a_document_in_a_zone_without_javascript_lives_on_its_own_thread() {
+        document_without_scripts_threads(false, "own-off").await;
+    }
+
+    /// The document of a page parsed here lives on its own thread once the page has loaded, and
+    /// a call into it that panics there ends the tab as a panic of the worker does: TabCrashed
+    /// with what it said, the tab's identity dropped, its handle closed.
+    #[tokio::test]
+    async fn a_document_thread_that_panics_crashes_the_tab() {
+        use crate::events::TabCommand;
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let tab_id = tab.tab_id;
+        load_html(&tab, &mut events, "<p>x</p>").await;
+
+        tab.send(TabCommand::CrashDocumentForTest)
+            .await
+            .expect("send crash command");
+
+        let error = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::TabCrashed {
+                        tab_id: crashed, error, ..
+                    }) if crashed == tab_id => return error,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for TabCrashed");
+        assert_eq!(error, "deliberate document crash on gosub-script");
+        assert!(engine.context.tab_identities.get(tab_id).is_none());
+        assert!(tab.send(TabCommand::Reload { ignore_cache: false }).await.is_err());
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A document thread that ends outside a call into the document (a script that panics
+    /// there), with nothing asked of it, ends the tab too.
+    #[tokio::test]
+    async fn a_document_thread_that_ends_with_nothing_asked_crashes_the_tab() {
+        use crate::events::TabCommand;
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let tab_id = tab.tab_id;
+        load_html(&tab, &mut events, "<p>x</p>").await;
+
+        tab.send(TabCommand::EndDocumentThreadForTest).await.expect("send");
+
+        let error = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::TabCrashed {
+                        tab_id: crashed, error, ..
+                    }) if crashed == tab_id => return error,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for TabCrashed");
+        assert_eq!(error, "the document thread ended");
+        assert!(tab.send(TabCommand::Reload { ignore_cache: false }).await.is_err());
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A scroll the frame drawn allows, past the end of the page a render already posted to the
+    /// busy document thread makes: the tab worker ends where the document half put the page,
+    /// so the offset it saves, and the next scroll it starts from, are the page's.
+    #[tokio::test]
+    async fn a_scroll_the_document_thread_clamps_moves_the_tab_worker_too() {
+        use crate::engine::script::test_gate;
+        use crate::events::TabCommand;
+        const HELD: &str = "clamped-scroll";
+        let _open = test_gate::OpenOnDrop(HELD);
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        let screen = |width| TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width,
+            height: 600,
+        };
+        tab.send(screen(300)).await.expect("viewport");
+        load_html(&tab, &mut events, &"word ".repeat(3000)).await;
+        assert!(redrawn(&mut events, tab.tab_id).await);
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+
+        // Wider, so shorter. The new screen goes to the thread behind a first hold and a second
+        // hold goes behind it: once the screen is answered the render it asks for is posted
+        // behind the second, and the scroll after the render, which the frame drawn at 300
+        // still has room for.
+        const RENDER: &str = "clamped-scroll-render";
+        let _render = test_gate::OpenOnDrop(RENDER);
+        hold_document_thread(&tab, HELD).await;
+        tab.send(screen(1600)).await.expect("viewport");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tab.send(TabCommand::HoldDocumentThreadForTest(RENDER))
+            .await
+            .expect("hold");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(HELD);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while test_gate::waiting(RENDER) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the document thread did not reach the second hold");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tab.send(TabCommand::SetScroll { x: 0, y: 1800 }).await.expect("scroll");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(RENDER);
+
+        // everything posted before this has run and been answered once the thread waits here
+        const DRAINED: &str = "clamped-scroll-drained";
+        let _drained = test_gate::OpenOnDrop(DRAINED);
+        hold_document_thread(&tab, DRAINED).await;
+        test_gate::open(DRAINED);
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+
+        // leaving the page saves where the tab worker has it
+        load_html(&tab, &mut events, "<p>next</p>").await;
+        let saved = tab
+            .history()
+            .entry(crate::tab::history::HistoryEntryId(0))
+            .map(|e| e.scroll)
+            .expect("the first entry");
+        assert!(saved.1 > 0 && saved.1 < 1800, "{saved:?}");
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A fragment navigation on a page whose document is on its thread scrolls to the target in
+    /// the frame the thread handed over.
+    #[tokio::test]
+    async fn a_fragment_navigation_scrolls_to_the_target_in_the_frame_of_the_document_thread() {
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        load_html(
+            &tab,
+            &mut events,
+            r#"<div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:3000px"></div>"#,
+        )
+        .await;
+        // laid out: a target is found in the layout
+        assert!(wait_for(&mut events, |ev| matches!(ev, EngineEvent::Redraw { .. })).await);
+
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        assert!(finished_url(&mut events).await.ends_with("#t"));
+        assert_eq!(current_scroll_becomes(&tab, (0, 1008)).await, (0, 1008));
+
+        // a page loaded with a fragment: scrolled once it is laid out
+        let tab = drawing_tab(&mut zone).await;
+        tab.send(crate::events::TabCommand::LoadHtml {
+            html: r#"<div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:3000px"></div>"#
+                .to_owned(),
+            base_url: "https://example.test/#t".into(),
+        })
+        .await
+        .expect("load");
+        assert!(finished_url(&mut events).await.ends_with("#t"));
+        assert_eq!(current_scroll_becomes(&tab, (0, 1008)).await, (0, 1008));
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A fragment navigation waiting for the busy document thread is made before a command of
+    /// the user's that comes after it reads the URL or history, as it was made before it with
+    /// the document here.
+    #[tokio::test]
+    async fn a_waiting_fragment_navigation_is_made_before_the_next_command() {
+        use crate::engine::script::test_gate;
+        use crate::events::TabCommand;
+        use crate::tab::history::HistoryEntryId;
+        let (port, _) = history_site().await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let page = format!("http://127.0.0.1:{port}/page");
+        let cases = [
+            (
+                "reload",
+                TabCommand::Reload { ignore_cache: false },
+                vec!["/page", "/page#t"],
+                1,
+            ),
+            (
+                "own-url",
+                TabCommand::Navigate { url: page.clone() },
+                vec!["/page", "/page#t", "/page"],
+                2,
+            ),
+            ("back", TabCommand::GoBack, vec!["/page", "/page#t"], 0),
+            (
+                "jump",
+                TabCommand::GoToHistoryEntry {
+                    entry: HistoryEntryId(0),
+                },
+                vec!["/page", "/page#t"],
+                0,
+            ),
+            (
+                "load-html",
+                TabCommand::LoadHtml {
+                    html: "<p>x</p>".to_owned(),
+                    base_url: format!("http://127.0.0.1:{port}/local"),
+                },
+                vec!["/page", "/page#t", "/local"],
+                2,
+            ),
+            (
+                "other-page",
+                TabCommand::Navigate {
+                    url: format!("http://127.0.0.1:{port}/next"),
+                },
+                vec!["/page", "/page#t", "/next"],
+                2,
+            ),
+        ];
+        for (name, command, want, current) in cases {
+            let gate: &'static str = format!("waiting-fragment-{name}").leak();
+            let _open = test_gate::OpenOnDrop(gate);
+            let tab = drawing_tab(&mut zone).await;
+            tab.send(TabCommand::LoadHtml {
+                html: r#"<div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:3000px"></div>"#
+                    .to_owned(),
+                base_url: page.clone(),
+            })
+            .await
+            .expect("load");
+            assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("/page"));
+            assert!(redrawn(&mut events, tab.tab_id).await);
+            hold_document_thread(&tab, gate).await;
+            tab.navigate(format!("{page}#t")).await.expect("navigate");
+            tab.send(command).await.expect("command");
+            assert!(
+                finished_url_of(&mut events, tab.tab_id).await.ends_with("/page#t"),
+                "{name}"
+            );
+            finished_url_of(&mut events, tab.tab_id).await;
+            test_gate::open(gate);
+            worker_caught_up(&tab, engine.subscribe_events()).await;
+            let history = tab.history().snapshot();
+            let paths: Vec<String> = history
+                .entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{}{}",
+                        e.url.path(),
+                        e.url.fragment().map(|f| format!("#{f}")).unwrap_or_default()
+                    )
+                })
+                .collect();
+            assert_eq!(paths, want, "{name}");
+            assert_eq!(history.current, Some(HistoryEntryId(current)), "{name}");
+            // made with its scroll: a command is not a scroll of the user's
+            assert_eq!(
+                tab.history().entry(HistoryEntryId(1)).map(|e| e.scroll),
+                Some((0, 1008)),
+                "{name}"
+            );
+        }
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Hold the tab's document thread at `gate` until the test opens it.
+    async fn hold_document_thread(tab: &crate::tab::TabHandle, gate: &'static str) {
+        use crate::engine::script::test_gate;
+        tab.send(crate::events::TabCommand::HoldDocumentThreadForTest(gate))
+            .await
+            .expect("hold");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while test_gate::waiting(gate) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the document thread did not reach the gate");
+    }
+
+    /// The scroll ends at `want` once the document thread has answered all that was asked of
+    /// it, and stays there.
+    async fn scroll_settles_at(tab: &crate::tab::TabHandle, want: (i32, i32), drained: &'static str) {
+        use crate::engine::script::test_gate;
+        // everything posted before this has run on the thread once it waits here
+        let _open = test_gate::OpenOnDrop(drained);
+        hold_document_thread(tab, drained).await;
+        test_gate::open(drained);
+        assert_eq!(current_scroll_becomes(tab, want).await, want);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(tab.history().current_entry().map(|e| e.scroll), Some(want));
+    }
+
+    /// Wait until the tab worker has handled the commands sent before this. `events` is a
+    /// receiver of its own, so no event the test waits for is taken here.
+    async fn worker_caught_up(tab: &crate::tab::TabHandle, mut events: broadcast::Receiver<EngineEvent>) {
+        let token = crate::events::HitTestToken(509);
+        tab.send(crate::events::TabCommand::QueryHitTest { x: 0.0, y: 0.0, token })
+            .await
+            .expect("hit test");
+        assert!(
+            wait_for(
+                &mut events,
+                |ev| matches!(ev, EngineEvent::HitTestResult { token: t, .. } if *t == token)
+            )
+            .await
+        );
+    }
+
+    async fn key(tab: &crate::tab::TabHandle, key: &str) {
+        tab.send(crate::events::TabCommand::KeyDown {
+            key: key.into(),
+            code: key.into(),
+            modifiers: crate::events::Modifiers::empty(),
+        })
+        .await
+        .expect("key");
+    }
+
+    /// With the document thread busy, a fragment navigation is made among what the thread
+    /// answers (a key's scroll, a wheel a textarea turns back, a link followed by the keyboard)
+    /// in the order they were asked for, as with the document here: its URL, history entry and
+    /// scroll alike; its target is found in the frame the thread handed over. A wheel's
+    /// animation does not hold it up. A scroll the user makes at the tab before then (a wheel
+    /// that moves the page, a set scroll) makes it at once without its scroll; back makes it at
+    /// once and then goes back.
+    #[tokio::test]
+    async fn a_fragment_navigation_with_the_document_thread_busy_lands_in_order() {
+        use crate::engine::script::test_gate;
+        use crate::events::TabCommand;
+        const PAGE: &str =
+            r#"<div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:3000px"></div>"#;
+        // the target 106 px lower
+        const WITH_TEXTAREA: &str = r#"<textarea style="display:block;width:300px;height:100px;margin:0">a</textarea><div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:3000px"></div>"#;
+        // the target 20 px lower, and a second one, `u`; Tab focuses the link
+        const WITH_LINK: &str = r##"<a href="#t" style="display:block;height:20px;margin:0">go</a><div style="height:1000px"></div><h2 id="t" style="margin:0;height:33px">x</h2><div style="height:1000px"></div><h2 id="u" style="margin:0;height:33px">y</h2><div style="height:3000px"></div>"##;
+        let wheel = TabCommand::MouseScroll {
+            delta_x: 0.0,
+            delta_y: 120.0,
+            precise: false,
+        };
+        let precise_wheel = TabCommand::MouseScroll {
+            delta_x: 0.0,
+            delta_y: 120.0,
+            precise: true,
+        };
+        let (port, _) = history_site().await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let mut tab_with = async |html: &str, events: &mut broadcast::Receiver<EngineEvent>| {
+            let tab = drawing_tab(&mut zone).await;
+            tab.send(TabCommand::LoadHtml {
+                html: html.to_owned(),
+                base_url: "https://example.test/".into(),
+            })
+            .await
+            .expect("load");
+            finished_url_of(events, tab.tab_id).await;
+            assert!(redrawn(events, tab.tab_id).await);
+            tab
+        };
+
+        // a wheel animating, then the fragment
+        const ANIMATING: &str = "busy-fragment-animating";
+        let _open = test_gate::OpenOnDrop(ANIMATING);
+        let tab = tab_with(PAGE, &mut events).await;
+        tab.send(wheel.clone()).await.expect("wheel");
+        hold_document_thread(&tab, ANIMATING).await;
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(ANIMATING);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1008), "busy-fragment-animating-drained").await;
+
+        // a key, then the fragment: the key's scroll comes first, and the address bar waits
+        const KEY: &str = "busy-fragment-key";
+        let _open = test_gate::OpenOnDrop(KEY);
+        let tab = tab_with(PAGE, &mut events).await;
+        hold_document_thread(&tab, KEY).await;
+        key(&tab, "PageDown").await;
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        assert_eq!(
+            tab.history().current_entry().map(|e| e.url.to_string()),
+            Some("https://example.test/".to_owned())
+        );
+        test_gate::open(KEY);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1008), "busy-fragment-key-drained").await;
+
+        // a wheel over a textarea that turns it back, then the fragment
+        const TURNED_BACK: &str = "busy-fragment-turned-back";
+        let _open = test_gate::OpenOnDrop(TURNED_BACK);
+        let tab = tab_with(WITH_TEXTAREA, &mut events).await;
+        tab.send(TabCommand::MouseMove { x: 50.0, y: 50.0 })
+            .await
+            .expect("move");
+        hold_document_thread(&tab, TURNED_BACK).await;
+        tab.send(wheel.clone()).await.expect("wheel");
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(TURNED_BACK);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1114), "busy-fragment-turned-back-drained").await;
+
+        // the fragment, then a wheel the page scrolls by at the command: the navigation is made
+        // then without its scroll (here the wheel would go on from the target, to 1128)
+        const WHEEL_AFTER: &str = "busy-fragment-wheel-after";
+        let _open = test_gate::OpenOnDrop(WHEEL_AFTER);
+        let tab = tab_with(PAGE, &mut events).await;
+        hold_document_thread(&tab, WHEEL_AFTER).await;
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        tab.send(wheel).await.expect("wheel");
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        test_gate::open(WHEEL_AFTER);
+        scroll_settles_at(&tab, (0, 120), "busy-fragment-wheel-after-drained").await;
+
+        // the same with a wheel that moves nothing (up at the top): not a scroll, the fragment
+        // waits and lands (here the wheel would go on from the target, to 888)
+        const STILL_WHEEL_AFTER: &str = "busy-fragment-still-wheel-after";
+        let _open = test_gate::OpenOnDrop(STILL_WHEEL_AFTER);
+        let tab = tab_with(PAGE, &mut events).await;
+        hold_document_thread(&tab, STILL_WHEEL_AFTER).await;
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        tab.send(TabCommand::MouseScroll {
+            delta_x: 0.0,
+            delta_y: -120.0,
+            precise: false,
+        })
+        .await
+        .expect("wheel");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(STILL_WHEEL_AFTER);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1008), "busy-fragment-still-wheel-after-drained").await;
+
+        // the same, then the shell sets the scroll: where the shell put it
+        const SET_AFTER: &str = "busy-fragment-set-after";
+        let _open = test_gate::OpenOnDrop(SET_AFTER);
+        let tab = tab_with(PAGE, &mut events).await;
+        hold_document_thread(&tab, SET_AFTER).await;
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        tab.send(TabCommand::SetScroll { x: 0, y: 300 })
+            .await
+            .expect("set scroll");
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        test_gate::open(SET_AFTER);
+        scroll_settles_at(&tab, (0, 300), "busy-fragment-set-after-drained").await;
+
+        // a key, the fragment, then one with no target: the first one's scroll stays
+        const MISS_AFTER: &str = "busy-fragment-miss-after";
+        let _open = test_gate::OpenOnDrop(MISS_AFTER);
+        let tab = tab_with(PAGE, &mut events).await;
+        hold_document_thread(&tab, MISS_AFTER).await;
+        key(&tab, "PageDown").await;
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        tab.navigate("https://example.test/#nope").await.expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(MISS_AFTER);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#nope"));
+        scroll_settles_at(&tab, (0, 1008), "busy-fragment-miss-after-drained").await;
+
+        // a wheel the textarea turns back (precise, so it does not animate), the fragment, then
+        // back before the fragment is made: it is made, back goes to the page's entry, the
+        // wheel's scroll comes after (here the wheel scrolled first and back restores it: 120
+        // all the same)
+        const BACK_WAITING: &str = "busy-fragment-back-waiting";
+        let _open = test_gate::OpenOnDrop(BACK_WAITING);
+        let tab = tab_with(WITH_TEXTAREA, &mut events).await;
+        tab.send(TabCommand::MouseMove { x: 50.0, y: 50.0 })
+            .await
+            .expect("move");
+        hold_document_thread(&tab, BACK_WAITING).await;
+        tab.send(precise_wheel.clone()).await.expect("wheel");
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        tab.go_back().await.expect("go back");
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        assert_eq!(finished_url_of(&mut events, tab.tab_id).await, "https://example.test/");
+        test_gate::open(BACK_WAITING);
+        scroll_settles_at(&tab, (0, 120), "busy-fragment-back-waiting-drained").await;
+
+        // the same, back once the fragment was made: the page's entry kept the wheel's scroll
+        const BACK_LANDED: &str = "busy-fragment-back-landed";
+        let _open = test_gate::OpenOnDrop(BACK_LANDED);
+        let tab = tab_with(WITH_TEXTAREA, &mut events).await;
+        tab.send(TabCommand::MouseMove { x: 50.0, y: 50.0 })
+            .await
+            .expect("move");
+        hold_document_thread(&tab, BACK_LANDED).await;
+        tab.send(precise_wheel).await.expect("wheel");
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(BACK_LANDED);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1114), "busy-fragment-back-landed-drained").await;
+        tab.go_back().await.expect("go back");
+        assert_eq!(finished_url_of(&mut events, tab.tab_id).await, "https://example.test/");
+        scroll_settles_at(&tab, (0, 120), "busy-fragment-back-landed-back").await;
+
+        // a key's scroll, then a fragment link the keyboard follows: the link lands
+        const KEY_THEN_LINK: &str = "busy-fragment-key-then-link";
+        let _open = test_gate::OpenOnDrop(KEY_THEN_LINK);
+        let tab = tab_with(WITH_LINK, &mut events).await;
+        key(&tab, "Tab").await;
+        hold_document_thread(&tab, KEY_THEN_LINK).await;
+        key(&tab, "PageDown").await;
+        key(&tab, "Enter").await;
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(KEY_THEN_LINK);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1028), "busy-fragment-key-then-link-drained").await;
+
+        // a fragment link the keyboard follows, then a key's scroll: it goes on from the target
+        const LINK_THEN_KEY: &str = "busy-fragment-link-then-key";
+        let _open = test_gate::OpenOnDrop(LINK_THEN_KEY);
+        let tab = tab_with(WITH_LINK, &mut events).await;
+        key(&tab, "Tab").await;
+        hold_document_thread(&tab, LINK_THEN_KEY).await;
+        key(&tab, "Enter").await;
+        key(&tab, "PageDown").await;
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(LINK_THEN_KEY);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1588), "busy-fragment-link-then-key-drained").await;
+
+        // a fragment link the keyboard follows, then a fragment navigation: one after the
+        // other, URL, entry and offset alike
+        const LINK_THEN_U: &str = "busy-fragment-link-then-u";
+        let _open = test_gate::OpenOnDrop(LINK_THEN_U);
+        let tab = tab_with(WITH_LINK, &mut events).await;
+        key(&tab, "Tab").await;
+        hold_document_thread(&tab, LINK_THEN_U).await;
+        key(&tab, "Enter").await;
+        tab.navigate("https://example.test/#u").await.expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(LINK_THEN_U);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#u"));
+        scroll_settles_at(&tab, (0, 2061), "busy-fragment-link-then-u-drained").await;
+        tab.go_back().await.expect("go back");
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1028), "busy-fragment-link-then-u-back").await;
+        tab.go_back().await.expect("go back");
+        assert_eq!(finished_url_of(&mut events, tab.tab_id).await, "https://example.test/");
+        scroll_settles_at(&tab, (0, 0), "busy-fragment-link-then-u-back-back").await;
+
+        // a link to another page the keyboard follows, then a fragment navigation of the page
+        // shown: made after the link, so it loads the page anew and the link's load is
+        // cancelled, as here
+        const LINK_THEN_FRAGMENT: &str = "busy-fragment-link-then-fragment";
+        let _open = test_gate::OpenOnDrop(LINK_THEN_FRAGMENT);
+        let tab = drawing_tab(&mut zone).await;
+        tab.send(TabCommand::LoadHtml {
+            html: format!(
+                r##"<a href="http://127.0.0.1:{port}/slow" style="display:block;height:20px;margin:0">go</a><div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:3000px"></div>"##
+            ),
+            base_url: format!("http://127.0.0.1:{port}/page"),
+        })
+        .await
+        .expect("load");
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("/page"));
+        assert!(redrawn(&mut events, tab.tab_id).await);
+        key(&tab, "Tab").await;
+        hold_document_thread(&tab, LINK_THEN_FRAGMENT).await;
+        key(&tab, "Enter").await;
+        tab.navigate(format!("http://127.0.0.1:{port}/page#t"))
+            .await
+            .expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(LINK_THEN_FRAGMENT);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("/page#t"));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(
+            tab.history().current_entry().map(|e| e.url.path().to_owned()),
+            Some("/page".to_owned())
+        );
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Input goes where the document is: to its thread, after the script running there.
+    /// A link the keyboard follows while a script is held is followed once the script ends.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn input_waits_for_the_script_running_on_the_document_thread() {
+        use crate::engine::script::test_gate;
+        use crate::events::{Modifiers, NavigationEvent, TabCommand};
+
+        const GATE: &str = "input-waits-for-the-script-running-on-the-document-thread";
+        let _release = test_gate::OpenOnDrop(GATE);
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(600_000))
+            .expect("setting");
+        load_html(&tab, &mut events, r#"<a href="https://example.test/next">next</a>"#).await;
+        tab.send(TabCommand::ExecuteScript {
+            source: format!("console.log('gate:{GATE}')"),
+        })
+        .await
+        .expect("script");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while test_gate::waiting(GATE) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the script did not start");
+
+        for key in ["Tab", "Enter"] {
+            tab.send(TabCommand::KeyDown {
+                key: key.into(),
+                code: key.into(),
+                modifiers: Modifiers::empty(),
+            })
+            .await
+            .expect("key");
+        }
+        let started = |ev: &EngineEvent| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Started { url, .. },
+                    ..
+                } if url.path() == "/next"
+            )
+        };
+        let early = tokio::time::timeout(Duration::from_millis(500), wait_for(&mut events, started)).await;
+        assert!(early.is_err(), "followed while the script ran");
+
+        test_gate::open(GATE);
+        assert!(wait_for(&mut events, started).await, "followed once it ended");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// An embedder that sets a process setting to its default value has still
     /// chosen it: on a platform where the default is turned off, that choice is
     /// what keeps it on.
@@ -5556,6 +6336,196 @@ mod tests {
 
         // The dead tab's handle fails cleanly rather than hanging.
         assert!(tab.send(TabCommand::Reload { ignore_cache: false }).await.is_err());
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Pointer input on a page parsed here goes to the document half as events and comes back
+    /// as effects: a click focuses a checkbox, a move over a link shows the pointer cursor and
+    /// a click on it follows it.
+    #[tokio::test]
+    async fn pointer_focus_and_link_activation() {
+        use crate::events::{MouseButton, NavigationEvent, TabCommand};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = "<html><title>t</title><body style=\"margin:0\">\
+                        <a href=\"/target\" style=\"display:block;width:200px;height:40px\">go</a>\
+                        <input type=\"checkbox\" style=\"display:block;width:40px;height:40px;margin:0\">\
+                        </body></html>";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut engine = engine_with_max_zones(1);
+        let mut event_rx = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.send(TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+        })
+        .await
+        .expect("viewport");
+        tab.navigate(format!("http://127.0.0.1:{port}/"))
+            .await
+            .expect("navigate");
+        assert!(
+            wait_for(&mut event_rx, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            ))
+            .await
+        );
+        tab.send(TabCommand::ResumeDrawing { fps: 60 }).await.expect("drawing");
+
+        // The link shows once the page is laid out: move over it until the hover says so.
+        let hovered = tokio::time::timeout(Duration::from_secs(10), async {
+            for step in 0u8.. {
+                // a point that moves, so each move is tested again
+                let x = 20.0 + f32::from(step % 2);
+                tab.send(TabCommand::MouseMove { x, y: 20.0 }).await.expect("move");
+                let shown = tokio::time::timeout(Duration::from_millis(100), async {
+                    loop {
+                        match event_rx.recv().await {
+                            Ok(EngineEvent::CursorChanged {
+                                cursor: crate::engine::events::CursorShape::Pointer,
+                                ..
+                            }) => return true,
+                            Ok(_) => continue,
+                            Err(_) => return false,
+                        }
+                    }
+                })
+                .await;
+                if shown == Ok(true) {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(hovered.is_ok(), "the link never showed the pointer cursor");
+
+        // A click on the checkbox focuses it.
+        tab.send(TabCommand::MouseMove { x: 20.0, y: 60.0 })
+            .await
+            .expect("move");
+        tab.send(TabCommand::MouseDown {
+            x: 20.0,
+            y: 60.0,
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("press");
+        assert!(
+            wait_for(&mut event_rx, |ev| matches!(
+                ev,
+                EngineEvent::FocusChanged {
+                    focused: true,
+                    editable: false,
+                    ..
+                }
+            ))
+            .await,
+            "the click did not focus the checkbox"
+        );
+
+        // A click on the link follows it.
+        tab.send(TabCommand::MouseMove { x: 20.0, y: 20.0 })
+            .await
+            .expect("move");
+        tab.send(TabCommand::MouseDown {
+            x: 20.0,
+            y: 20.0,
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("press");
+        // with scripts the link is followed at the click, after the release
+        tab.send(TabCommand::MouseUp {
+            x: 20.0,
+            y: 20.0,
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("release");
+        assert!(
+            wait_for(&mut event_rx, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Started { url, .. },
+                    ..
+                } if url.path() == "/target"
+            ))
+            .await,
+            "the click did not follow the link"
+        );
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A picker for a control of a page parsed here is asked for at the control's full border
+    /// box, also where the control runs past the viewport: the shell places its window by it.
+    #[tokio::test]
+    async fn a_picker_is_asked_for_at_the_whole_control() {
+        use crate::events::{MouseButton, TabCommand};
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        load_html(
+            &tab,
+            &mut events,
+            r#"<body style="margin:0"><input type="date" style="position:absolute;left:790px;top:10px;width:100px;height:30px;margin:0;padding:0;border:0;box-sizing:border-box"></body>"#,
+        )
+        .await;
+        assert!(
+            wait_for(
+                &mut events,
+                |ev| matches!(ev, EngineEvent::Redraw { tab_id } if *tab_id == tab.tab_id)
+            )
+            .await
+        );
+        tab.send(TabCommand::MouseDown {
+            x: 795.0,
+            y: 20.0,
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("press");
+        let bounds = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(EngineEvent::PickerRequested {
+                    x, y, width, height, ..
+                }) = events.recv().await
+                {
+                    return (x, y, width, height);
+                }
+            }
+        })
+        .await
+        .expect("no picker was asked for");
+        assert_eq!(bounds, (790.0, 10.0, 100.0, 30.0));
 
         engine.close_zone(zone).await;
         engine.shutdown().await.expect("shutdown");
@@ -6942,52 +7912,6 @@ mod tests {
         }
     }
 
-    /// A backend that renders one scene into a GPU texture, as Vello does on a desktop, without
-    /// a GPU: it keeps the size of each surface it made and the scale each render was asked for.
-    struct SceneBackend {
-        inner: NullBackend,
-        surfaces: Arc<parking_lot::Mutex<Vec<(u32, u32)>>>,
-        scales: Arc<parking_lot::Mutex<Vec<Option<f64>>>>,
-    }
-
-    impl gosub_render_pipeline::render::backend::RenderBackend for SceneBackend {
-        fn name(&self) -> &'static str {
-            "scene"
-        }
-        fn create_surface(
-            &self,
-            size: gosub_render_pipeline::render::backend::SurfaceSize,
-            present: gosub_render_pipeline::render::backend::PresentMode,
-        ) -> anyhow::Result<Box<dyn gosub_render_pipeline::render::backend::ErasedSurface + Send>> {
-            self.surfaces.lock().push((size.width, size.height));
-            self.inner.create_surface(size, present)
-        }
-        fn render(
-            &self,
-            ctx: &mut dyn gosub_render_pipeline::render::render_context::RenderContext,
-            surface: &mut dyn gosub_render_pipeline::render::backend::ErasedSurface,
-        ) -> anyhow::Result<()> {
-            self.scales.lock().push(ctx.raster_scale());
-            self.inner.render(ctx, surface)
-        }
-        fn snapshot(
-            &self,
-            surface: &mut dyn gosub_render_pipeline::render::backend::ErasedSurface,
-            max_dim: u32,
-        ) -> anyhow::Result<gosub_render_pipeline::render::backend::RgbaImage> {
-            self.inner.snapshot(surface, max_dim)
-        }
-        fn external_handle(
-            &self,
-            surface: &mut dyn gosub_render_pipeline::render::backend::ErasedSurface,
-        ) -> anyhow::Result<gosub_render_pipeline::render::backend::ExternalHandle> {
-            self.inner.external_handle(surface)
-        }
-        fn renders_to_gpu_texture(&self) -> bool {
-            true
-        }
-    }
-
     /// A tab shown at 150% renders its scene at 1.5: a texture of 1.5 times the viewport, and a
     /// scene drawn at that scale, not at the display's whole ratio.
     #[tokio::test]
@@ -7059,6 +7983,52 @@ mod tests {
             surfaces.lock(),
             scales.lock()
         );
+    }
+
+    /// A backend that renders one scene into a GPU texture, as Vello does on a desktop, without
+    /// a GPU: it keeps the size of each surface it made and the scale each render was asked for.
+    struct SceneBackend {
+        inner: NullBackend,
+        surfaces: Arc<parking_lot::Mutex<Vec<(u32, u32)>>>,
+        scales: Arc<parking_lot::Mutex<Vec<Option<f64>>>>,
+    }
+
+    impl gosub_render_pipeline::render::backend::RenderBackend for SceneBackend {
+        fn name(&self) -> &'static str {
+            "scene"
+        }
+        fn create_surface(
+            &self,
+            size: gosub_render_pipeline::render::backend::SurfaceSize,
+            present: gosub_render_pipeline::render::backend::PresentMode,
+        ) -> anyhow::Result<Box<dyn gosub_render_pipeline::render::backend::ErasedSurface + Send>> {
+            self.surfaces.lock().push((size.width, size.height));
+            self.inner.create_surface(size, present)
+        }
+        fn render(
+            &self,
+            ctx: &mut dyn gosub_render_pipeline::render::render_context::RenderContext,
+            surface: &mut dyn gosub_render_pipeline::render::backend::ErasedSurface,
+        ) -> anyhow::Result<()> {
+            self.scales.lock().push(ctx.raster_scale());
+            self.inner.render(ctx, surface)
+        }
+        fn snapshot(
+            &self,
+            surface: &mut dyn gosub_render_pipeline::render::backend::ErasedSurface,
+            max_dim: u32,
+        ) -> anyhow::Result<gosub_render_pipeline::render::backend::RgbaImage> {
+            self.inner.snapshot(surface, max_dim)
+        }
+        fn external_handle(
+            &self,
+            surface: &mut dyn gosub_render_pipeline::render::backend::ErasedSurface,
+        ) -> anyhow::Result<gosub_render_pipeline::render::backend::ExternalHandle> {
+            self.inner.external_handle(surface)
+        }
+        fn renders_to_gpu_texture(&self) -> bool {
+            true
+        }
     }
 
     /// A pinch on a phone zooms about the fingers: the tab reports the visual viewport that
@@ -7751,6 +8721,36 @@ mod tests {
         })
         .await
         .expect("no navigation finished")
+    }
+
+    /// [`finished_url`] of `tab`'s navigations only: a test that opens a tab per case shares one
+    /// event stream with the tabs of the cases before it.
+    async fn finished_url_of(events: &mut broadcast::Receiver<EngineEvent>, tab: crate::tab::TabId) -> String {
+        use crate::events::NavigationEvent;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(EngineEvent::Navigation {
+                    tab_id,
+                    event: NavigationEvent::Finished { url, .. },
+                }) = events.recv().await
+                {
+                    if tab_id == tab {
+                        return url.to_string();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("no navigation finished")
+    }
+
+    /// Wait for a frame of `tab` to be drawn.
+    async fn redrawn(events: &mut broadcast::Receiver<EngineEvent>, tab: crate::tab::TabId) -> bool {
+        wait_for(
+            events,
+            |ev| matches!(ev, EngineEvent::Redraw { tab_id } if *tab_id == tab),
+        )
+        .await
     }
 
     /// Poll `tab.history()` until the current entry's scroll is `want`.
@@ -9681,6 +10681,11 @@ mod tests {
             script_value(script_answer(&tab, &mut events, "undefined").await),
             json!(null)
         );
+        // JSON has no BigInt: its decimal text, exact
+        assert_eq!(
+            script_value(script_answer(&tab, &mut events, "2n ** 100n").await),
+            json!("1267650600228229401496703205376")
+        );
 
         engine.shutdown().await.expect("shutdown");
     }
@@ -9736,6 +10741,11 @@ mod tests {
         let hoard = "(function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()";
         let (message, ..) = script_error(script_answer(&tab, &mut events, hoard).await);
         assert_eq!(message, "script reached the heap limit");
+        // what the page's scripts kept stays in the heap, so none of them runs again
+        let (message, ..) = script_error(script_answer(&tab, &mut events, "1 + 1").await);
+        assert_eq!(message, "the page's scripts were ended: they reached the heap limit");
+        // the next page has scripts again
+        load_html(&tab, &mut events, "<html><body><p>next</p></body></html>").await;
         assert_eq!(
             script_value(script_answer(&tab, &mut events, "1 + 1").await),
             serde_json::json!(2.0)
@@ -9919,13 +10929,625 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// The URL of the tab's current history entry once it ends with `suffix`, or the last one
+    /// seen.
+    #[cfg(feature = "js")]
+    async fn entry_url_becomes(tab: &crate::tab::TabHandle, suffix: &str) -> String {
+        let mut seen = String::new();
+        for _ in 0..400 {
+            seen = tab
+                .history()
+                .current_entry()
+                .map(|e| e.url.to_string())
+                .unwrap_or_default();
+            if seen.ends_with(suffix) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        seen
+    }
+
+    /// `history.pushState` makes entries of the same document, also from the parse: the tab's
+    /// address follows them, and back (the user's or `history.back()`) moves between them
+    /// without a load, the page hearing `popstate` with each entry's state.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn push_state_entries_are_traversed_in_the_document() {
+        use crate::events::TabCommand;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(
+            &tab,
+            &mut events,
+            "<html><body><script>
+                window.log = [];
+                addEventListener('popstate', e => log.push(location.search + ' ' + JSON.stringify(e.state)));
+                history.pushState({ step: 1 }, '', '?step=1');
+            </script></body></html>",
+        )
+        .await;
+        assert_eq!(entry_url_becomes(&tab, "?step=1").await, "https://example.test/?step=1");
+        let answer = script_answer(&tab, &mut events, "history.pushState({ step: 2 }, '', '?step=2'); 1").await;
+        assert_eq!(script_value(answer), serde_json::json!(1.0));
+        assert_eq!(entry_url_becomes(&tab, "?step=2").await, "https://example.test/?step=2");
+        assert_eq!(tab.history().len(), 3);
+        assert_eq!(
+            tab.url().map(String::from).as_deref(),
+            Some("https://example.test/?step=2")
+        );
+
+        tab.send(TabCommand::GoBack).await.expect("back");
+        assert_eq!(entry_url_becomes(&tab, "?step=1").await, "https://example.test/?step=1");
+        let answer = script_answer(&tab, &mut events, "history.back(); 1").await;
+        assert_eq!(script_value(answer), serde_json::json!(1.0));
+        assert_eq!(entry_url_becomes(&tab, "test/").await, "https://example.test/");
+
+        // the same realm heard both: the document was not loaded again
+        let answer = script_answer(&tab, &mut events, "log.join(' | ')").await;
+        assert_eq!(script_value(answer), serde_json::json!("?step=1 {\"step\":1} |  null"));
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Back to entries an earlier document gave a state, taken in the shown document by their
+    /// URL, gives `null`: the key was made by the other document's realm.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_state_of_an_earlier_document_is_not_given_to_the_shown_one() {
+        use crate::events::TabCommand;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(
+            &tab,
+            &mut events,
+            "<script>history.replaceState({ who: 'first' }, '')</script>",
+        )
+        .await;
+        tab.navigate("https://example.test/#a").await.expect("navigate");
+        assert!(finished_url(&mut events).await.ends_with("#a"));
+        tab.send(TabCommand::LoadHtml {
+            html: "<script>
+                window.log = [];
+                addEventListener('popstate', e => log.push(location.hash + ' ' + JSON.stringify(e.state)));
+                history.replaceState({ who: 'second' }, '');
+            </script>"
+                .to_owned(),
+            base_url: "https://example.test/#a".into(),
+        })
+        .await
+        .expect("load");
+        assert!(finished_url(&mut events).await.ends_with("#a"));
+
+        // the load made its own entry at #a: back twice to the first document's
+        tab.send(TabCommand::GoBack).await.expect("back");
+        tab.send(TabCommand::GoBack).await.expect("back");
+        assert_eq!(entry_url_becomes(&tab, "test/").await, "https://example.test/");
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "log.join(' | ') + ' / ' + JSON.stringify(history.state)",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!("#a null |  null / null"));
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// `location.replace` to a fragment replaces the current entry: the realm stays at it, so
+    /// a push after it counts the entries before.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_replaced_fragment_keeps_the_realm_at_its_entry() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(&tab, &mut events, "<p>page</p>").await;
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "history.pushState({ a: 1 }, '', '?1'); location.replace('#x'); history.length",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!(2.0));
+        assert_eq!(entry_url_becomes(&tab, "#x").await, "https://example.test/?1#x");
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "history.pushState({ b: 2 }, '', '?2'); history.length",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!(3.0));
+        assert_eq!(entry_url_becomes(&tab, "?2").await, "https://example.test/?2");
+        assert_eq!(tab.history().len(), 3);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A document's scripts make at most 50 entries in the tab's history: a push past them
+    /// drops the oldest, so a page that pushes in a loop cannot grow the history and back
+    /// still goes to the entry before.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn pushes_past_the_cap_drop_the_oldest_entry() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(&tab, &mut events, "<html><body></body></html>").await;
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "for (let i = 1; i <= 500; i++) history.pushState(null, '', '?' + i); 1",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!(1.0));
+        assert_eq!(entry_url_becomes(&tab, "?500").await, "https://example.test/?500");
+        // the last 50 pushes; the page's own entry and ?1 to ?450 were dropped on the way
+        assert_eq!(tab.history().len(), 50);
+        let answer = script_answer(&tab, &mut events, "history.length").await;
+        assert_eq!(script_value(answer), serde_json::json!(50.0));
+        tab.send(crate::events::TabCommand::GoBack).await.expect("back");
+        assert_eq!(entry_url_becomes(&tab, "?499").await, "https://example.test/?499");
+        let first = tab.history().snapshot().entries[0].url.to_string();
+        assert_eq!(first, "https://example.test/?451");
+
+        // a push after going back drops the entry forward of it, as below the cap
+        let answer = script_answer(&tab, &mut events, "history.pushState(null, '', '?c'); history.length").await;
+        assert_eq!(script_value(answer), serde_json::json!(50.0));
+        assert_eq!(entry_url_becomes(&tab, "?c").await, "https://example.test/?c");
+        assert!(tab.history().snapshot().forward.is_empty());
+
+        // location.hash keeps to the same cap
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "for (let i = 1; i <= 100; i++) location.hash = 'h' + i; history.length",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!(50.0));
+        assert_eq!(entry_url_becomes(&tab, "#h100").await, "https://example.test/?c#h100");
+        let reachable = tab.history().snapshot();
+        let mut back = 0;
+        let mut entry = reachable.current;
+        while let Some(parent) = entry.and_then(|id| reachable.entries[id.0].parent) {
+            back += 1;
+            entry = Some(parent);
+        }
+        assert_eq!(back, 49);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// `location.hash` makes an entry of the document: the page hears `hashchange`, its
+    /// `history.length` counts the entry, and back returns to the entry before without a load.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn location_hash_makes_an_entry_and_fires_hashchange() {
+        use crate::events::TabCommand;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(
+            &tab,
+            &mut events,
+            "<script>
+                window.log = [];
+                addEventListener('hashchange', e => log.push(e.newURL.split('#')[1] + ' ' + history.length));
+            </script>",
+        )
+        .await;
+        let answer = script_answer(&tab, &mut events, "location.hash = 'a'; history.length").await;
+        assert_eq!(script_value(answer), serde_json::json!(2.0));
+        assert_eq!(entry_url_becomes(&tab, "#a").await, "https://example.test/#a");
+        assert_eq!(tab.history().len(), 2);
+
+        tab.send(TabCommand::GoBack).await.expect("back");
+        assert_eq!(entry_url_becomes(&tab, "test/").await, "https://example.test/");
+        let answer = script_answer(&tab, &mut events, "log.join() + ' / ' + history.length + location.hash").await;
+        assert_eq!(script_value(answer), serde_json::json!("a 2,undefined 2 / 2"));
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The URL of the next navigation the tab starts.
+    #[cfg(feature = "js")]
+    async fn started_url(events: &mut tokio::sync::broadcast::Receiver<EngineEvent>) -> String {
+        use crate::events::NavigationEvent;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(EngineEvent::Navigation {
+                    event: NavigationEvent::Started { url, .. },
+                    ..
+                }) = events.recv().await
+                {
+                    return url.to_string();
+                }
+            }
+        })
+        .await
+        .expect("no navigation started")
+    }
+
+    /// `location.href` set to another document navigates the tab; a script may take
+    /// the tab where a link may, so not from the web to a file, `data:` or an internal page.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn location_href_navigates_the_tab() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(
+            &tab,
+            &mut events,
+            "<p>first</p><a id=a href='file:///etc/hostname'>a</a>",
+        )
+        .await;
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "setTimeout(() => { location.href = 'file:///etc/hostname'; location.replace('data:text/html,x'); \
+             location.assign('about:blank'); document.getElementById('a').click(); \
+             location.href = '?next'; }, 50); 1",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!(1.0));
+        // the first navigation the tab starts; the timer's comes after the answer, which
+        // `script_answer` waits for
+        assert_eq!(started_url(&mut events).await, "https://example.test/?next");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A link a script clicks sends the `Referer` the link asks for, as a pointer click on it
+    /// does: none for `rel="noreferrer"`, the document's otherwise.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_link_a_script_clicks_keeps_its_referrer_policy() {
+        use std::collections::HashMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+        let captured = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split(' ').nth(1).unwrap_or("").to_string();
+                let link = match path.as_str() {
+                    "/private" => Some(r#"<a id=a rel="nofollow noreferrer" href="/private-next">a</a>"#),
+                    "/plain" => Some(r#"<a id=a href="/plain-next">a</a>"#),
+                    _ => None,
+                };
+                let body = match link {
+                    Some(link) => {
+                        format!("{link}<script>setTimeout(() => document.getElementById('a').click(), 0)</script>")
+                    }
+                    None => {
+                        captured.lock().entry(path).or_insert(request);
+                        String::new()
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let (mut engine, _events, tab) = script_tab(true).await;
+        let referer = |path: &'static str| {
+            let seen = seen.clone();
+            async move {
+                for _ in 0..200 {
+                    if let Some(request) = seen.lock().get(path) {
+                        use cow_utils::CowUtils;
+                        return request
+                            .cow_to_ascii_lowercase()
+                            .lines()
+                            .find_map(|line| line.strip_prefix("referer: ").map(str::to_string));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("{path} was never requested");
+            }
+        };
+        tab.navigate(format!("http://127.0.0.1:{port}/plain"))
+            .await
+            .expect("navigation");
+        assert_eq!(
+            referer("/plain-next").await,
+            Some(format!("http://127.0.0.1:{port}/plain"))
+        );
+        tab.navigate(format!("http://127.0.0.1:{port}/private"))
+            .await
+            .expect("navigation");
+        assert_eq!(referer("/private-next").await, None);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The page's images are fetched for their `load` and `error` events: the parser's at
+    /// `DOMContentLoaded`, one a script makes when it gets its `src`.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn an_image_fires_load_or_error_once_it_came() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut png = Vec::new();
+        image::RgbaImage::new(7, 5)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split(' ').nth(1).unwrap_or("").to_string();
+                let (status, kind, body): (&str, &str, Vec<u8>) = match path.as_str() {
+                    "/page" => (
+                        "200 OK",
+                        "text/html",
+                        b"<script>var seen = []</script>\
+                          <img src=/pic.png onload=\"seen.push('pic ' + this.naturalWidth + 'x' + this.naturalHeight)\">\
+                          <img src=/gone.png onerror=\"seen.push('gone')\">\
+                          <img src=/soft.png onload=\"seen.push('soft load')\" onerror=\"seen.push('soft')\">\
+                          <script>const late = new Image(); late.onload = () => seen.push('late'); \
+                          late.src = '/pic.png?late'</script>"
+                            .to_vec(),
+                    ),
+                    p if p.starts_with("/pic.png") => ("200 OK", "image/png", png.clone()),
+                    // a page that is no image, with an inline svg in it
+                    "/soft.png" => (
+                        "200 OK",
+                        "text/html",
+                        b"<!DOCTYPE html><p>not found</p><svg width='3' height='3'></svg>".to_vec(),
+                    ),
+                    _ => ("404 Not Found", "text/plain", b"no".to_vec()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        tab.navigate(format!("http://127.0.0.1:{port}/page"))
+            .await
+            .expect("navigation");
+        // a script sent before the page is committed runs on the one it replaces
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: crate::events::NavigationEvent::Finished { .. },
+                        ..
+                    }) => break,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the page did not load");
+        let mut seen = serde_json::Value::Null;
+        for _ in 0..100 {
+            seen = script_value(
+                script_answer(
+                    &tab,
+                    &mut events,
+                    "typeof seen === 'undefined' ? '' : seen.slice().sort().join()",
+                )
+                .await,
+            );
+            if seen == serde_json::json!("gone,late,pic 7x5,soft") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(seen, serde_json::json!("gone,late,pic 7x5,soft"));
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The fetch that tells an image's listeners whether it came goes under the image's own
+    /// referrer policy, as the fetch layout shows it from does.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn an_images_load_fetch_keeps_its_referrer_policy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut png = Vec::new();
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode");
+        let referers = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen = std::sync::Arc::clone(&referers);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split(' ').nth(1).unwrap_or("").to_string();
+                let (kind, body): (&str, Vec<u8>) = if path.starts_with("/pic.png") {
+                    let referer = request
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("Referer: ")
+                                .or_else(|| line.strip_prefix("referer: "))
+                        })
+                        .unwrap_or("none")
+                        .to_owned();
+                    seen.lock().push(referer);
+                    ("image/png", png.clone())
+                } else {
+                    (
+                        "text/html",
+                        b"<meta name=referrer content=unsafe-url>\
+                          <img src=/pic.png referrerpolicy=no-referrer onload=\"window.came = true\">"
+                            .to_vec(),
+                    )
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        tab.navigate(format!("http://127.0.0.1:{port}/page?secret"))
+            .await
+            .expect("navigation");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: crate::events::NavigationEvent::Finished { .. },
+                        ..
+                    }) => break,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the page did not load");
+        let mut came = serde_json::Value::Null;
+        for _ in 0..100 {
+            came = script_value(script_answer(&tab, &mut events, "window.came === true").await);
+            if came == serde_json::json!(true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(came, serde_json::json!(true));
+        let referers = referers.lock().clone();
+        assert!(!referers.is_empty());
+        assert!(referers.iter().all(|referer| referer == "none"), "{referers:?}");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A script of a file page may take the tab to another file.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_file_page_navigates_to_another_file() {
+        use crate::events::TabCommand;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        tab.send(TabCommand::LoadHtml {
+            html: "<p>file</p>".to_owned(),
+            base_url: "file:///pages/page.html".into(),
+        })
+        .await
+        .expect("load");
+        assert_eq!(finished_url(&mut events).await, "file:///pages/page.html");
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "setTimeout(() => location.href = 'other.html', 50); 1",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!(1.0));
+        assert_eq!(started_url(&mut events).await, "file:///pages/other.html");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A submit button a script clicks submits its form: the tab starts the request the user's
+    /// click would make, from the form's controls.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_submit_button_clicked_by_a_script_submits_the_form() {
+        use crate::events::{NavigationEvent, TabCommand};
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        tab.send(TabCommand::LoadHtml {
+            html: "<form action='sent.html'><input name=q value=x><button id=b>go</button></form>".to_owned(),
+            base_url: "file:///pages/page.html".into(),
+        })
+        .await
+        .expect("load");
+        assert_eq!(finished_url(&mut events).await, "file:///pages/page.html");
+        let answer = script_answer(&tab, &mut events, "document.getElementById('b').click(); 1").await;
+        assert_eq!(script_value(answer), serde_json::json!(1.0));
+        let url = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(EngineEvent::Navigation {
+                    event: NavigationEvent::Started { url, .. },
+                    ..
+                }) = events.recv().await
+                {
+                    return url;
+                }
+            }
+        })
+        .await
+        .expect("no navigation started");
+        assert_eq!(url.to_string(), "file:///pages/sent.html?q=x");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A `file:` document may push entries that change its query and fragment: the tab makes
+    /// them as the realm does, though the two URLs are not of one origin.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_file_document_pushes_an_entry_with_another_query() {
+        use crate::events::TabCommand;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        tab.send(TabCommand::LoadHtml {
+            html: "<html><body></body></html>".to_owned(),
+            base_url: "file:///pages/page.html".into(),
+        })
+        .await
+        .expect("load");
+        assert_eq!(finished_url(&mut events).await, "file:///pages/page.html");
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "history.pushState(null, '', '?x=1#y'); location.href",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!("file:///pages/page.html?x=1#y"));
+        assert_eq!(entry_url_becomes(&tab, "?x=1#y").await, "file:///pages/page.html?x=1#y");
+        assert_eq!(tab.history().len(), 2);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// Loads `html` and returns what its scripts wrote to the console, then the errors they
     /// ended with, each in the order they came.
     #[cfg(feature = "js")]
     async fn page_script_output(javascript_enabled: bool, html: &str) -> Vec<String> {
+        page_script_output_in(script_tab(javascript_enabled).await, javascript_enabled, html).await
+    }
+
+    /// [`page_script_output`] in a tab of [`script_tab`], for an engine set up first.
+    #[cfg(feature = "js")]
+    async fn page_script_output_in(
+        (mut engine, mut events, tab): (GosubEngine, broadcast::Receiver<EngineEvent>, crate::tab::TabHandle),
+        javascript_enabled: bool,
+        html: &str,
+    ) -> Vec<String> {
         use crate::events::{NavigationEvent, TabCommand};
 
-        let (mut engine, mut events, tab) = script_tab(javascript_enabled).await;
         let mut console = engine.subscribe_console_events();
         tab.send(TabCommand::LoadHtml {
             html: html.to_owned(),
@@ -9985,6 +11607,84 @@ mod tests {
         );
     }
 
+    /// The scripts the parse runs, and its DOMContentLoaded listeners, read the viewport the
+    /// page is laid out in and the styles of what was parsed so far, the user-agent sheet's
+    /// included; the size they read is the one a script reads after the load.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn scripts_read_the_viewport_and_styles_while_the_page_is_parsed() {
+        let html = "<style>p { color: rgb(0, 128, 0) }</style><p id=a>x</p>\
+                    <script>const show = (when) => console.log(when, innerWidth > 0, innerHeight > 0, \
+                        devicePixelRatio >= 1, getComputedStyle(document.getElementById('a')).color, getComputedStyle(document.body).display, \
+                        getComputedStyle(document.head).display); \
+                    show('inline'); document.addEventListener('DOMContentLoaded', () => show('dcl')); \
+                    const width = innerWidth, height = innerHeight; \
+                    Object.defineProperty(globalThis, 'left', { get: () => width === innerWidth && height === innerHeight }); 0</script>\
+                    <script>const p = document.getElementById('a'), before = getComputedStyle(p).color; \
+                    document.querySelector('style').firstChild.data = 'p { color: rgb(2, 2, 2) }'; \
+                    console.log('sheet', before, getComputedStyle(p).color)</script>";
+
+        assert_eq!(
+            page_script_output(true, html).await,
+            [
+                "inline true true true rgb(0, 128, 0) block none",
+                "sheet rgb(0, 128, 0) rgb(2, 2, 2)",
+                "dcl true true true rgb(2, 2, 2) block none",
+                "left: true",
+            ]
+        );
+    }
+
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn page_scripts_read_and_change_the_document_as_it_is_parsed() {
+        let html = "<p id=a>one</p>\
+                    <script>const a = document.getElementById('a'); console.log(a.textContent);\
+                    a.textContent = 'two'; var left = document.querySelectorAll('p').length</script>\
+                    <p>b</p><script>console.log(a.textContent, document.querySelectorAll('p').length)</script>";
+
+        assert_eq!(page_script_output(true, html).await, ["one", "two 2", "left: 1.0"]);
+    }
+
+    /// The document is the page's for a script sent after the load, also on a page that ran
+    /// no script of its own.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn execute_script_sees_the_document_the_page_was_parsed_into() {
+        use crate::events::{NavigationEvent, TabCommand};
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        tab.send(TabCommand::LoadHtml {
+            html: "<p id=a>one</p><p>two</p>".to_owned(),
+            base_url: "https://example.test/page.html".into(),
+        })
+        .await
+        .expect("load");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }) = events.recv().await
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the page did not load");
+
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "document.getElementById('a').textContent + ' ' + document.querySelectorAll('p').length",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!("one 2"));
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
     #[cfg(feature = "js")]
     #[tokio::test]
     async fn an_inline_script_that_fails_is_reported_and_the_next_one_runs() {
@@ -10019,6 +11719,27 @@ mod tests {
 
     #[cfg(feature = "js")]
     #[tokio::test]
+    async fn a_script_that_threw_and_whose_promise_job_ran_away_reports_both() {
+        let tab = script_tab(true).await;
+        tab.0
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(200))
+            .expect("setting");
+        let html = "<script>Promise.resolve().then(() => { for (;;) {} }); missing()</script>\
+                    <script>console.log('next')</script>";
+
+        assert_eq!(
+            page_script_output_in(tab, true, html).await,
+            [
+                "next",
+                "ReferenceError: missing is not defined @1:48",
+                "script execution was terminated @0:0"
+            ]
+        );
+    }
+
+    #[cfg(feature = "js")]
+    #[tokio::test]
     async fn a_runaway_promise_job_is_terminated() {
         let (mut engine, mut events, tab) = script_tab(true).await;
         engine
@@ -10033,6 +11754,67 @@ mod tests {
             script_value(script_answer(&tab, &mut events, "1 + 1").await),
             serde_json::json!(2.0)
         );
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_runaway_promise_job_of_a_script_that_threw_is_reported_as_terminated() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(200))
+            .expect("setting");
+
+        let spin = "Promise.resolve().then(() => { for (;;) {} }); missing()";
+        let (message, ..) = script_error(script_answer(&tab, &mut events, spin).await);
+        assert_eq!(message, "script execution was terminated");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn the_promise_jobs_of_a_script_that_was_ended_never_run() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(200))
+            .expect("setting");
+
+        // one that loops is not charged to the next script
+        let spin = "Promise.resolve().then(() => { for (;;) {} }); for (;;) {}";
+        let (message, ..) = script_error(script_answer(&tab, &mut events, spin).await);
+        assert_eq!(message, "script execution was terminated");
+        assert_eq!(script_value(script_answer(&tab, &mut events, "1 + 1").await), 2.0);
+
+        // nor does one that would change the page run later
+        let mark = "globalThis.seen = 0; Promise.resolve().then(() => { seen = 1 }); for (;;) {}";
+        let (message, ..) = script_error(script_answer(&tab, &mut events, mark).await);
+        assert_eq!(message, "script execution was terminated");
+        assert_eq!(script_value(script_answer(&tab, &mut events, "1").await), 1.0);
+        assert_eq!(script_value(script_answer(&tab, &mut events, "seen").await), 0.0);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_reaction_of_a_script_that_was_ended_runs_on_the_time_of_the_script_that_settles_it() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(200))
+            .expect("setting");
+
+        let pending = "globalThis.p = new Promise(r => { globalThis.settle = r }); \
+                       p.then(() => { for (;;) {} }); for (;;) {}";
+        let (message, ..) = script_error(script_answer(&tab, &mut events, pending).await);
+        assert_eq!(message, "script execution was terminated");
+        let (message, ..) = script_error(script_answer(&tab, &mut events, "settle()").await);
+        assert_eq!(message, "script execution was terminated");
+        assert_eq!(script_value(script_answer(&tab, &mut events, "1 + 1").await), 2.0);
 
         engine.shutdown().await.expect("shutdown");
     }
@@ -10127,21 +11909,196 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn an_inline_script_that_fills_the_heap_is_ended_and_the_page_loads() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient(
+                "scripting.heap_limit_bytes",
+                gosub_config::settings::Setting::UInt(32 * 1024 * 1024),
+            )
+            .expect("setting");
+        tab.send(crate::events::TabCommand::LoadHtml {
+            html: "<script>(function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()</script>\
+                   <script>var after = 1</script>"
+                .to_owned(),
+            base_url: "https://example.test/".into(),
+        })
+        .await
+        .expect("load");
+
+        let (message, ..) = script_error(
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match events.recv().await {
+                        Ok(ev @ EngineEvent::JavaScriptError { .. }) => return ev,
+                        Ok(_) => continue,
+                        Err(e) => panic!("event stream closed: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("the script was not ended"),
+        );
+        assert_eq!(message, "script reached the heap limit");
+        let finished = wait_for(&mut events, |ev| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: crate::events::NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(finished, "the page did not load");
+        // the scripts after it are not run
+        let (message, ..) = script_error(script_answer(&tab, &mut events, "after").await);
+        assert_eq!(message, "the page's scripts were ended: they reached the heap limit");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A page whose parse is held up by a script is replaced: nothing of the first page is
+    /// left in the one that replaced it, or runs after it. The script is held at a test gate
+    /// until the replacement has started, so no time limit decides the order.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_page_replaced_while_its_script_runs_leaves_nothing_behind() {
+        use crate::engine::script::test_gate;
+        use crate::events::{NavigationEvent, TabCommand};
+
+        const GATE: &str = "a-page-replaced-while-its-script-runs";
+        let _release = test_gate::OpenOnDrop(GATE);
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        let mut console = engine.subscribe_console_events();
+        // far longer than the test: the gate ends the script, not the limit
+        engine
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(600_000))
+            .expect("setting");
+        tab.send(TabCommand::LoadHtml {
+            html: format!(
+                "<script>var first = 1; console.log('gate:{GATE}')</script>\
+                 <script>console.log('first page')</script>"
+            ),
+            base_url: "https://example.test/first.html".into(),
+        })
+        .await
+        .expect("load");
+        let entered = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match console.recv().await {
+                    Ok(line) if line.text == format!("gate:{GATE}") => return true,
+                    Ok(_) => continue,
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(entered, "the first page's script did not start");
+
+        tab.send(TabCommand::LoadHtml {
+            html: "<script>var second = 2</script>".to_owned(),
+            base_url: "https://example.test/second.html".into(),
+        })
+        .await
+        .expect("load");
+
+        // the tab sends Started after it cancelled the first navigation
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Started { url, .. },
+                        ..
+                    }) if url.path() == "/second.html" => break,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the second page did not start");
+        test_gate::open(GATE);
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { url, .. },
+                        ..
+                    }) if url.path() == "/second.html" => break,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the second page did not load");
+        tab.send(TabCommand::ExecuteScript {
+            source: "typeof first + ' ' + second".to_owned(),
+        })
+        .await
+        .expect("send script");
+        let answer = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::ScriptResult { result, .. }) => return result,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("no answer to the script");
+        assert_eq!(answer, serde_json::json!("undefined 2"));
+
+        // the first page's parse runs nothing after its script. A late line would show up
+        // here; a slow machine only makes the test wait longer, it cannot fail it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut logged = Vec::new();
+        while let Ok(line) = console.try_recv() {
+            logged.push(line.text);
+        }
+        assert_eq!(logged, [] as [&str; 0]);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// Serves `page` at `/` and `console.log('<name>')` at `/<name>.js` (404 for
     /// `/missing.js`), loads the page in a tab, and returns what its scripts logged and how
     /// often each path was requested.
     #[cfg(feature = "js")]
     async fn served_page_output(page: &'static str) -> (Vec<String>, HashMap<String, usize>) {
+        served_page_output_with(page, &[], None).await
+    }
+
+    /// [`served_page_output`], with `files` served at their paths before the rest, and
+    /// `ORIGIN` in the page and the files replaced by the server's origin. With `until`, it
+    /// waits past the page's load for a line that starts with it.
+    #[cfg(feature = "js")]
+    async fn served_page_output_with(
+        page: &'static str,
+        files: &'static [(&'static str, &'static str)],
+        until: Option<&'static str>,
+    ) -> (Vec<String>, HashMap<String, usize>) {
         use crate::events::NavigationEvent;
+        use cow_utils::CowUtils;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let origin = format!("http://127.0.0.1:{port}");
         let requests = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
         let counted = requests.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let counted = counted.clone();
+                let origin = origin.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -10152,12 +12109,21 @@ mod tests {
                     *counted.lock().entry(path.clone()).or_default() += 1;
 
                     let script = path.strip_prefix('/').and_then(|p| p.strip_suffix(".js"));
+                    let file = files.iter().find(|(served, _)| *served == path);
                     let (status, ctype, body) = match script {
+                        _ if file.is_some() => (
+                            "200 OK",
+                            "text/javascript",
+                            file.map(|(_, body)| body.cow_replace("ORIGIN", &origin).into_owned())
+                                .unwrap_or_default(),
+                        ),
                         Some("missing") => ("404 Not Found", "text/plain", "gone".to_owned()),
                         // one with a byte order mark, which is not part of the script
                         Some("bom") => ("200 OK", "text/javascript", "\u{feff}console.log('bom')".to_owned()),
                         Some(name) => ("200 OK", "text/javascript", format!("console.log('{name}')")),
-                        None if path == "/" => ("200 OK", "text/html", page.to_owned()),
+                        None if path == "/" => {
+                            ("200 OK", "text/html", page.cow_replace("ORIGIN", &origin).into_owned())
+                        }
                         None => ("404 Not Found", "text/plain", "gone".to_owned()),
                     };
                     let response = format!(
@@ -10175,31 +12141,46 @@ mod tests {
             .await
             .expect("navigate");
 
+        // a line is from the script that wrote it; a listener's ("page ...") carries the URL
+        // of the script that ran last
+        let take = |output: &mut Vec<String>, line: ConsoleMessage| {
+            let (text, origin) = (line.text, line.origin);
+            let file = origin.rsplit('/').next().unwrap_or_default();
+            assert!(
+                file.is_empty() || file == format!("{text}.js") || text.starts_with("page "),
+                "{text} logged from {origin}"
+            );
+            output.push(text);
+        };
+        let mut output: Vec<String> = Vec::new();
+        let mut loaded = false;
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                match events.recv().await {
-                    Ok(EngineEvent::Navigation {
-                        event: NavigationEvent::Finished { .. },
-                        ..
-                    }) => break,
-                    Ok(_) => continue,
-                    Err(e) => panic!("event stream closed: {e}"),
+                let waited = until.is_none_or(|until| output.iter().any(|line| line.starts_with(until)));
+                if loaded && waited {
+                    break;
+                }
+                tokio::select! {
+                    line = console.recv() => match line {
+                        Ok(line) => take(&mut output, line),
+                        Err(e) => panic!("console stream closed: {e}"),
+                    },
+                    event = events.recv() => match event {
+                        Ok(EngineEvent::Navigation {
+                            event: NavigationEvent::Finished { .. },
+                            ..
+                        }) => loaded = true,
+                        Ok(_) => continue,
+                        Err(e) => panic!("event stream closed: {e}"),
+                    },
                 }
             }
         })
         .await
         .expect("the page did not load");
 
-        let mut output = Vec::new();
         while let Ok(line) = console.try_recv() {
-            // a line is from the script that wrote it
-            let (text, origin) = (line.text, line.origin);
-            let file = origin.rsplit('/').next().unwrap_or_default();
-            assert!(
-                file.is_empty() || file == format!("{text}.js"),
-                "{text} logged from {origin}"
-            );
-            output.push(text);
+            take(&mut output, line);
         }
 
         engine.shutdown().await.expect("shutdown");
@@ -10240,6 +12221,22 @@ mod tests {
         }
     }
 
+    /// A parser-inserted external script fires `load` after it ran, and `error` when it
+    /// could not be fetched, deferred or not.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn an_external_script_fires_load_or_error_at_its_element() {
+        let page = "<script>globalThis.seen = []; \
+            document.addEventListener('DOMContentLoaded', () => console.log('page ' + seen.join()))</script>\
+            <script src=\"/block1.js\" onload=\"seen.push('load')\"></script>\
+            <script defer src=\"/missing.js\" onerror=\"seen.push('deferred ' + event.type)\"></script>\
+            <script src=\"/missing.js\" onerror=\"seen.push(event.type)\"></script>";
+
+        let (output, _) = served_page_output(page).await;
+
+        assert_eq!(output, ["block1", "page load,error,deferred error"]);
+    }
+
     /// Two elements with the same `src` each run what the scan had fetched for them, which
     /// is one request: neither falls back to a fetch of its own.
     #[cfg(feature = "js")]
@@ -10251,6 +12248,85 @@ mod tests {
 
         assert_eq!(output, ["twice", "twice"]);
         assert_eq!(requests.get("/twice.js"), Some(&1), "{requests:?}");
+    }
+
+    /// The modules a module script imports, relative and absolute, run before it and once
+    /// each, also the one two of them import.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_module_graph_runs_each_module_once_in_order() {
+        let page = "<script>globalThis.seen = []; \
+            document.addEventListener('DOMContentLoaded', () => console.log('page ' + seen.join()))</script>\
+            <script type=\"module\">import './mods/a.js'; import 'ORIGIN/b.js'; seen.push('inline');</script>";
+        const FILES: &[(&str, &str)] = &[
+            ("/mods/a.js", "import '../shared.js'; seen.push('a');"),
+            ("/b.js", "import 'ORIGIN/shared.js'; seen.push('b');"),
+            ("/shared.js", "seen.push('shared');"),
+        ];
+
+        let (output, requests) = served_page_output_with(page, FILES, None).await;
+
+        assert_eq!(output, ["page shared,a,b,inline"]);
+        for path in ["/mods/a.js", "/b.js", "/shared.js"] {
+            assert_eq!(requests.get(path), Some(&1), "{path}: {requests:?}");
+        }
+    }
+
+    /// Module scripts run after the parse with the `defer` ones, in document order; one whose
+    /// import cannot be had gets `error` and the next still runs; a `nomodule` one does not.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn module_scripts_run_with_the_deferred_ones_and_nomodule_does_not() {
+        let page = "<script type=\"module\" src=\"/m1.js\"></script>\
+            <script defer src=\"/defer1.js\"></script>\
+            <script type=\"module\" src=\"/imports-missing.js\" onerror=\"console.log('page error')\"></script>\
+            <script>console.log('inline')</script>\
+            <script type=\"module\" async src=\"/async1.js\"></script>\
+            <script nomodule src=\"/nomodule.js\"></script><script nomodule>console.log('nomodule')</script>\
+            <script type=\"module\">console.log('inline-module')</script>";
+        const FILES: &[(&str, &str)] = &[("/imports-missing.js", "import './missing.js'; console.log('no');")];
+
+        let (output, _) = served_page_output_with(page, FILES, None).await;
+
+        assert_eq!(
+            output,
+            ["inline", "m1", "defer1", "page error", "async1", "inline-module"]
+        );
+    }
+
+    /// `import()` loads a module after the page and settles with its namespace; a module
+    /// awaits at top level and knows its own URL.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn import_loads_a_module_and_a_module_awaits_at_top_level() {
+        let page = "<script type=\"module\">\
+            const dynamic = await import('./dyn.js');\
+            console.log('page ' + dynamic.name + ' ' + (import.meta.url === location.href));\
+            </script>";
+        const FILES: &[(&str, &str)] = &[("/dyn.js", "export const name = new URL(import.meta.url).pathname;")];
+
+        let (output, _) = served_page_output_with(page, FILES, Some("page ")).await;
+
+        assert_eq!(output, ["page /dyn.js true"]);
+    }
+
+    /// What es-module-shims does: a module's source is fetched, made a Blob, and imported from
+    /// its blob URL, which imports another one.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_module_made_from_a_blob_is_imported_from_its_blob_url() {
+        let page = "<script type=\"module\">\
+            const dep = URL.createObjectURL(new Blob([await (await fetch('/dep.js')).text()], {type: 'text/javascript'}));\
+            const main = URL.createObjectURL(new Blob([\"import { name } from '\" + dep + \"'; export default name + '!';\"]));\
+            const ns = await import(main);\
+            console.log('page ' + ns.default + ' ' + main.startsWith('blob:ORIGIN/'));\
+            </script>";
+        const FILES: &[(&str, &str)] = &[("/dep.js", "export const name = 'dep';")];
+
+        let (output, requests) = served_page_output_with(page, FILES, Some("page ")).await;
+
+        assert_eq!(output, ["page dep! true"]);
+        assert_eq!(requests.get("/dep.js"), Some(&1), "{requests:?}");
     }
 
     /// A `src` the document scan does not see is fetched when the parser gets to it.

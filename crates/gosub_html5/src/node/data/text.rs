@@ -1,8 +1,10 @@
+use gosub_shared::dom_string::DomString;
+
 #[derive(Clone, Debug, PartialEq)]
 /// Data structure for text nodes
 pub struct TextData {
     /// Actual text
-    pub value: String,
+    pub value: DomString,
 }
 
 impl Default for TextData {
@@ -14,23 +16,26 @@ impl Default for TextData {
 impl TextData {
     #[must_use]
     pub fn new() -> Self {
-        Self { value: String::new() }
+        Self {
+            value: DomString::default(),
+        }
     }
 
     #[must_use]
-    pub fn with_value(value: impl Into<String>) -> Self {
+    pub fn with_value(value: impl Into<DomString>) -> Self {
         Self { value: value.into() }
     }
 
+    /// The text, with a lone surrogate as U+FFFD.
     pub fn value(&self) -> &str {
-        &self.value
+        self.value.lossy()
     }
 
     pub fn string_value(&self) -> String {
-        self.value.clone()
+        self.value().to_owned()
     }
 
-    pub fn value_mut(&mut self) -> &mut String {
+    pub fn value_mut(&mut self) -> &mut DomString {
         &mut self.value
     }
 }

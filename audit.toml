@@ -1,6 +1,5 @@
 [advisories]
 ignore = [
-    # paste is unmaintained; used in gosub_webexecutor for identifier concatenation,
-    # replacement requires MSRV >= 1.87 (${concat(...)} stabilised in 1.87)
+    # paste is unmaintained; used by the v8 crate (a proc-macro dependency of it)
     "RUSTSEC-2024-0436",
 ]

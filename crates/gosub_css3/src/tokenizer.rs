@@ -67,6 +67,11 @@ pub enum TokenType {
     ///
     /// The value does not include the `#` marker.
     Hash(CompactString),
+    /// A [`<hash-token>`](https://drafts.csswg.org/css-syntax/#hash-token-diagram) with the type flag set to "id":
+    /// its value would start an ident sequence, so it can be an ID selector. `#1a` is a colour, not an ID.
+    ///
+    /// The value does not include the `#` marker.
+    IdHash(CompactString),
     /// A `<delim-token>`
     Delim(char),
     /// A `<{-token>`
@@ -132,6 +137,10 @@ impl Token {
 
     fn new_hash(value: impl Into<CompactString>, location: Location) -> Token {
         Token::new(TokenType::Hash(value.into()), location)
+    }
+
+    fn new_id_hash(value: impl Into<CompactString>, location: Location) -> Token {
+        Token::new(TokenType::IdHash(value.into()), location)
     }
 
     fn new_atkeyword(keyword: impl Into<CompactString>, location: Location) -> Token {
@@ -226,6 +235,7 @@ impl fmt::Display for Token {
             | TokenType::Comment(val)
             | TokenType::BadUrl(val)
             | TokenType::Hash(val)
+            | TokenType::IdHash(val)
             | TokenType::Ident(val)
             | TokenType::Function(val)
             | TokenType::QuotedString(val)
@@ -281,6 +291,12 @@ impl<'stream> Tokenizer<'stream> {
             bom_checked: false,
             consumed: 0,
         }
+    }
+
+    /// Reads a leading U+FEFF as the text it is. A string that was never bytes has no byte order
+    /// mark: only decoding takes one off (css-syntax-3 §3.2).
+    pub(crate) fn keep_leading_bom(&mut self) {
+        self.bom_checked = true;
     }
 
     /// Returns the current location (line/col) of the tokenizer
@@ -388,6 +404,9 @@ impl<'stream> Tokenizer<'stream> {
                 self.next_char();
 
                 if self.is_ident_char(self.current_char().into()) || self.is_start_of_escape(0) {
+                    if self.is_next_3_points_starts_ident_seq(0) {
+                        return Token::new_id_hash(self.consume_ident(), loc);
+                    }
                     return Token::new_hash(self.consume_ident(), loc);
                 }
 
@@ -1380,7 +1399,7 @@ mod test {
         let tokens = vec![
             // 1st css rule
             Token::new(TokenType::Whitespace('\n'), Location::default()),
-            Token::new_hash("header", Location::default()),
+            Token::new_id_hash("header", Location::default()),
             Token::new(TokenType::Whitespace(' '), Location::default()),
             Token::new_delim('.', Location::default()),
             Token::new_ident("nav", Location::default()),
@@ -1576,14 +1595,14 @@ mod test {
         );
 
         let tokens = vec![
-            Token::new_hash("red0", Location::default()),
+            Token::new_id_hash("red0", Location::default()),
             Token::new(TokenType::Whitespace(' '), Location::default()),
-            Token::new_hash("-Red", Location::default()),
+            Token::new_id_hash("-Red", Location::default()),
             Token::new(TokenType::Whitespace(' '), Location::default()),
-            Token::new_hash("--red", Location::default()),
+            Token::new_id_hash("--red", Location::default()),
             Token::new(TokenType::Whitespace(' '), Location::default()),
             // `#--\\red`
-            Token::new_hash("--red", Location::default()),
+            Token::new_id_hash("--red", Location::default()),
             Token::new(TokenType::Whitespace(' '), Location::default()),
             // `#0red` => 0red
             Token::new_hash("0red", Location::default()),
@@ -1592,7 +1611,7 @@ mod test {
             Token::new_hash("-0red", Location::default()),
             Token::new(TokenType::Whitespace(' '), Location::default()),
             // `#_Red`
-            Token::new_hash("_Red", Location::default()),
+            Token::new_id_hash("_Red", Location::default()),
             Token::new(TokenType::Whitespace(' '), Location::default()),
             // `#.red` => [#, ., red]
             Token::new_delim('#', Location::default()),
@@ -1600,13 +1619,13 @@ mod test {
             Token::new_ident("red", Location::default()),
             Token::new(TokenType::Whitespace(' '), Location::default()),
             // `#rêd`
-            Token::new_hash("rêd", Location::default()),
+            Token::new_id_hash("rêd", Location::default()),
             Token::new(TokenType::Whitespace(' '), Location::default()),
             // `#êrd`
-            Token::new_hash("êrd", Location::default()),
+            Token::new_id_hash("êrd", Location::default()),
             Token::new(TokenType::Whitespace(' '), Location::default()),
             // `#\\.red\\`
-            Token::new_hash(".red\u{FFFD}", Location::default()),
+            Token::new_id_hash(".red\u{FFFD}", Location::default()),
             Token::new(TokenType::Eof, Location::default()),
         ];
         let mut tokenizer = Tokenizer::new(&mut stream, Location::default());

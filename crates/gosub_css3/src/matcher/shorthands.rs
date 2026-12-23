@@ -1015,8 +1015,9 @@ pub fn longhands_of(property: &str) -> Vec<String> {
 
 /// Expand one shorthand declaration into the longhands it sets, each with its value: what the
 /// cascade records for it, the ones the value leaves out at their initial value, in the order
-/// of [`longhands_of`]. `None` when `property` is not a shorthand the resolver can expand, or
-/// when `value` does not match its grammar.
+/// of [`longhands_of`]. `None` when `property` is not a shorthand the resolver can expand, when
+/// `value` does not match its grammar, or when it holds a `var()`: its longhands have no values
+/// until that is substituted, and the initial values would stand in for them.
 ///
 /// This is the CSSOM's view of a shorthand: `element.style.gap = "10px 20px"` is stored as
 /// `row-gap: 10px; column-gap: 20px`.
@@ -1028,6 +1029,9 @@ pub fn expand_shorthand(property: &str, value: &CssValue) -> Option<Vec<(String,
         return None;
     }
     let input = value.to_slice();
+    if crate::matcher::syntax_matcher::contains_substitution(input) {
+        return None;
+    }
     let mut fix_list = FixList::new();
     fix_list.set_info(FixListInfo::new(
         CssOrigin::Author,
@@ -1237,10 +1241,7 @@ fn background_position(input: &[CssValue], fix_list: &mut FixList) {
 /// `grid-template`: `none | <'grid-template-rows'> / <'grid-template-columns'> | [ <line-names>?
 /// <string> <track-size>? <line-names>? ]+ [ / <explicit-track-list> ]?` (css-grid-2 §7.3).
 ///
-/// `None` when the declaration is the third form, the one that draws the grid as rows of area
-/// names. Reconstructing `grid-template-rows` from it means merging the line names on either
-/// side of each string into one bracketed group, and the strings themselves are not yet told
-/// apart from identifiers by the value parser. Returning nothing leaves the declaration
+/// `None` when the value is none of the three. Returning nothing leaves the declaration
 /// unexpanded, which is what the resolver does with any shorthand it cannot take apart.
 fn grid_template(input: &[CssValue]) -> Option<Vec<(String, CssValue)>> {
     let none = || CssValue::String("none".to_string());
@@ -1345,18 +1346,9 @@ fn grid_template_areas(rows: &[CssValue], columns: Option<&[CssValue]>) -> Optio
     ])
 }
 
-/// Whether a value in a `grid-template` track position can only be one of the area strings.
-///
-/// A quoted string and an identifier are the same `CssValue` today, so this reads the position
-/// instead: the grammar allows no bare identifier there apart from the few keywords below, and
-/// a track size is never a plain word.
+/// Whether a value in a `grid-template` is one of the area strings.
 fn is_area_string(value: &CssValue) -> bool {
-    let CssValue::String(text) = value else {
-        return false;
-    };
-    !["none", "auto", "subgrid", "min-content", "max-content", "masonry"]
-        .iter()
-        .any(|keyword| text.eq_ignore_ascii_case(keyword))
+    matches!(value, CssValue::QuotedString(_))
 }
 
 /// `grid` (css-grid-2 §7.4). Three forms: a `grid-template`, or one of the two that name

@@ -93,6 +93,23 @@ impl SupportsCondition {
         Scanner::new(input).condition(0)
     }
 
+    /// Parse the condition text of `CSS.supports(conditionText)` (css-conditional-3 7.1),
+    /// which, unlike a prelude, is checked: `None` when it is no `<supports-condition>`, such
+    /// as `not`, `(a: b) junk` or `and` mixed with `or`. A group in brackets that is neither a
+    /// declaration nor a condition is `<general-enclosed>`, which parses and is false: `(not)`.
+    #[must_use]
+    pub fn parse_condition_text(input: &str) -> Option<Self> {
+        Self::parse_checked(input, 0)
+    }
+
+    fn parse_checked(input: &str, depth: usize) -> Option<Self> {
+        let mut scanner = Scanner::new(input);
+        scanner.checked = true;
+        let condition = scanner.condition(depth);
+        scanner.skip_trivia();
+        (!scanner.failed && scanner.rest().is_empty()).then_some(condition)
+    }
+
     /// Parse the interior of an `@import`'s `supports(...)`.
     ///
     /// That production is laxer than an `@supports` prelude: it accepts a bare declaration
@@ -133,13 +150,13 @@ impl SupportsCondition {
 pub fn supports_declaration(property: &str, value: &str) -> bool {
     let property = property.trim().cow_to_lowercase();
     let value = value.trim();
-    if property.is_empty() || value.is_empty() {
-        return false;
-    }
-
-    // Custom properties accept any value by definition, and the engine does cascade them.
+    // Custom properties accept any value by definition, an empty one too, and the engine does
+    // cascade them.
     if property.starts_with("--") {
         return true;
+    }
+    if property.is_empty() || value.is_empty() {
+        return false;
     }
 
     if is_unimplemented(&property, value) {
@@ -147,9 +164,10 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
     }
 
     // Reuse the real declaration parser rather than re-implementing value parsing: wrap the
-    // declaration in a throwaway rule, exactly as the inline-style path does.
+    // declaration in a throwaway rule, exactly as the inline-style path does. Errors are not
+    // ignored: the parser would drop junk after the value (`2px ?`) and keep the rest.
     let config = ParserConfig {
-        ignore_errors: true,
+        ignore_errors: false,
         ..Default::default()
     };
     let Ok(sheet) = Css3::parse_str(&format!("*{{{property}:{value}}}"), config, CssOrigin::Author, "") else {
@@ -217,11 +235,20 @@ fn supports_selector(selector: &str) -> bool {
 struct Scanner<'a> {
     input: &'a str,
     pos: usize,
+    /// Whether a group that is no condition is `<general-enclosed>`, rather than read as one.
+    checked: bool,
+    /// Set when the text is no condition; only a checked parse looks at it.
+    failed: bool,
 }
 
 impl<'a> Scanner<'a> {
     fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
+        Self {
+            input,
+            pos: 0,
+            checked: false,
+            failed: false,
+        }
     }
 
     fn rest(&self) -> &'a str {
@@ -316,7 +343,7 @@ impl<'a> Scanner<'a> {
         let first = self.in_parens(depth + 1);
         let mut terms = vec![first];
         // The spec forbids mixing `and` and `or` without parentheses; the first operator seen
-        // decides how the whole chain combines.
+        // decides how the whole chain combines, and a checked parse fails.
         let mut combinator: Option<bool> = None;
 
         loop {
@@ -328,11 +355,15 @@ impl<'a> Scanner<'a> {
             } else {
                 break;
             };
-            combinator.get_or_insert(is_and);
+            if *combinator.get_or_insert(is_and) != is_and {
+                self.failed = true;
+            }
 
             self.skip_trivia();
-            // `A and not (B)` is not strictly valid, but accept it rather than losing the rule.
+            // `A and not (B)` is not strictly valid, but accept it rather than losing the rule;
+            // a checked parse fails.
             let term = if self.eat_keyword("not") {
+                self.failed = true;
                 SupportsCondition::Not(Box::new(self.in_parens(depth + 1)))
             } else {
                 self.in_parens(depth + 1)
@@ -371,6 +402,7 @@ impl<'a> Scanner<'a> {
             self.skip_trivia();
             if self.rest().starts_with('(') {
                 let inner = self.take_group().unwrap_or("");
+                self.failed |= self.checked && !balanced(inner);
                 return if name.eq_ignore_ascii_case("selector") {
                     SupportsCondition::Selector(inner.to_string())
                 } else {
@@ -384,6 +416,7 @@ impl<'a> Scanner<'a> {
         let Some(inner) = self.take_group() else {
             // Not a group at all - skip a token's worth so the caller makes progress.
             self.take_ident();
+            self.failed = true;
             return SupportsCondition::Unknown;
         };
 
@@ -392,10 +425,48 @@ impl<'a> Scanner<'a> {
                 property: property.to_string(),
                 value: value.to_string(),
             },
+            // a group that is no condition either is `<general-enclosed>`, when its brackets match
+            None if self.checked => SupportsCondition::parse_checked(inner, depth + 1).unwrap_or_else(|| {
+                self.failed |= !balanced(inner);
+                SupportsCondition::Unknown
+            }),
             // No top-level colon, so this is a parenthesised sub-condition.
             None => Scanner::new(inner).condition(depth + 1),
         }
     }
+}
+
+/// Whether every `(`, `[` and `{` in `text` outside a string is closed, by the bracket that
+/// matches it, and no other is: `<any-value>` in a `<general-enclosed>`.
+fn balanced(text: &str) -> bool {
+    let mut open = Vec::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '(' => open.push(')'),
+            '[' => open.push(']'),
+            '{' => open.push('}'),
+            ')' | ']' | '}' if open.pop() != Some(ch) => return false,
+            '"' | '\'' => {
+                let quote = ch;
+                let mut escaped = false;
+                for c in chars.by_ref() {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == quote {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    open.is_empty()
 }
 
 /// Split `property: value` at its top-level colon, ignoring colons nested in parentheses
@@ -427,8 +498,9 @@ fn split_declaration(inner: &str) -> Option<(&str, &str)> {
             ':' if depth == 0 => {
                 let property = inner.get(..offset)?.trim();
                 let value = inner.get(offset + 1..)?.trim();
-                // A leading `:` means a pseudo-class, not a property.
-                if property.is_empty() || value.is_empty() {
+                // A leading `:` means a pseudo-class, not a property. A custom property's value
+                // may be empty.
+                if property.is_empty() || (value.is_empty() && !property.starts_with("--")) {
                     return None;
                 }
                 return Some((property, value));
@@ -459,6 +531,8 @@ mod tests {
         assert!(!matches("(display: bogus-value)"));
         assert!(!matches("(not-a-property: 1px)"));
         assert!(!matches("(color: 42deg)"));
+        // junk the parser would recover from by dropping it
+        assert!(!matches("(width: 2px ?)"));
     }
 
     #[test]
@@ -489,6 +563,7 @@ mod tests {
     #[test]
     fn custom_properties_are_always_supported() {
         assert!(matches("(--anything: whatever you like)"));
+        assert!(matches("(--empty:)") && !matches("(width:)"));
     }
 
     /// A colon inside a nested group must not be mistaken for a declaration separator.
@@ -503,6 +578,19 @@ mod tests {
     fn strings_do_not_unbalance_groups() {
         let mut scanner = Scanner::new(r#"(content: ")") and (color: red)"#);
         assert_eq!(scanner.take_group(), Some(r#"content: ")""#));
+    }
+
+    #[test]
+    fn condition_text_that_is_no_condition_does_not_parse() {
+        let parses = |text| SupportsCondition::parse_condition_text(text).is_some();
+        assert!(!parses("not") && !parses("(a: b) junk") && !parses("(a: b) and (c: d) or (e: f)"));
+        assert!(!parses("(a: b) and not (c: d)") && !parses(""));
+        assert!(!parses("not ((a: b) ])") && !parses("not f(])") && parses("not ((a) [b])"));
+        assert_eq!(
+            SupportsCondition::parse_condition_text("(not)"),
+            Some(SupportsCondition::Unknown)
+        );
+        assert!(parses("not (a: b)") && parses(" (a: b) and (c: d) ") && parses("((a: b) or (c: d))"));
     }
 
     #[test]

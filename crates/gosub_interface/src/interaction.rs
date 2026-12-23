@@ -36,6 +36,16 @@ pub struct InteractionState {
 }
 
 impl InteractionState {
+    /// The focused node as a snapshot of this state gives it, without making one.
+    pub fn focused_node_in<C: HasDocument>(&self, doc: &C::Document) -> Option<NodeId> {
+        self.focus.filter(|&id| is_connected::<C>(doc, id))
+    }
+
+    /// The open dropdown as a snapshot of this state gives it, without making one.
+    pub fn open_select_in<C: HasDocument>(&self, doc: &C::Document) -> Option<OpenSelect> {
+        self.open_select.filter(|open| is_connected::<C>(doc, open.select))
+    }
+
     /// `None` reverts to the markup value.
     pub fn set_edit(&mut self, id: NodeId, state: Option<ControlEditState>) {
         set_or_remove(&mut self.edits, id, state);
@@ -110,14 +120,14 @@ pub struct InteractionSnapshot {
 
 impl InteractionSnapshot {
     /// Read `state` against `doc` as it is now. Entries naming a node `doc` no longer has are
-    /// left out; `state` keeps them, which is harmless as node ids are not reused. So are focus
-    /// and the open dropdown when their node is not in the document.
+    /// left out; `state` keeps them, which is harmless as node ids are not reused. So are hover,
+    /// focus and the open dropdown when their node is not in the document: no pointer is over
+    /// a node that is not shown.
     pub fn new<C: HasDocument>(state: &InteractionState, doc: &C::Document) -> Self {
         let live = |id: &NodeId| doc.contains(*id);
-        let connected = |id: &NodeId| is_connected::<C>(doc, *id);
-        let focus = state.focus.filter(connected);
+        let focus = state.focused_node_in::<C>(doc);
         Self {
-            hovered: ancestors_and_self::<C>(doc, state.hover_leaf.filter(live)),
+            hovered: ancestors_and_self::<C>(doc, state.hover_leaf.filter(|&id| is_connected::<C>(doc, id))),
             focus,
             focus_visible: focus.is_some() && state.focus_visible,
             focus_within: ancestors_and_self::<C>(doc, focus),
@@ -132,7 +142,7 @@ impl InteractionSnapshot {
                 .map(|(&select, &option)| (select, option))
                 .collect(),
             sizes: live_entries(&state.sizes, live),
-            open_select: state.open_select.filter(|o| connected(&o.select)),
+            open_select: state.open_select_in::<C>(doc),
         }
     }
 
@@ -217,8 +227,6 @@ fn is_connected<C: HasDocument>(doc: &C::Document, id: NodeId) -> bool {
     let mut current = id;
     loop {
         match doc.parent(current) {
-            // An ordinary template holds its own contents as its children.
-            Some(parent) if doc.template_contents(parent) == Some(parent) => return false,
             Some(parent) => current = parent,
             None => match doc.shadow_host(current) {
                 Some(host) => current = host,

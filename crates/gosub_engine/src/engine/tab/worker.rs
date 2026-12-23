@@ -1,3 +1,4 @@
+use crate::engine::context::{InputTaken, PageWheel, ScrollKey};
 use crate::engine::errors::{LoadError, NavigationError};
 use crate::engine::events::IoCommand;
 use crate::engine::events::Modifiers;
@@ -29,7 +30,7 @@ use crate::tab::{TabId, TabSink};
 use crate::util::spawn_named;
 use crate::zone::{ZoneContext, ZoneId};
 use anyhow::{anyhow, Context};
-use gosub_interface::script::{ScriptError, ScriptOrigin};
+use gosub_interface::script::{ScriptError, ScriptNavigation, ScriptOrigin};
 use gosub_render_pipeline::rasterizer::RasterStrategy;
 use gosub_render_pipeline::render::backend::{
     CompositeView, CompositorSink, ErasedSurface, ExternalHandle, PresentMode, RenderBackend, SurfaceSize,
@@ -53,6 +54,16 @@ const MAX_FAVICON_BYTES: usize = 512 * 1024;
 /// pinch rasterizes at every pause in it; longer, and the text stays soft visibly long after the
 /// fingers stop.
 const PINCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// The most entries one document holds in the tab's history (Chrome and Firefox keep 50 a
+/// tab). A `pushState` past it drops the document's oldest entry, as Chrome drops the tab's,
+/// so a page cannot grow the history, and the snapshot every change sends, without end. The
+/// realm keeps the same count (`gosub_js_api::history::MAX_ENTRIES`).
+const MAX_DOCUMENT_ENTRIES: usize = 50;
+
+/// The bit of the state keys the tab makes for entries of a document's own that its scripts
+/// did not make (a fragment the user followed); the realm's keys count up from 0.
+const TAB_STATE_KEYS: u64 = 1 << 63;
 
 /// Move an accepted offer's spooled body to `target_path`, returning the bytes written.
 /// Blocking; callers run it on the blocking pool.
@@ -300,6 +311,13 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// it was sent to.
     local_script_replies: tokio::sync::mpsc::UnboundedSender<LocalScriptReply>,
     local_script_inbox: tokio::sync::mpsc::UnboundedReceiver<LocalScriptReply>,
+    /// What the scripts of a page asked of the tab (`history.pushState`, `history.back()`),
+    /// each with the thread they ran on.
+    script_asks: tokio::sync::mpsc::UnboundedSender<ScriptAsk>,
+    script_ask_inbox: tokio::sync::mpsc::UnboundedReceiver<ScriptAsk>,
+    /// Asked by the scripts of the document a navigation is loading: carried out once that
+    /// document commits, dropped when another one does.
+    waiting_script_asks: Vec<ScriptAsk>,
     /// Answers of the scripts sent to the renderer, from the threads that waited for them.
     #[cfg_attr(not(all(feature = "process-isolation", target_os = "linux")), allow(dead_code))]
     remote_script_replies: tokio::sync::mpsc::UnboundedSender<RemoteScriptReply>,
@@ -391,6 +409,9 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// marks `page.first_paint`. Set when a navigation commits, cleared by that frame: frames
     /// of the old page drawn while the new one loads do not count.
     first_paint_due: bool,
+    /// The document's thread ended under its page, with what it said: the tab ends as it does
+    /// when the worker itself panics.
+    document_gone: Option<String>,
     /// The committed navigation whose [`NavigationEvent::Diagnostics`] is still to be sent: with
     /// its first frame, once styles are computed (or, out of process, once the renderer has
     /// reported them).
@@ -398,16 +419,27 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// Session history (tree). Fresh navigations push, back/forward move the cursor.
     history: History,
     reported_cursor: CursorShape,
-    /// A resident renderer holds the pointer (a drag, an open dropdown): moves
-    /// and wheel go to it rather than through hover and page scrolling.
-    remote_capture: bool,
-    /// What a resident renderer last said about focus on its page: `Some(editable)`
-    /// while something is focused. Decides which keys scroll the page here.
-    remote_focus: Option<bool>,
+    /// The page holds the pointer (a drag, an open dropdown): for a resident renderer,
+    /// moves and wheel go to it rather than through hover and page scrolling.
+    page_capture: bool,
+    /// What the page's input last said about focus: `Some(editable)` while something is
+    /// focused. Decides which keys a resident renderer's page is sent.
+    page_focus: Option<bool>,
     /// Scroll to apply once the just-committed document has laid out (positions and page
     /// height are only known then, and `set_scroll` clamps against the latter). Set by
     /// `on_nav_result`, consumed by `tick_draw`.
     pending_scroll: Option<PendingScroll>,
+    /// Fragment navigations made while posts to the document half on its thread were
+    /// unanswered, oldest first: each is made once the answers to those posts are acted on, in
+    /// the order the commands came. A command that navigates or moves in history makes them
+    /// at once; a scroll the user makes at the tab makes them at once without their scroll.
+    waiting_navigations: std::collections::VecDeque<WaitingNavigation>,
+    /// While waiting navigations are made without their scroll: the offset the user scrolled
+    /// from, which the entry they leave keeps.
+    unscrolled: Option<(i32, i32)>,
+    /// The answers of the document half on its thread are being acted on: a fragment
+    /// navigation one asks for is in their order already.
+    acting_on_replies: bool,
     /// Download offers whose body is still held, oldest first; looked up by
     /// [`DownloadOfferId`]. Bounded by `remember_offer`.
     pending_offers: std::collections::VecDeque<PendingOffer>,
@@ -431,6 +463,20 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// The document shown is a [`HistoryIntent::StandIn`]: its scroll offset is not the
     /// entry's.
     stand_in: bool,
+}
+
+/// A fragment navigation waiting for the answers to what was posted to the document thread
+/// before it, as `navigate_request` was asked for it.
+struct WaitingNavigation {
+    /// The last command to the document half whose answer comes first (`page_seq`).
+    after: u64,
+    url: Url,
+    method: Method,
+    body: Option<RequestBody>,
+    history: HistoryIntent,
+    initiator: Option<Url>,
+    referrer_policy: Option<gosub_sonar::ReferrerPolicy>,
+    cache_mode: CacheMode,
 }
 
 /// Deferred scroll for a freshly committed document.
@@ -507,6 +553,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
         let (remote_script_replies, remote_script_inbox) = tokio::sync::mpsc::unbounded_channel();
         let (local_script_replies, local_script_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (script_asks, script_ask_inbox) = tokio::sync::mpsc::unbounded_channel();
         Self {
             tab_id,
             zone_id,
@@ -520,6 +567,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
             script_page: 0,
             local_script_replies,
             local_script_inbox,
+            script_asks,
+            script_ask_inbox,
+            waiting_script_asks: Vec::new(),
             remote_script_published: 0,
             remote_script_done: Default::default(),
             zone_context,
@@ -555,12 +605,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
             active_nav: None,
             timing_scope: None,
             first_paint_due: false,
+            document_gone: None,
             diagnostics_due: None,
             history: History::default(),
             reported_cursor: CursorShape::Default,
-            remote_capture: false,
-            remote_focus: None,
+            page_capture: false,
+            page_focus: None,
             pending_scroll: None,
+            waiting_navigations: std::collections::VecDeque::new(),
+            unscrolled: None,
+            acting_on_replies: false,
             pending_offers: std::collections::VecDeque::new(),
             downloads: std::collections::HashMap::new(),
             next_offer: 0,
@@ -607,13 +661,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 return; // clean exit: TabClosed was emitted by the run loop
             };
             let error = if join_err.is_panic() {
-                match join_err.into_panic().downcast::<String>() {
-                    Ok(msg) => *msg,
-                    Err(payload) => payload
-                        .downcast::<&'static str>()
-                        .map(|msg| msg.to_string())
-                        .unwrap_or_else(|_| "panic with non-string payload".into()),
-                }
+                crate::engine::script::panic_message(join_err.into_panic().as_ref())
             } else {
                 "worker task was cancelled".into()
             };
@@ -672,6 +720,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         // iterations even when another arm fires first.  oneshot::Receiver is Unpin, so
         // `&mut pending_nav_rx.as_mut().unwrap()` is a stable borrow we can reuse.
         let mut pending_nav_rx: Option<oneshot::Receiver<NavigationResult<C>>> = None;
+        let mut crashed = None;
 
         loop {
             self.follow_clamped_scroll();
@@ -735,6 +784,20 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     self.send_event(event);
                 }
 
+                // A history entry or traversal a page's scripts asked for
+                Some(ask) = self.script_ask_inbox.recv() => self.on_script_ask(ask),
+
+                // The answer of the document half on its thread, or its thread ending
+                () = self.context.page_replies_ready(), if self.context.page_on_thread() => {
+                    self.act_on_page_replies();
+                    if std::mem::replace(&mut self.runtime.render_now, false) && self.runtime.drawing_enabled {
+                        if let Err(e) = self.tick_draw().await {
+                            self.state = TabState::Failed(format!("Tab {:?} immediate render error: {}", self.tab_id, e));
+                            self.runtime.dirty = true;
+                        }
+                    }
+                }
+
                 // Handle incoming tab commands from the UA
                 msg = self.cmd_rx.recv() => {
                     let Some(cmd) = msg else { break; };
@@ -751,6 +814,12 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         }
                     }
                 }
+            }
+
+            // Whichever arm found it: nothing of the page is left to show or to take input.
+            if let Some(error) = self.document_gone.take() {
+                crashed = Some(error);
+                break;
             }
         }
 
@@ -770,9 +839,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
         self.context.release_remote_renderer();
 
         // Receiver may already be gone at shutdown; that is expected.
-        let _ = self.zone_context.event_tx.send(EngineEvent::TabClosed {
-            tab_id: self.tab_id,
-            zone_id: self.zone_id,
+        let _ = self.zone_context.event_tx.send(match crashed {
+            Some(error) => EngineEvent::TabCrashed {
+                tab_id: self.tab_id,
+                zone_id: self.zone_id,
+                error,
+            },
+            None => EngineEvent::TabClosed {
+                tab_id: self.tab_id,
+                zone_id: self.zone_id,
+            },
         });
         self.services.storage.drop_tab(self.zone_id, self.tab_id);
     }
@@ -984,13 +1060,20 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.script_page += 1;
                 match (doc, source) {
                     (Some(doc), source) => {
-                        // the thread the document's own scripts ran on, if it had any to run
+                        // the thread the document was parsed on, which its scripts run on
                         self.script = adopt_pending(&mut self.pending_script, nav_id);
                         self.document_in_renderer = false;
                         self.context.set_document(Arc::clone(&doc), source);
                         self.context.set_document_referrer_policy(referrer_policy);
                         self.context.set_document_navigation(nav_id);
                         self.context.set_deferred_fonts(deferred_fonts);
+                        // From here on the document half lives on that thread, with the DOM
+                        // its scripts change.
+                        if let Some(thread) = self.script.clone() {
+                            if let Err(e) = self.context.move_page_to_thread(thread) {
+                                log::warn!("Tab {:?}: the document stays on the tab: {e:?}", self.tab_id);
+                            }
+                        }
                         if let Some(cancel) = &nav_cancel {
                             if let Some(icon) = crate::html::favicon_url::<C>(&doc, &final_url) {
                                 self.fetch_favicon(icon, cancel);
@@ -1069,6 +1152,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 // Whatever the entry was before, it now holds the document this fetch got.
                 if let Some(entry) = self.history.current().filter(|_| !self.stand_in) {
                     self.history.set_post(entry, post);
+                    self.history.set_document(entry, Some(self.script_page), None);
                 }
                 self.document_entry = self.history.current();
                 self.scroll_reset = false;
@@ -1111,9 +1195,19 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.emit_history_changed();
                 // set_document cleared hover state; the next mouse move re-derives it.
                 self.report_cursor(CursorShape::Default);
-                // A new page: whatever the old one's renderer held or focused is gone.
-                self.remote_capture = false;
-                self.remote_focus = None;
+                // A new page: whatever the old one held or focused is gone.
+                self.page_capture = false;
+                self.page_focus = None;
+                // what its scripts asked for while it was parsed
+                for (from, navigation) in std::mem::take(&mut self.waiting_script_asks) {
+                    if self
+                        .script
+                        .as_ref()
+                        .is_some_and(|thread| std::ptr::eq(from.as_ptr(), Arc::as_ptr(thread)))
+                    {
+                        self.script_navigate(navigation);
+                    }
+                }
             }
             NavigationResult::NoContent { nav_id, url } => {
                 self.end_navigation_in_place(nav_id, url, "no content");
@@ -1147,6 +1241,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 });
             }
             NavigationResult::Err { nav_id, error } => {
+                // its thread goes; a newer navigation's stays
+                drop(adopt_pending(&mut self.pending_script, nav_id));
                 self.is_loading = false;
                 self.is_error = true;
                 // The zoom stays reset, and a later navigation keeps the zoom from then on. Not
@@ -1197,92 +1293,51 @@ impl<C: RenderConfiguration> TabWorker<C> {
     }
 
     fn handle_key_down(&mut self, key: &str, modifiers: Modifiers) -> ControlFlow {
-        // A page a resident renderer retains gets every key its focus might want:
-        // all of them while something is focused there, and all but the page-scrolling
-        // ones otherwise. Those scroll here, as they would with nothing focused.
-        if self.remote_input_available() {
-            let scrolls = matches!(
-                key,
-                "ArrowDown" | "ArrowUp" | "ArrowRight" | "ArrowLeft" | "PageDown" | "PageUp" | " " | "Home" | "End"
-            );
-            if self.remote_focus.is_some() || !scrolls {
-                self.forward_input(InputEvent::KeyDown {
-                    key: key.to_string(),
-                    modifiers: modifiers.bits(),
-                });
-                self.runtime.dirty = true;
+        let scroll_key = ScrollKey::of(key, modifiers);
+        // The page gets the key first and scrolls with it only when it does not take it (an
+        // effect). With nothing focused on a resident renderer's page the page-scrolling keys
+        // scroll here at once: nothing there would take them.
+        let scrolls_here = self.remote_input_available() && self.page_focus.is_none() && scroll_key.is_some();
+        if !scrolls_here {
+            if let Some(taken) = self.forward_input(InputEvent::KeyDown {
+                key: key.to_string(),
+                modifiers: modifiers.bits(),
+            }) {
+                match taken {
+                    InputTaken::Renderer => self.runtime.dirty = true,
+                    // what it changed is noted with the reply
+                    InputTaken::Posted => {}
+                    InputTaken::Document { changed } => {
+                        self.runtime.dirty |= changed;
+                        self.runtime.render_now |= changed;
+                    }
+                }
                 return ControlFlow::Continue;
             }
         }
-        // The focused control gets non-Tab keys first (typing; more editing follows).
-        if key != "Tab" {
-            let chord = modifiers.intersects(Modifiers::CONTROL | Modifiers::META);
-            let alt = modifiers.contains(Modifiers::ALT);
-            let shift = modifiers.contains(Modifiers::SHIFT);
-            if self.context.edit_key(key, chord, alt, shift) {
-                self.runtime.dirty = true;
-                self.runtime.render_now = true;
-                self.run_pending_submission();
-                self.run_clipboard_traffic();
-                self.run_picker_request();
-                return ControlFlow::Continue;
-            }
-            // A clipboard chord can ask for a paste without consuming the key visibly.
-            self.run_clipboard_traffic();
+        match scroll_key {
+            Some(key) => self.scroll_by_key(key),
+            None => ControlFlow::Continue,
         }
+    }
+
+    /// Scroll the page as a key asks.
+    fn scroll_by_key(&mut self, key: ScrollKey) -> ControlFlow {
+        /// One arrow-key step, matching a wheel notch.
+        const LINE: f32 = 40.0;
+        /// "Almost to the end of the page" - clamped to the real maximum by the scroll state, so
+        /// it means "top"/"bottom" for Home/End.
+        const FAR: f32 = 1.0e9;
+        let page = (self.context.viewport().height as f32 - LINE).max(LINE);
         match key {
-            // Focus traversal.
-            "Tab" => {
-                self.context.focus_step(modifiers.contains(Modifiers::SHIFT));
-                self.runtime.dirty = true;
-                self.runtime.render_now = true;
-                self.emit_focus_changed();
-                ControlFlow::Continue
-            }
-            "Escape" => {
-                if self.context.set_focus(None, false) {
-                    self.runtime.dirty = true;
-                    self.runtime.render_now = true;
-                    self.emit_focus_changed();
-                }
-                ControlFlow::Continue
-            }
-            // Activate a focused link.
-            "Enter" => {
-                if let Some((url, referrer_policy)) = self
-                    .context
-                    .focused_link()
-                    .and_then(|(href, policy)| self.page_link_target(&href).map(|url| (url, policy)))
-                {
-                    self.follow_link(url.to_string(), referrer_policy);
-                }
-                ControlFlow::Continue
-            }
-            // Page scrolling - only while no text-editable element is focused (an editable
-            // will own these keys once editing lands).
-            _ if !self.context.focused_editable() => {
-                /// One arrow-key step, matching a wheel notch.
-                const LINE: f32 = 40.0;
-                /// "Almost to the end of the page" - clamped to the real maximum by the
-                /// scroll state, so it means "top"/"bottom" for Home/End.
-                const FAR: f32 = 1.0e9;
-                let page = (self.context.viewport().height as f32 - LINE).max(LINE);
-                let shift = modifiers.contains(Modifiers::SHIFT);
-                match key {
-                    "ArrowDown" => self.scroll_page_by(0.0, LINE, false),
-                    "ArrowUp" => self.scroll_page_by(0.0, -LINE, false),
-                    "ArrowRight" => self.scroll_page_by(LINE, 0.0, false),
-                    "ArrowLeft" => self.scroll_page_by(-LINE, 0.0, false),
-                    "PageDown" => self.scroll_page_by(0.0, page, false),
-                    "PageUp" => self.scroll_page_by(0.0, -page, false),
-                    " " if shift => self.scroll_page_by(0.0, -page, false),
-                    " " => self.scroll_page_by(0.0, page, false),
-                    "Home" => self.scroll_page_by(0.0, -FAR, false),
-                    "End" => self.scroll_page_by(0.0, FAR, false),
-                    _ => ControlFlow::Continue,
-                }
-            }
-            _ => ControlFlow::Continue,
+            ScrollKey::LineDown => self.scroll_page_by(0.0, LINE, false),
+            ScrollKey::LineUp => self.scroll_page_by(0.0, -LINE, false),
+            ScrollKey::LineRight => self.scroll_page_by(LINE, 0.0, false),
+            ScrollKey::LineLeft => self.scroll_page_by(-LINE, 0.0, false),
+            ScrollKey::PageDown => self.scroll_page_by(0.0, page, false),
+            ScrollKey::PageUp => self.scroll_page_by(0.0, -page, false),
+            ScrollKey::Home => self.scroll_page_by(0.0, -FAR, false),
+            ScrollKey::End => self.scroll_page_by(0.0, FAR, false),
         }
     }
 
@@ -1798,6 +1853,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::Reload { ignore_cache } => {
+                self.make_waiting_navigations();
                 // The shown page when an entry holds it. Else the entry's address: a restored
                 // history whose load failed left no page, or the page from before it, which
                 // none of its entries holds.
@@ -1828,6 +1884,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::GoBack => {
+                self.make_waiting_navigations();
                 self.save_scroll();
                 if let Some(entry) = self.history.go_back() {
                     self.traverse_history(entry);
@@ -1835,6 +1892,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::GoForward { entry } => {
+                self.make_waiting_navigations();
                 self.save_scroll();
                 if let Some(entry) = self.history.go_forward(entry) {
                     self.traverse_history(entry);
@@ -1842,10 +1900,12 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::RestoreHistory { history } => {
+                self.make_waiting_navigations();
                 self.restore_history(history);
                 ControlFlow::Continue
             }
             TabCommand::GoToHistoryEntry { entry } => {
+                self.make_waiting_navigations();
                 if Some(entry) != self.history.current() {
                     self.save_scroll();
                     if let Some(entry) = self.history.go_to(entry) {
@@ -1869,6 +1929,37 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
             #[cfg(test)]
             TabCommand::CrashForTest => panic!("deliberate test crash"),
+            #[cfg(test)]
+            TabCommand::CrashDocumentForTest => {
+                self.context.crash_page_for_test();
+                ControlFlow::Continue
+            }
+            #[cfg(test)]
+            TabCommand::NoteThreadsForTest { document, script } => {
+                self.context.note_page_thread_for_test(document);
+                if let Some(thread) = &self.script {
+                    let _ = thread.run_task(Box::new(move |_| crate::engine::script::test_gate::note_thread(script)));
+                }
+                ControlFlow::Continue
+            }
+            #[cfg(test)]
+            TabCommand::HoldDocumentThreadForTest(gate) => {
+                if self.context.page_on_thread() {
+                    self.context.hold_page_for_test(gate);
+                } else if let Some(thread) = &self.script {
+                    let _ = thread.run_task(Box::new(move |_| {
+                        crate::engine::script::test_gate::pass(&format!("gate:{gate}"))
+                    }));
+                }
+                ControlFlow::Continue
+            }
+            #[cfg(test)]
+            TabCommand::EndDocumentThreadForTest => {
+                if let Some(thread) = &self.script {
+                    let _ = thread.run_task(Box::new(|_| panic!("a script that panics")));
+                }
+                ControlFlow::Continue
+            }
             TabCommand::QueryHitTest { x, y, token } => {
                 let (x, y) = self.layout_point(x, y);
                 let hit = self.context.hit_test(x as f64, y as f64, self.current_url.as_ref());
@@ -1906,7 +1997,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 focus_y,
                 factor,
             } => {
+                let from = (self.scroll_x, self.scroll_y);
+                let before = (self.scroll.target(), self.visual.offset());
                 self.pinch_zoom(focus_x, focus_y, factor);
+                // a pinch that moved the view is the user's scroll, as a wheel's
+                if (self.scroll.target(), self.visual.offset()) != before {
+                    self.make_waiting_navigations_unscrolled(from);
+                }
                 ControlFlow::Continue
             }
             TabCommand::MouseScroll {
@@ -1918,38 +2015,46 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 let scale = self.visual.scale() as f32;
                 let (delta_x, delta_y) = (delta_x / scale, delta_y / scale);
                 // A resident renderer holding the pointer (an open dropdown) takes the wheel.
-                if self.remote_capture {
+                if self.page_capture && self.remote_input_available() {
                     if let Some((px, py)) = self.context.pointer() {
-                        if self.forward_input(InputEvent::Wheel {
-                            x: px,
-                            y: py,
-                            delta_y: delta_y as f64,
-                        }) {
+                        if self
+                            .forward_input(InputEvent::Wheel {
+                                x: px,
+                                y: py,
+                                delta_y: delta_y as f64,
+                            })
+                            .is_some()
+                        {
                             self.runtime.dirty = true;
                             return ControlFlow::Continue;
                         }
                     }
                 }
                 // An open dropdown, or a scrolling textarea, under the pointer takes the wheel.
+                let wheel = PageWheel {
+                    delta_x,
+                    delta_y,
+                    precise,
+                };
                 if let Some((px, py)) = self.context.pointer() {
-                    if self.context.popup_scroll(px, py, delta_y as f64)
-                        || self.context.area_scroll(px, py, delta_y as f64)
-                    {
-                        self.runtime.dirty = true;
-                        self.runtime.render_now = true;
-                        return ControlFlow::Continue;
+                    match self.context.page_wheel(px, py, wheel) {
+                        // taken or not, it comes back with the reply
+                        Some(InputTaken::Posted) => return ControlFlow::Continue,
+                        Some(_) => {
+                            self.runtime.dirty = true;
+                            self.runtime.render_now = true;
+                            return ControlFlow::Continue;
+                        }
+                        None => {}
                     }
                 }
-                // Zoomed in, the visual viewport moves first; the layout viewport scrolls only
-                // with what is left once it reaches its edge.
-                let offset = self.visual.offset();
-                let (delta_x, delta_y) = self.visual.pan(delta_x as f64, delta_y as f64);
-                if self.visual.offset() != offset {
-                    self.report_visual_viewport();
-                    self.runtime.dirty = true;
-                    self.runtime.render_now = true;
+                let from = (self.scroll_x, self.scroll_y);
+                let before = (self.scroll.target(), self.visual.offset());
+                let flow = self.wheel_scrolls_page(wheel);
+                if (self.scroll.target(), self.visual.offset()) != before {
+                    self.make_waiting_navigations_unscrolled(from);
                 }
-                self.scroll_page_by(delta_x as f32, delta_y as f32, precise)
+                flow
             }
             TabCommand::MouseMove { x, y } => {
                 let (x, y) = self.layout_point(x, y);
@@ -1961,96 +2066,85 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         url: link_url,
                     });
                 }
-                // A resident renderer holding the pointer gets the move; the page's own
-                // gestures and popups live there, and it answers with the cursor.
-                if self.remote_capture
-                    && self.forward_input(InputEvent::PointerMove {
+                // The page gets the move where its gestures and popups live, and answers with the
+                // cursor: a document here always, a resident renderer while it holds the pointer.
+                let to_page = self.page_capture || !self.remote_input_available();
+                match to_page.then(|| {
+                    self.forward_input(InputEvent::PointerMove {
                         x: x as f64,
                         y: y as f64,
                     })
-                {
-                    self.runtime.dirty = true;
-                    return ControlFlow::Continue;
-                }
-                // Each of these must run: a drag doesn't get to skip a move because hover changed.
-                let popup_dirty = self.context.popup_hover_at(x as f64, y as f64);
-                let drag_dirty = self.context.drag_move(x as f64, y as f64);
-                let cursor = self.context.cursor_at(x as f64, y as f64);
-                self.report_cursor(cursor);
-                if visual_dirty || popup_dirty || drag_dirty {
-                    self.runtime.dirty = true;
-                    // A resize re-layouts the page; let the frame tick pace it so a burst of
-                    // pointer events collapses into one render instead of one each.
-                    self.runtime.render_now = !self.context.is_resizing();
+                }) {
+                    Some(Some(InputTaken::Renderer)) => self.runtime.dirty = true,
+                    // the move and the hover's repaint are noted with their replies
+                    Some(Some(InputTaken::Posted)) => {}
+                    Some(Some(InputTaken::Document { changed })) => {
+                        if visual_dirty || changed {
+                            self.runtime.dirty = true;
+                            // A resize re-layouts the page; let the frame tick pace it so a burst
+                            // of pointer events collapses into one render instead of one each.
+                            self.runtime.render_now = !self.context.is_resizing();
+                        }
+                    }
+                    _ => {
+                        let cursor = self.context.cursor_at(x as f64, y as f64);
+                        self.report_cursor(cursor);
+                        if visual_dirty {
+                            self.runtime.dirty = true;
+                            self.runtime.render_now = !self.context.is_resizing();
+                        }
+                    }
                 }
                 ControlFlow::Continue
             }
             TabCommand::MouseDown { x, y, button } => {
                 let (x, y) = self.layout_point(x, y);
                 if matches!(button, crate::events::MouseButton::Left) {
-                    // A page a resident renderer retains takes the press there, every
-                    // press: focus and blur, a link under the pointer, activation, and
-                    // what they ask for come back as effects the broker judges. Nothing
-                    // here has a document to focus, and a link followed from here would
-                    // leave the renderer's focus where it was.
-                    if self.forward_input(InputEvent::PointerDown {
+                    // The page takes the press where its DOM is, every press: focus and blur, a
+                    // link under the pointer, activation, and what they ask for come back as
+                    // effects judged here.
+                    match self.forward_input(InputEvent::PointerDown {
                         x: x as f64,
                         y: y as f64,
                         button,
                     }) {
-                        self.runtime.dirty = true;
-                        return ControlFlow::Continue;
-                    }
-                    // Click-to-focus (or blur when the click lands on nothing focusable),
-                    // before any link activation.
-                    let focused = self.context.focus_at(x as f64, y as f64);
-                    if focused {
-                        self.emit_focus_changed();
-                    }
-                    if let Some(href) = self.context.hover_link_url.clone() {
-                        if let Some(url) = self.page_link_target(&href) {
-                            self.follow_link(url.to_string(), self.context.hover_link_policy);
+                        Some(taken) => self.runtime.render_now |= taken == InputTaken::Document { changed: true },
+                        // No document anywhere to focus; a renderer that keeps nothing between
+                        // renders gave the hover its link.
+                        None => {
+                            if let Some((href, policy)) = self.context.hover_link() {
+                                if let Some(url) = self.page_link_target(&href) {
+                                    self.follow_link(url.to_string(), policy);
+                                }
+                                return ControlFlow::Continue;
+                            }
                         }
-                        return ControlFlow::Continue;
                     }
-                    // Activation (checkbox/radio toggles) lands in the same render as the focus.
-                    let toggled = self.context.activate_at(x as f64, y as f64);
-                    if focused || toggled {
-                        self.runtime.render_now = true;
-                    }
-                    self.run_pending_submission();
-                    self.run_picker_request();
                 }
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
             TabCommand::KeyDown { key, modifiers, .. } => self.handle_key_down(&key, modifiers),
             TabCommand::TextInput { text } => {
-                if self.forward_input(InputEvent::Text { text: text.clone() }) {
-                    self.runtime.dirty = true;
-                    return ControlFlow::Continue;
-                }
-                if self.context.insert_text(&text) {
-                    self.runtime.render_now = true;
+                if let Some(taken) = self.forward_input(InputEvent::Text { text }) {
+                    self.runtime.render_now |= taken == InputTaken::Document { changed: true };
                 }
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
             TabCommand::PickerChanged { value } => {
-                if self.forward_input(InputEvent::PickerChanged { value: value.clone() }) {
-                    self.runtime.dirty = true;
-                    return ControlFlow::Continue;
-                }
-                if self.context.set_picker_value(&value) {
-                    self.runtime.dirty = true;
-                    self.runtime.render_now = true;
+                match self.forward_input(InputEvent::PickerChanged { value }) {
+                    Some(InputTaken::Renderer) => self.runtime.dirty = true,
+                    Some(InputTaken::Document { changed: true }) => {
+                        self.runtime.dirty = true;
+                        self.runtime.render_now = true;
+                    }
+                    _ => {}
                 }
                 ControlFlow::Continue
             }
             TabCommand::PickerClosed => {
-                if !self.forward_input(InputEvent::PickerClosed) {
-                    self.context.end_picker();
-                }
+                self.forward_input(InputEvent::PickerClosed);
                 ControlFlow::Continue
             }
             TabCommand::SetScroll { x, y } => {
@@ -2058,19 +2152,34 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 // the top where a failed load's reset left it, and also while a load runs: if it
                 // fails, the page left up is where the shell put it.
                 self.scroll_reset = false;
+                self.make_waiting_navigations_unscrolled((self.scroll_x, self.scroll_y));
                 self.apply_scroll(x, y);
                 ControlFlow::Continue
             }
             TabCommand::MouseUp { x, y, button } => {
                 let (x, y) = self.layout_point(x, y);
-                // Ends a gesture on either side; a resident renderer answers with the
-                // capture released.
-                self.forward_input(InputEvent::PointerUp {
+                // Ends a gesture where the page is; it answers with the capture released. A
+                // document half a resident renderer stands in for ends its own.
+                if self.forward_input(InputEvent::PointerUp {
                     x: x as f64,
                     y: y as f64,
                     button,
-                });
-                self.context.end_drag();
+                }) == Some(InputTaken::Renderer)
+                {
+                    self.context.end_drag();
+                }
+                self.runtime.dirty = true;
+                ControlFlow::Continue
+            }
+            // for the page's `keyup` listeners, which may change it; a resident renderer runs
+            // no scripts, so it is not sent there
+            TabCommand::KeyUp { key, modifiers, .. } if !self.remote_input_available() => {
+                if let Some(taken) = self.forward_input(InputEvent::KeyUp {
+                    key,
+                    modifiers: modifiers.bits(),
+                }) {
+                    self.runtime.render_now |= taken == InputTaken::Document { changed: true };
+                }
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
@@ -2148,6 +2257,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let origin = ScriptOrigin {
             url: self.script_origin(),
             line: 0,
+            element: None,
         };
         let limit = self.script_time_limit();
         let (finished, done) = oneshot::channel();
@@ -2322,6 +2432,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
             heap_bytes: self.zone_context.config_store.get_uint("scripting.heap_limit_bytes"),
             single_threaded: false,
         };
+        let navigator = script::Navigator::new(
+            crate::net::FetcherSettings::from_config(&self.zone_context.config_store).user_agent,
+            self.services.accept_language.as_deref(),
+        );
         let tab_id = self.tab_id;
         let console_tx = self.zone_context.engine_context.console_tx.clone();
         // the thread keeps this at the URL of the script that is running
@@ -2329,43 +2443,64 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let running = Arc::clone(&origin);
         let console: script::ConsoleSink = Arc::new(move |level, text| {
             script::log_console(level, &text);
+            #[cfg(all(test, feature = "js"))]
+            let gate = text.clone();
             let _ = console_tx.send(ConsoleMessage {
                 tab_id,
                 level,
                 text,
                 origin: running.lock().clone(),
             });
+            #[cfg(all(test, feature = "js"))]
+            script::test_gate::pass(&gate);
         });
 
-        Arc::new(script::ScriptThread::new(
-            Box::new(move || script::page_host(limits, console)),
+        let storage = script::page_storage(
+            Arc::clone(&self.services.storage),
+            self.services.partition_policy,
+            self.zone_id,
+            self.tab_id,
+        );
+
+        // what the page's scripts ask of the tab comes back with the thread they ran on, so the
+        // asks of a page that is gone are told apart
+        let ran_on = Arc::new(std::sync::OnceLock::<std::sync::Weak<script::ScriptThread>>::new());
+        let from = Arc::clone(&ran_on);
+        let asks = self.script_asks.clone();
+        let navigate: script::NavigationSink = Arc::new(move |navigation| {
+            if let Some(thread) = from.get() {
+                let _ = asks.send((thread.clone(), navigation));
+            }
+        });
+
+        let thread = Arc::new(script::ScriptThread::new(
+            Box::new(move || script::page_host::<C>(limits, &navigator, console, Some(storage), Some(navigate))),
+            crate::engine::page_lender::<C>(),
             origin,
-        ))
+        ));
+        let _ = ran_on.set(Arc::downgrade(&thread));
+        thread
     }
 
-    /// What the parser of the document `nav_id` loads runs its inline scripts through, and
-    /// `None` when they do not run. The script thread behind it becomes the tab's when the
-    /// navigation commits.
-    fn document_scripts(&mut self, nav_id: NavigationId) -> Option<Arc<dyn crate::html::ScriptHostSource>> {
+    /// Where the document `nav_id` loads is parsed, and its scripts run if they do. The thread
+    /// behind it becomes the tab's when the navigation commits, and goes with the document.
+    fn document_scripts(&mut self, nav_id: NavigationId) -> Arc<dyn crate::html::ScriptHostSource> {
         use crate::engine::script;
 
         self.pending_script = None;
-        if !cfg!(feature = "js") || !self.javascript_enabled() {
-            return None;
-        }
-
         let thread = self.new_script_thread();
         self.pending_script = Some((nav_id, Arc::clone(&thread)));
 
         let tab_id = self.tab_id;
         let event_tx = self.zone_context.event_tx.clone();
-        Some(Arc::new(script::ParserScripts {
+        Arc::new(script::DocumentScripts {
             thread,
+            scripts_run: cfg!(feature = "js") && self.javascript_enabled(),
             limit: self.script_time_limit(),
             on_error: Arc::new(move |error| {
                 let _ = event_tx.send(script_error_event(tab_id, error.clone()));
             }),
-        }))
+        })
     }
 
     fn script_time_limit(&self) -> Duration {
@@ -2456,40 +2591,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
         self.emit_history_changed();
     }
 
-    /// Forward Ctrl+C/X text to the embedder and relay a Ctrl+V as a paste request; the
-    /// embedder answers the latter with `TabCommand::TextInput`.
-    fn run_clipboard_traffic(&mut self) {
-        if let Some(text) = self.context.take_clipboard_write() {
-            self.send_event(EngineEvent::ClipboardWrite {
-                tab_id: self.tab_id,
-                text,
-            });
-        }
-        if self.context.take_paste_request() {
-            self.send_event(EngineEvent::PasteRequested { tab_id: self.tab_id });
-        }
-    }
-
-    /// Tell the embedder an input wants its picker, if the last click/key activated one.
-    fn run_picker_request(&mut self) {
-        if let Some(req) = self.context.take_picker_request() {
-            self.send_event(EngineEvent::PickerRequested {
-                tab_id: self.tab_id,
-                kind: req.kind,
-                x: req.anchor.x as f32,
-                y: req.anchor.y as f32,
-                width: req.anchor.width as f32,
-                height: req.anchor.height as f32,
-                value: req.value,
-                min: req.min,
-                max: req.max,
-                step: req.step,
-            });
-        }
-    }
-
-    /// Run a form submission the browsing context queued for the last click/key. Pushes a
-    /// history entry like any fresh navigation.
     /// Whether this tab's input goes to a resident renderer's retained page.
     fn remote_input_available(&self) -> bool {
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -2502,33 +2603,152 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
     }
 
-    /// Send one input event to the resident renderer retaining this tab's page.
-    /// False when there is none, so the caller handles the input in-process.
-    fn forward_input(&mut self, event: InputEvent) -> bool {
-        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-        {
-            self.context.remote_input(event)
+    /// A wheel turn nothing on the page took scrolls it. Zoomed in, the visual viewport moves
+    /// first; the layout viewport scrolls only with what is left once it reaches its edge.
+    fn wheel_scrolls_page(&mut self, wheel: PageWheel) -> ControlFlow {
+        let offset = self.visual.offset();
+        let (delta_x, delta_y) = self.visual.pan(wheel.delta_x as f64, wheel.delta_y as f64);
+        if self.visual.offset() != offset {
+            self.report_visual_viewport();
+            self.runtime.dirty = true;
+            self.runtime.render_now = true;
         }
-        #[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
-        {
-            let _ = event;
-            false
+        self.scroll_page_by(delta_x as f32, delta_y as f32, wheel.precise)
+    }
+
+    /// Apply what the document half on its thread answered, and act on what that asked of the
+    /// tab, as the same answers are acted on at once when it is here.
+    fn act_on_page_replies(&mut self) {
+        loop {
+            let due = self.context.page_replies_due();
+            if due {
+                let through = self
+                    .waiting_navigations
+                    .front()
+                    .map_or(u64::MAX, |waiting| waiting.after);
+                if let Err(gone) = self.context.apply_page_replies_through(through) {
+                    log::error!("Tab {:?}: the document thread is gone: {}", self.tab_id, gone.0);
+                    self.document_gone = Some(gone.0);
+                }
+            }
+            self.acting_on_replies = true;
+            let notes = self.context.take_page_notes();
+            if notes.focus_moved {
+                self.emit_focus_changed();
+                self.runtime.dirty = true;
+            }
+            self.runtime.dirty |= notes.dirty;
+            self.runtime.render_now |= notes.render_now;
+            if notes.scroll_moved {
+                // the document half clamped a scroll to a page shorter than the frame drawn;
+                // a wheel answered with it scrolls on from there
+                let (x, y) = self.context.scroll_xy();
+                self.scroll_x = x.round() as i32;
+                self.scroll_y = y.round() as i32;
+                self.scroll.reset(x, y);
+                self.scroll_anim_last = None;
+                self.runtime.dirty = true;
+            }
+            for wheel in notes.wheel {
+                let _ = self.wheel_scrolls_page(wheel);
+            }
+            if notes.diagnostics {
+                self.send_due_diagnostics();
+            }
+            // input answered here has had its effects acted on already
+            if due {
+                self.apply_input_effects();
+            }
+            self.acting_on_replies = false;
+            let mut landed = false;
+            while self
+                .waiting_navigations
+                .front()
+                .is_some_and(|waiting| self.context.page_answered() >= waiting.after)
+            {
+                if let Some(waiting) = self.waiting_navigations.pop_front() {
+                    self.make_waiting_navigation(waiting);
+                    landed = true;
+                }
+            }
+            // the answers after the one that landed are acted on in turn
+            if !landed || !self.context.page_replies_due() || self.document_gone.is_some() {
+                break;
+            }
         }
     }
 
-    /// Act on what input passes asked for, each judged first (see
+    /// Make a navigation that waited for the answers before it, now that they were acted on:
+    /// in their order, so it does not wait again.
+    fn make_waiting_navigation(&mut self, waiting: WaitingNavigation) {
+        let acting = std::mem::replace(&mut self.acting_on_replies, true);
+        self.navigate_request(
+            waiting.url.to_string(),
+            waiting.method,
+            waiting.body,
+            waiting.history,
+            waiting.initiator.as_ref(),
+            waiting.referrer_policy,
+            waiting.cache_mode,
+        );
+        self.acting_on_replies = acting;
+    }
+
+    /// A command that reads the URL or history, or moves in it, comes after the fragment
+    /// navigations still waiting for the document thread's answers: they are made now, as they
+    /// would have been before it here.
+    fn make_waiting_navigations(&mut self) {
+        // What the thread answered already, the frame a fragment's target is looked up in
+        // among it, is acted on first: here it would have been before the command came.
+        if !self.waiting_navigations.is_empty() {
+            self.act_on_page_replies();
+        }
+        self.make_all_waiting_navigations();
+    }
+
+    fn make_all_waiting_navigations(&mut self) {
+        for navigation in std::mem::take(&mut self.waiting_navigations) {
+            self.make_waiting_navigation(navigation);
+        }
+    }
+
+    /// The user scrolled at the tab, from `from`: the fragment navigations still waiting for
+    /// the document thread's answers are made now, without their scroll, so the user's wins.
+    fn make_waiting_navigations_unscrolled(&mut self, from: (i32, i32)) {
+        if self.waiting_navigations.is_empty() {
+            return;
+        }
+        self.unscrolled = Some(from);
+        self.make_all_waiting_navigations();
+        self.unscrolled = None;
+    }
+
+    /// Send one input event to the page, where its DOM is, and act on what it asked for so far.
+    /// `None` when nothing holds the page, so the caller handles what it can itself.
+    fn forward_input(&mut self, event: InputEvent) -> Option<InputTaken> {
+        let taken = self.context.input(event)?;
+        self.apply_input_effects();
+        Some(taken)
+    }
+
+    /// Act on what the page's input asked for, each judged first (see
     /// [`remote_effects`](crate::engine::tab::remote_effects)).
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    fn apply_remote_effects(&mut self) {
+    fn apply_input_effects(&mut self) {
         use crate::engine::tab::remote_effects::{action_for, Action};
         let viewport = (
             self.context.viewport().width as f64,
             self.context.viewport().height as f64,
         );
-        for (provenance, effect) in self.context.take_remote_effects() {
-            match action_for(effect, provenance, self.current_url.as_ref(), viewport) {
+        let from_renderer = self.remote_input_available();
+        for (provenance, effect) in self.context.take_input_effects() {
+            match action_for(
+                effect,
+                provenance,
+                self.current_url.as_ref(),
+                from_renderer.then_some(viewport),
+            ) {
                 Ok(Action::Focus { focused, editable }) => {
-                    self.remote_focus = focused.then_some(editable);
+                    self.page_focus = focused.then_some(editable);
                     self.send_event(EngineEvent::FocusChanged {
                         tab_id: self.tab_id,
                         focused,
@@ -2586,8 +2806,14 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     text,
                 }),
                 Ok(Action::PasteRequested) => self.send_event(EngineEvent::PasteRequested { tab_id: self.tab_id }),
-                Ok(Action::Capture(pointer)) => self.remote_capture = pointer,
-                Err(why) => log::warn!("the renderer asked for {why}; ignored"),
+                Ok(Action::Capture(pointer)) => self.page_capture = pointer,
+                Ok(Action::ScrollKey(key)) => {
+                    let _ = self.scroll_by_key(key);
+                }
+                // A page parsed here asking for what it may not reach is a refused link of its own;
+                // a renderer asking for it is one gone wrong.
+                Err(why) if from_renderer => log::warn!("the renderer asked for {why}; ignored"),
+                Err(why) => log::debug!("the page asked for {why}; not done"),
             }
         }
     }
@@ -2651,54 +2877,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
         });
     }
 
-    fn run_pending_submission(&mut self) {
-        if let Some(report) = self.context.take_invalid_report() {
-            match report.anchor {
-                Some((bounds, layer)) => {
-                    // The submit gave the control the focus; a renderer process reports that with
-                    // its effects.
-                    self.emit_focus_changed();
-                    self.report_invalid(bounds, layer, report.message);
-                }
-                None => log::warn!(
-                    "Tab[{:?}] an invalid form control that is not rendered stopped a submit",
-                    self.tab_id
-                ),
-            }
-        }
-        let Some(sub) = self.context.take_submission() else {
-            return;
-        };
-        // A form is the page navigating, like a link: `action="file:///"`,
-        // `data:` or `gosub://` from a web page goes nowhere.
-        let allowed = self
-            .current_url
-            .as_ref()
-            .is_some_and(|current| crate::engine::tab::page_may_navigate(current, &sub.url));
-        if !allowed {
-            log::debug!(
-                "form submission to {} not followed: scheme not allowed from a page",
-                sub.url
-            );
-            return;
-        }
-        let (method, body) = if sub.post {
-            (Method::POST, sub.body.map(form_request_body))
-        } else {
-            (Method::GET, None)
-        };
-        let initiator = self.current_url.clone();
-        self.navigate_request(
-            sub.url.to_string(),
-            method,
-            body,
-            HistoryIntent::Push,
-            initiator.as_ref(),
-            sub.referrer_policy,
-            CacheMode::Default,
-        );
-    }
-
     /// Emit `CursorChanged` if the shape differs from the last one reported.
     fn report_cursor(&mut self, cursor: CursorShape) {
         if cursor != self.reported_cursor {
@@ -2741,7 +2919,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// history like a real navigation would (fresh navigations push, traversals just moved
     /// the cursor), scrolls to the indicated part, and reports the navigation as finished so
     /// the shell updates its address bar.
-    fn navigate_same_document(&mut self, url: Url, history: HistoryIntent) {
+    ///
+    /// `key` is the state key the page's realm gave a new entry (`location.hash`); one the tab
+    /// makes, for a fragment the user followed, has [`TAB_STATE_KEYS`] set.
+    fn navigate_same_document(&mut self, url: Url, history: HistoryIntent, key: Option<u64>) {
         let nav_id = NavigationId::new();
         self.send_event(EngineEvent::Navigation {
             tab_id: self.tab_id,
@@ -2753,26 +2934,61 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
         match history {
             HistoryIntent::Push => {
-                self.save_scroll();
+                match self.unscrolled {
+                    Some((x, y)) => {
+                        if let Some(entry) = self.document_entry.filter(|_| self.scroll_settled()) {
+                            self.history.set_entry_scroll(entry, x, y);
+                        }
+                    }
+                    None => self.save_scroll(),
+                }
                 // The new entry holds the same document, so the answer to a POST still.
                 let post = self
                     .document_entry
                     .and_then(|e| self.history.entry(e))
                     .is_some_and(|e| e.post);
-                let entry = self.history.push(url.clone(), Some(self.title.clone()));
-                self.history.set_post(entry, post);
+                let entry = self.history.push_within(
+                    self.script_page,
+                    MAX_DOCUMENT_ENTRIES,
+                    url.clone(),
+                    Some(self.title.clone()),
+                );
+                if let Some(entry) = entry {
+                    self.history.set_post(entry, post);
+                    let key = key.unwrap_or(TAB_STATE_KEYS | entry.0 as u64);
+                    self.history.set_document(entry, Some(self.script_page), Some(key));
+                }
             }
-            HistoryIntent::Reload | HistoryIntent::Replace | HistoryIntent::Traverse(_) | HistoryIntent::StandIn => {}
+            HistoryIntent::Replace => self.history.replace_current_url(url.clone()),
+            HistoryIntent::Reload | HistoryIntent::Traverse(_) | HistoryIntent::StandIn => {}
         }
         self.document_entry = self.history.current();
         self.scroll_reset = false;
-        self.current_url = Some(url.clone());
+        let before = self.current_url.replace(url.clone());
+        if let Some(before) = before {
+            let state = match history {
+                // a key of the shown document's realm only: one made by an earlier document of
+                // the entry names another state here
+                HistoryIntent::Traverse(entry) => match self.history.entry(entry) {
+                    Some(e) if e.document == Some(self.script_page) => e.state,
+                    _ => Some(gosub_js_api::history::NOT_THIS_DOCUMENTS),
+                },
+                // the new entry's, which the realm counts; the replaced one keeps its own, so
+                // the realm stays where it is
+                HistoryIntent::Push | HistoryIntent::Replace => self.history.current_entry().and_then(|e| e.state),
+                _ => None,
+            };
+            self.context
+                .same_document_navigated(before.to_string(), url.to_string(), state);
+        }
 
         // Layout already exists, so the target can be scrolled to right away. A traversal to
         // an entry restores its saved offset instead (the user may have scrolled after
         // arriving at the fragment).
         let target = match history {
             HistoryIntent::Traverse(entry) => self.history.entry(entry).map(|e| e.scroll),
+            // the user scrolled at the tab since it was asked for
+            _ if self.unscrolled.is_some() => None,
             _ => url
                 .fragment()
                 .and_then(|f| self.context.fragment_target_y(f))
@@ -2788,6 +3004,170 @@ impl<C: RenderConfiguration> TabWorker<C> {
             event: NavigationEvent::Finished { nav_id, url },
         });
         self.emit_history_changed();
+    }
+
+    /// Whether `entry` is one of the shown document's own (see `HistoryEntry::document`).
+    fn shows_document_of(&self, entry: HistoryEntryId) -> bool {
+        !self.is_loading
+            && !self.stand_in
+            && self
+                .history
+                .entry(entry)
+                .is_some_and(|e| e.document == Some(self.script_page))
+    }
+
+    /// What a page's scripts asked of the tab: carried out for the current document, kept
+    /// for the one a navigation is loading, dropped for a page that is gone.
+    fn on_script_ask(&mut self, (from, navigation): ScriptAsk) {
+        let ran_on =
+            |thread: &Arc<crate::engine::script::ScriptThread>| std::ptr::eq(from.as_ptr(), Arc::as_ptr(thread));
+        if self.script.as_ref().is_some_and(ran_on) {
+            self.script_navigate(navigation);
+        } else if self.pending_script.as_ref().is_some_and(|(_, thread)| ran_on(thread)) {
+            self.waiting_script_asks.push((from, navigation));
+        }
+    }
+
+    /// `history.pushState` / `replaceState` (HTML 7.4.3, "URL and history update steps"): an
+    /// entry of the shown document, without a load or an event, and the address shows it. A
+    /// push past [`MAX_DOCUMENT_ENTRIES`] drops the document's oldest entry.
+    /// `history.go`: a traversal as the back and forward buttons make, or a reload for 0.
+    fn script_navigate(&mut self, navigation: ScriptNavigation) {
+        let (url, state, push) = match navigation {
+            ScriptNavigation::Push { url, state } => (url, state, true),
+            ScriptNavigation::Replace { url, state } => (url, state, false),
+            ScriptNavigation::Traverse(0) => {
+                let _ = self.handle_tab_command(TabCommand::Reload { ignore_cache: false });
+                return;
+            }
+            ScriptNavigation::Traverse(delta) => {
+                self.traverse_by(delta);
+                return;
+            }
+            ScriptNavigation::Fragment { url, push } => {
+                let intent = if push.is_some() {
+                    HistoryIntent::Push
+                } else {
+                    HistoryIntent::Replace
+                };
+                match Url::parse(&url) {
+                    // the realm made its entry already: it does not wait behind the others
+                    Ok(url) if self.is_same_document(&url) => self.navigate_same_document(url, intent, push),
+                    _ if !self.page_may_navigate_to(&url) => {}
+                    _ => {
+                        let initiator = self.current_url.clone();
+                        self.navigate_request(
+                            url,
+                            Method::GET,
+                            None,
+                            intent,
+                            initiator.as_ref(),
+                            None,
+                            CacheMode::Default,
+                        );
+                    }
+                }
+                return;
+            }
+            ScriptNavigation::Submit { form, submitter } => {
+                self.context.submit_form(form, submitter);
+                self.apply_input_effects();
+                return;
+            }
+            ScriptNavigation::Navigate {
+                url,
+                replace,
+                referrer_policy,
+            } => {
+                if !self.page_may_navigate_to(&url) {
+                    return;
+                }
+                let intent = if replace {
+                    HistoryIntent::Replace
+                } else {
+                    HistoryIntent::Push
+                };
+                let initiator = self.current_url.clone();
+                // the clicked link's policy, as a pointer click on it has
+                let referrer_policy = referrer_policy.as_deref().and_then(crate::html::policy_token);
+                self.navigate_request(
+                    url,
+                    Method::GET,
+                    None,
+                    intent,
+                    initiator.as_ref(),
+                    referrer_policy,
+                    CacheMode::Default,
+                );
+                return;
+            }
+        };
+        // The realm checked the URL may be rewritten to ("can have its URL rewritten"); the
+        // entry must still be the shown document's, which a traversal on its way has left.
+        let Some(entry) = self.document_entry.filter(|&e| Some(e) == self.history.current()) else {
+            return;
+        };
+        let Ok(url) = Url::parse(&url) else {
+            return;
+        };
+        if self.is_loading || self.stand_in {
+            return;
+        }
+        if push {
+            self.save_scroll();
+            let post = self.history.entry(entry).is_some_and(|e| e.post);
+            if let Some(new) = self.history.push_within(
+                self.script_page,
+                MAX_DOCUMENT_ENTRIES,
+                url.clone(),
+                Some(self.title.clone()),
+            ) {
+                self.history.set_post(new, post);
+                self.history.set_document(new, Some(self.script_page), Some(state));
+                self.document_entry = Some(new);
+            }
+        } else {
+            self.history.replace_current_url(url.clone());
+            self.history.set_document(entry, Some(self.script_page), Some(state));
+        }
+        self.current_url = Some(url);
+        self.emit_history_changed();
+    }
+
+    /// Whether a script of the shown page may take the tab to `url`: as a link may (see
+    /// [`crate::engine::tab::page_may_navigate`]).
+    fn page_may_navigate_to(&self, url: &str) -> bool {
+        let allowed = match (self.current_url.as_ref(), Url::parse(url)) {
+            (Some(current), Ok(to)) => crate::engine::tab::page_may_navigate(current, &to),
+            _ => false,
+        };
+        if !allowed {
+            log::debug!("script navigation to {url} not followed: scheme not allowed from a page");
+        }
+        allowed
+    }
+
+    /// `delta` entries back (negative) or forward, as that many presses of the buttons; nothing
+    /// when there are not that many.
+    fn traverse_by(&mut self, delta: i32) {
+        self.make_waiting_navigations();
+        self.save_scroll();
+        let before = self.history.clone();
+        let mut target = None;
+        for _ in 0..delta.unsigned_abs() {
+            target = if delta < 0 {
+                self.history.go_back()
+            } else {
+                self.history.go_forward(None)
+            };
+            if target.is_none() {
+                self.history = before;
+                return;
+            }
+        }
+        if let Some(entry) = target {
+            self.traverse_history(entry);
+        }
     }
 
     /// Set the scroll offset immediately (clamped by the context) and re-render.
@@ -2858,6 +3238,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
             Ok(u) => u,
             Err(_) => return,
         };
+        let asked = history;
+        // A navigation asked for at a command comes after those still waiting: they are made
+        // first, so what follows reads the URL and history they leave. One to a fragment of
+        // this document waits behind them instead.
+        let waits_too = matches!(history, HistoryIntent::Push | HistoryIntent::Replace)
+            && url.fragment().is_some()
+            && self.is_same_document(&url);
+        if !self.acting_on_replies && !waits_too {
+            self.make_waiting_navigations();
+        }
 
         // To the document's own URL, by the user or a page of the same origin, the navigation
         // takes the current entry's place (HTML's navigate: "replace"). Only while the cursor
@@ -2883,13 +3273,44 @@ impl<C: RenderConfiguration> TabWorker<C> {
             HistoryIntent::Reload => false,
             HistoryIntent::Push | HistoryIntent::Replace => url.fragment().is_some() && self.is_same_document(&url),
             // Only within the document an entry holds: none of a restored history's entries
-            // holds the page from before it, though it may be at the same address.
-            HistoryIntent::Traverse(_) => self.document_entry.is_some() && self.is_same_document(&url),
+            // holds the page from before it, though it may be at the same address. An entry the
+            // document made of itself (`history.pushState`) may differ in more than the fragment.
+            HistoryIntent::Traverse(entry) => {
+                self.document_entry.is_some() && (self.is_same_document(&url) || self.shows_document_of(entry))
+            }
             HistoryIntent::StandIn => false,
         };
         if same_document {
-            self.navigate_same_document(url, history);
+            // The document half on its thread still owes answers to what was asked of it before
+            // (a key's scroll, a link followed by the keyboard): the navigation comes after
+            // them, as it does here (`act_on_page_replies`). A traversal is the user's and does
+            // not wait.
+            if !matches!(history, HistoryIntent::Traverse(_))
+                && self.context.page_on_thread()
+                && !self.acting_on_replies
+                && self.context.page_replies_due()
+            {
+                self.waiting_navigations.push_back(WaitingNavigation {
+                    after: self.context.page_seq(),
+                    url,
+                    method,
+                    body,
+                    history: asked,
+                    initiator: initiator.cloned(),
+                    referrer_policy,
+                    cache_mode,
+                });
+                return;
+            }
+            self.navigate_same_document(url, history, None);
             return;
+        }
+        if self.acting_on_replies {
+            // An answer asked for this one: those waiting were asked for after it, and are
+            // made right after it, as they would be here.
+            for waiting in &mut self.waiting_navigations {
+                waiting.after = 0;
+            }
         }
 
         // Leaving the current entry: remember where the user was so back/forward can restore
@@ -3053,7 +3474,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
             scripting,
             ..self.context.media_environment()
         };
-        let scripts = self.document_scripts(nav_id);
+        let scripts = Some(self.document_scripts(nav_id));
+        // the size of an image a script asks about is read where layout decodes it
+        let image_decoder = crate::engine::context::image_decoder_from(&self.zone_context.config_store);
 
         let span = tracing::info_span!(
             "tab_nav",
@@ -3131,6 +3554,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 capture_source,
                 scripting,
                 scripts,
+                image_decoder.clone(),
             );
 
             // The URL a source-only document lands on: the response's, after redirects.
@@ -3253,6 +3677,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// Right after a load of the current entry failed, HTML at that entry's address is the
     /// shell's page for the failure: it stands in for the entry instead of adding one.
     fn begin_local_load(&mut self, source: HtmlSource, url: Url) {
+        self.make_waiting_navigations();
         let intent = if self.is_error && self.history.current_entry().is_some_and(|e| e.url == url) {
             HistoryIntent::StandIn
         } else {
@@ -3454,7 +3879,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
             scripting,
             ..self.context.media_environment()
         };
-        let scripts = self.document_scripts(nav_id);
+        let scripts = Some(self.document_scripts(nav_id));
+        // the size of an image a script asks about is read where layout decodes it
+        let image_decoder = crate::engine::context::image_decoder_from(&self.zone_context.config_store);
         // The engine's own pages are parsed here too: they are the ones allowed to
         // fall back to in-process rendering, which needs a document. `LoadHtml`
         // content is the embedder's page and goes to the renderer like any other.
@@ -3546,6 +3973,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 source_only,
                 scripting,
                 scripts,
+                image_decoder.clone(),
             );
 
             match hooks.html.parse_bytes(req, handle, meta, html.as_bytes()).await {
@@ -3670,6 +4098,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
             self.runtime.dirty = true;
         }
 
+        // What the document half on its thread answered meanwhile. This tick renders what it
+        // asks for: a render now is not owed after it. Before the smooth scroll steps, so a
+        // wheel turn that came back starts its animation in this tick.
+        let render_now = self.runtime.render_now;
+        self.act_on_page_replies();
+        self.runtime.render_now = render_now;
+
         // Advance an in-flight smooth scroll: ease the engine scroll one step toward its target and
         // keep the frame loop alive (mark dirty) until it settles exactly on the target. Dormant
         // unless the scroll behavior is animated - `Instant` applies moves synchronously in the
@@ -3718,7 +4153,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
             // Before the effects: an invalid control is placed at the offset the frame shows.
             self.follow_clamped_scroll();
-            self.apply_remote_effects();
+            self.apply_input_effects();
             self.publish_remote_script_reports();
         }
         // A zoom that has held still is drawn again, sharp at its scale.
@@ -4362,6 +4797,9 @@ fn take_ready<T>(done: &mut RemoteScriptsDone<T>, published: &mut u64, current: 
 
 /// A script's answer from the script thread: the page it was sent to, and its value.
 type LocalScriptReply = (u64, Result<serde_json::Value, ScriptError>);
+
+/// What a page's scripts asked of the tab, and the thread they ran on.
+type ScriptAsk = (std::sync::Weak<crate::engine::script::ScriptThread>, ScriptNavigation);
 
 /// The event for the answer of a script that ran here. As a renderer's answer: one for a
 /// page that is gone is an error.

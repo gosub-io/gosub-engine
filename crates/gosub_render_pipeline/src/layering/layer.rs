@@ -6,7 +6,7 @@ use crate::render::backend::{StickyConstraint, TileAnchor};
 use gosub_interface::style::{ComputedStyle, Display, Float, LengthPercentageAuto, Position, Prop, ZIndex};
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
-use std::ops::AddAssign;
+use std::ops::{AddAssign, ControlFlow};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -129,15 +129,58 @@ impl LayerList {
     /// Topmost element at the given viewport coordinates. Element boxes are in page space, so a
     /// scrolling layer is hit-tested at `viewport + scroll`, a `fixed` layer at the raw viewport.
     pub fn find_element_at(&self, vp_x: f64, vp_y: f64, scroll_x: f64, scroll_y: f64) -> Option<LayoutElementId> {
+        let mut hit = None;
+        self.walk_hit_targets(Some((vp_x, vp_y, scroll_x, scroll_y)), |target| {
+            if self.is_visible(target.dom_node_id) {
+                hit = Some(target.element);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        hit
+    }
+
+    /// Every box a point can hit, topmost first, hidden or not: the order
+    /// [`Self::find_element_at`] tries them in, so the first that [contains](HitTarget::contains)
+    /// a point and [is visible](Self::is_visible) is the one it finds. Whether a box is hidden is
+    /// left to the hit: a paint-only repaint restyles boxes on the same list.
+    pub fn hit_targets(&self) -> Vec<HitTarget> {
+        let mut targets = Vec::new();
+        self.walk_hit_targets(None, |target| {
+            targets.push(HitTarget {
+                element: target.element,
+                node: target.dom_node_id,
+                anchor: target.anchor,
+                placement: target.placement.cloned(),
+                margin_box: target.margin_box,
+            });
+            ControlFlow::Continue(())
+        });
+        targets
+    }
+
+    /// A hidden box is not a hit target; the point falls through to whatever is under it
+    /// (css-ui-4 §5.1 via `visibility`). Reads the computed style, so asked only when needed.
+    pub fn is_visible(&self, node: NodeId) -> bool {
+        self.layout_tree.render_tree.doc.computed_style(node).is_visible()
+    }
+
+    /// The boxes a point may hit, topmost first, visible or not; with `at` (viewport x, y,
+    /// scroll x, y) only those under that point. The collapsed-border overlay is left out.
+    fn walk_hit_targets(
+        &self,
+        at: Option<(f64, f64, f64, f64)>,
+        mut f: impl FnMut(HitTargetRef<'_>) -> ControlFlow<()>,
+    ) {
+        let layers = self.layers.read();
         // This assumes that the layers are ordered from top to bottom
         for layer_id in self.layer_ids.read().iter().rev() {
-            let binding = self.layers.read();
-            let Some(layer) = binding.get(layer_id) else {
+            let Some(layer) = layers.get(layer_id) else {
                 continue;
             };
-
-            let (x, y) = viewport_to_page(layer.anchor, vp_x, vp_y, scroll_x, scroll_y);
-
+            // The point on the page as this layer sees it.
+            let on_page = at
+                .map(|(vp_x, vp_y, scroll_x, scroll_y)| viewport_to_page(layer.anchor, vp_x, vp_y, scroll_x, scroll_y));
             for element_id in layer.elements.iter().rev() {
                 let Some(layout_element) = self.layout_tree.get_node_by_id(*element_id) else {
                     log::warn!("Layout element {:?} not found during hit test", element_id);
@@ -150,26 +193,25 @@ impl LayerList {
                 ) {
                     continue;
                 }
-                let box_model = &layout_element.box_model;
-                // In the element's own coordinates, past its clips and through its transforms.
-                let Some((x, y)) = self.to_local(*element_id, x, y) else {
-                    continue;
-                };
-
-                // @TODO: use rtree for this
-                if box_model.margin_box.contains(x, y) {
-                    // A hidden box is not a hit target; the point falls through to whatever
-                    // is under it (css-ui-4 §5.1 via `visibility`).
-                    let doc = &self.layout_tree.render_tree.doc;
-                    if !doc.computed_style(layout_element.dom_node_id).is_visible() {
+                let placement = self.placement(*element_id);
+                let margin_box = layout_element.box_model.margin_box;
+                if let Some((x, y)) = on_page {
+                    if !on_box(placement, margin_box, x, y) {
                         continue;
                     }
-                    return Some(*element_id);
+                }
+                let target = HitTargetRef {
+                    element: *element_id,
+                    anchor: layer.anchor,
+                    placement,
+                    margin_box,
+                    dom_node_id: layout_element.dom_node_id,
+                };
+                if f(target).is_break() {
+                    return;
                 }
             }
         }
-
-        None
     }
 
     /// Sticky constraint for a `position: sticky` element, else `None`. The cage should be the
@@ -572,6 +614,46 @@ fn read_px(style: &ComputedStyle, prop: Prop, inset: LengthPercentageAuto) -> Op
         return None;
     }
     inset.to_px().map(f64::from)
+}
+
+/// A box a point can hit, as [`LayerList::hit_targets`] lists them.
+#[derive(Clone, Debug)]
+pub struct HitTarget {
+    pub element: LayoutElementId,
+    /// The node laid out into the box: a pseudo-element's own id for a generated box.
+    pub node: NodeId,
+    /// How the box's layer moves with the scroll.
+    pub anchor: TileAnchor,
+    /// The clips and transforms between the page and the box; `None` is the page itself.
+    pub placement: Option<Placement>,
+    /// In the box's own coordinates.
+    pub margin_box: Rect,
+}
+
+impl HitTarget {
+    /// Whether viewport point (`vp_x`, `vp_y`) at scroll (`scroll_x`, `scroll_y`) is on the box:
+    /// inside its margin box, past its clips and through its transforms.
+    pub fn contains(&self, vp_x: f64, vp_y: f64, scroll_x: f64, scroll_y: f64) -> bool {
+        let (x, y) = viewport_to_page(self.anchor, vp_x, vp_y, scroll_x, scroll_y);
+        on_box(self.placement.as_ref(), self.margin_box, x, y)
+    }
+}
+
+/// A [`HitTarget`] borrowed from its list, for a hit test on the list itself.
+struct HitTargetRef<'a> {
+    element: LayoutElementId,
+    anchor: TileAnchor,
+    placement: Option<&'a Placement>,
+    margin_box: Rect,
+    dom_node_id: NodeId,
+}
+
+/// Whether page point (`x`, `y`) is inside `margin_box` once past the clips and transforms of
+/// `placement` (`None` is the page itself).
+fn on_box(placement: Option<&Placement>, margin_box: Rect, x: f64, y: f64) -> bool {
+    placement
+        .map_or(Some((x, y)), |placement| placement.to_local(x, y))
+        .is_some_and(|(x, y)| margin_box.contains(x, y))
 }
 
 /// A viewport point in the page coordinates of a layer anchored by `anchor`: the composite

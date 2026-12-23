@@ -24,6 +24,8 @@ indexmap = { version = "2.13.0", optional = true }
 
 [dev-dependencies]
 simple_logger = { workspace = true }
+# The selector matcher's tests run against real parsed documents.
+gosub_html5 = { path = "../gosub_html5", registry = "gosub" }
 criterion = { workspace = true, features = ["html_reports"] }
 
 [[bench]]

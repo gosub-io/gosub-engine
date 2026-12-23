@@ -3000,6 +3000,16 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             html("<html><body><script>var q = 5; console.log('quiet')</script></body></html>"),
             html("<html><body><script>var q = 50; console.log('other')</script></body></html>"),
         );
+        // a host function as the job: V8 runs it before it would see a request to end
+        let ended = html(
+            "<html><body><script>Promise.resolve('job of an ended script').then(console.log); \
+             for (;;) {}</script><script>console.log('after')</script></body></html>",
+        );
+        let threw = html(
+            "<html><body><script>Promise.resolve().then(() => console.log('job')); missing()</script>\
+             <script>Promise.resolve().then(() => { for (;;) {} }); missing()</script>\
+             <script>console.log('after')</script></body></html>",
+        );
         // Tall only where the noscript elements' contents are markup (the stylesheet in the
         // head) and shown (the paragraph it sizes): parsed and styled without scripting.
         let noscript = html(
@@ -3012,6 +3022,8 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             ("/late.js", late.0, late.1, late.2),
             ("/quiet", quiet.0, quiet.1, quiet.2),
             ("/other", other.0, other.1, other.2),
+            ("/ended", ended.0, ended.1, ended.2),
+            ("/threw", threw.0, threw.1, threw.2),
             ("/noscript", noscript.0, noscript.1, noscript.2),
             (
                 "/tall.css",
@@ -3160,6 +3172,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                     vec![r#"value: {"a":[1,"x"],"b":null}"#, "from a command"],
                 ),
                 ("throw new Error('boom')", vec!["error: Error: boom"]),
+                ("2n ** 100n", vec![r#"value: "1267650600228229401496703205376""#]),
                 ("var kept = 'kept'; undefined", vec!["value: null"]),
             ];
             // the answer, then the lines the script wrote ahead of it
@@ -3263,6 +3276,41 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             println!("page scripts, 24 commands and 2 runaway scripts ran in the renderer ({took:?} for the runaways)");
 
+            // A script that threw and whose promise jobs were ended: the ending is what
+            // comes back, so the page can tell it ran out of time.
+            run_script!("Promise.resolve().then(() => { for (;;) {} }); missing()");
+            match next_answer!("the answer of a script that threw before its runaway promise jobs") {
+                Ok(line) if line == "error: script execution was terminated" => {}
+                other => {
+                    eprintln!("a script that threw before its runaway promise jobs: {other:?}");
+                    return 1;
+                }
+            }
+
+            // The promise jobs of a script that was ended never run, also not in the
+            // checkpoint of a script after it: neither one that loops nor one that would
+            // change the page.
+            run_script!("Promise.resolve().then(() => { for (;;) {} }); for (;;) {}");
+            run_script!("1 + 1");
+            run_script!("seen = 0; Promise.resolve().then(() => { seen = 1 }); for (;;) {}");
+            run_script!("1");
+            run_script!("seen");
+            for expected in [
+                "error: script execution was terminated",
+                "value: 2.0",
+                "error: script execution was terminated",
+                "value: 1.0",
+                "value: 0.0",
+            ] {
+                match next_answer!("the answers around a script ended with promise jobs queued") {
+                    Ok(line) if line == expected => {}
+                    other => {
+                        eprintln!("after a script ended with promise jobs queued: {other:?} where {expected:?} was due");
+                        return 1;
+                    }
+                }
+            }
+
             // The time limit covers a script and its promise jobs together: one that
             // spends two thirds of it leaves its jobs the last third, not a limit of
             // their own.
@@ -3355,6 +3403,62 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             );
             run_script!(undrawn, "q");
             expect_said!("a script in the page that replaced it", "value: 50.0", "other");
+
+            // A script of the parse that is ended: the checkpoint the parser has after it
+            // runs none of its promise jobs.
+            if let Err(e) = engine.settings().set("scripting.max_run_ms", Setting::UInt(300)) {
+                eprintln!("could not set the script time limit: {e}");
+                return 1;
+            }
+            if undrawn.navigate(format!("http://127.0.0.1:{port}/ended")).await.is_err() {
+                eprintln!("navigate failed");
+                return 1;
+            }
+            finished!(undrawn);
+            run_script!(undrawn, "1");
+            expect_said!(
+                "a page whose script was ended with promise jobs queued",
+                "error: script execution was terminated"
+            );
+            expect_said!("a page whose script was ended with promise jobs queued", "value: 1.0", "after");
+            // Scripts of the parse that threw: the exception is reported, their promise jobs
+            // still run, and jobs that are ended report that as well, as in the script thread.
+            if undrawn.navigate(format!("http://127.0.0.1:{port}/threw")).await.is_err() {
+                eprintln!("navigate failed");
+                return 1;
+            }
+            finished!(undrawn);
+            run_script!(undrawn, "1");
+            expect_said!(
+                "a page whose scripts threw before their promise jobs",
+                "error: ReferenceError: missing is not defined"
+            );
+            expect_said!(
+                "a page whose scripts threw before their promise jobs",
+                "error: ReferenceError: missing is not defined"
+            );
+            expect_said!(
+                "a page whose scripts threw before their promise jobs",
+                "error: script execution was terminated"
+            );
+            expect_said!(
+                "a page whose scripts threw before their promise jobs",
+                "value: 1.0",
+                "job",
+                "after"
+            );
+            // and back, for what follows
+            if let Err(e) = engine.settings().set("scripting.max_run_ms", Setting::UInt(3000)) {
+                eprintln!("could not set the script time limit: {e}");
+                return 1;
+            }
+            if undrawn.navigate(format!("http://127.0.0.1:{port}/other")).await.is_err() {
+                eprintln!("navigate failed");
+                return 1;
+            }
+            finished!(undrawn);
+            run_script!(undrawn, "q");
+            expect_said!("the page that replaced it, again", "value: 50.0", "other");
 
             // JavaScript off: the renderer parses without scripting (a noscript element's
             // contents are markup, here a stylesheet and the paragraph it makes tall), shows

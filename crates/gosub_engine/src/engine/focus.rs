@@ -108,8 +108,8 @@ fn is_labelable<C: RenderConfiguration>(doc: &EngineDocument<C>, id: NodeId) -> 
 /// The control a `<label>` activates: its `for` target, else the first descendant control.
 /// A `for` that matches nothing in the label's tree labels nothing (HTML 4.10.4).
 fn label_control<C: RenderConfiguration>(doc: &EngineDocument<C>, label: NodeId) -> Option<NodeId> {
-    if let Some(f) = doc.attribute(label, "for") {
-        let target = doc.node_by_named_id_in(doc.tree_root(label), f)?;
+    if let Some(f) = doc.attributes(label).and_then(|a| a.get_dom("for")) {
+        let target = doc.node_by_dom_id_in(doc.tree_root(label), f)?;
         return (is_labelable(doc, target) && focusability(doc, target) != Focusability::No).then_some(target);
     }
     let mut stack: Vec<NodeId> = doc.children(label).iter().rev().copied().collect();
@@ -283,6 +283,32 @@ mod tests {
         assert_eq!(click_target(&doc, label), Some(inner));
     }
 
+    /// `for` and the control's id compare code units: a lone surrogate in both matches, and
+    /// U+FFFD in its place is another id.
+    #[test]
+    fn a_label_for_with_a_lone_surrogate_finds_its_control() {
+        use gosub_shared::dom_string::DomString;
+        let mut doc = gosub_html5::html_compile::<crate::html::DefaultRenderConfig>(
+            r#"<label id="l">L</label><input id="c"><input id="r"><label id="pl" for="x">P</label><input id="x">"#,
+        );
+        let [label, control, replaced, plain_label, plain] =
+            ["l", "c", "r", "pl", "x"].map(|id| doc.node_by_named_id(id).unwrap());
+        let lone = DomString::from_utf16(&[0x63, 0xDC00]);
+        doc.set_attribute(control, "id", lone.clone());
+        doc.set_attribute(replaced, "id", "c\u{FFFD}");
+        doc.set_attribute(label, "for", lone);
+        assert_eq!(click_target(&doc, label), Some(control));
+        doc.set_attribute(label, "for", "c\u{FFFD}");
+        assert_eq!(click_target(&doc, label), Some(replaced));
+        doc.remove_attribute(replaced, "id");
+        assert_eq!(
+            click_target(&doc, label),
+            None,
+            "U+FFFD does not name the lone surrogate's control"
+        );
+        assert_eq!(click_target(&doc, plain_label), Some(plain));
+    }
+
     /// A label in the document does not reach into a shadow tree.
     #[test]
     fn a_label_does_not_find_a_control_in_a_shadow_tree() {
@@ -324,5 +350,17 @@ mod tests {
         let shadow = doc.shadow_root(doc.node_by_named_id("host").unwrap()).unwrap();
         let label = doc.children(shadow)[0];
         assert_eq!(click_target(&doc, label), None);
+    }
+
+    /// `for` resolves in the label's own tree: in template contents that is their fragment, not
+    /// the document.
+    #[test]
+    fn a_label_in_template_contents_finds_its_control_there() {
+        let doc = gosub_html5::html_compile::<crate::html::DefaultRenderConfig>(
+            r#"<input id="c" data-where="doc"><template><label id="l" for="c">L</label><input id="c" data-where="contents"></template>"#,
+        );
+        let label = crate::engine::test_support::anywhere(&doc, "l");
+        let control = label_control(&doc, label);
+        assert_eq!(control.and_then(|c| doc.attribute(c, "data-where")), Some("contents"));
     }
 }

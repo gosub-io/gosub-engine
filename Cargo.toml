@@ -97,7 +97,6 @@ fontique = { version = "0.11.1", default-features = false, features = ["fontconf
 pollster = "1.0.1"
 rand = "0.10.1"
 regex = "1.12.3"
-rquickjs = { version = "0.14.0", features = ["classes", "properties", "macro"] }
 resvg = "0.48.1"
 seccompiler = "0.5"
 serde = "1.0.228"
@@ -233,8 +232,8 @@ gosub_shared = { version = "0.1.1", path = "./crates/gosub_shared", registry = "
 parking_lot = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-gosub_v8 = { version = "0.1.1", path = "./crates/gosub_v8", features = [], registry = "gosub" }
-gosub_webexecutor = { version = "0.1.1", path = "./crates/gosub_webexecutor", features = [], registry = "gosub" }
+gosub_js_v8 = { version = "0.1.1", path = "./crates/gosub_js_v8", features = [], registry = "gosub" }
+gosub_js_host = { version = "0.1.0", path = "./crates/gosub_js_host", features = [], registry = "gosub" }
 gosub-sonar = "0.19.0"
 futures = { workspace = true }
 cookie = { workspace = true, features = ["secure", "private"] }

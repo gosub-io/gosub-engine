@@ -12,11 +12,18 @@ pub struct ShadowRootData {
     pub host: NodeId,
     /// The flags the root was attached with.
     pub init: ShadowRootInit,
+    /// Made by the parser from a `<template shadowrootmode>` and not taken over by
+    /// `attachShadow()` since (DOM 4.8, "declarative").
+    pub declarative: bool,
 }
 
 impl ShadowRootData {
     #[must_use]
     pub fn new(host: NodeId, init: ShadowRootInit) -> Self {
-        Self { host, init }
+        Self {
+            host,
+            init,
+            declarative: false,
+        }
     }
 }

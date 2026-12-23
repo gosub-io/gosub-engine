@@ -494,7 +494,7 @@ mod rendertree_from_engine {
                     doc: &DocumentImpl<Config>,
                     node: gosub_shared::node::NodeId,
                 ) -> Option<gosub_shared::node::NodeId> {
-                    if doc.attributes(node).and_then(|a| a.get("class").cloned()).as_deref() == Some("target") {
+                    if doc.attributes(node).and_then(|a| a.get("class")) == Some("target") {
                         return Some(node);
                     }
                     doc.children(node).iter().find_map(|&c| by_class(doc, c))
@@ -616,6 +616,59 @@ mod rendertree_from_engine {
             LengthPercentageAuto::Px(100.0),
             "the first HTML a, after an SVG a"
         );
+    }
+
+    /// CSS reads a surrogate as U+FFFD, so `.\FFFD` is the class U+FFFD and not a class a
+    /// script set to a lone surrogate: classes compare by code units. No-quirks page: the
+    /// quirks-mode class fallback still compares the text.
+    #[test]
+    fn a_class_rule_does_not_match_a_lone_surrogate_class() {
+        use crate::common::document::pipeline_doc::PipelineDocument as _;
+        use gosub_interface::style::LengthPercentageAuto;
+        use gosub_shared::dom_string::DomString;
+
+        let html = "<!DOCTYPE html><html><head><style>
+          div { width: 200px }
+          .\\FFFD { width: 100px }
+        </style></head><body><div id=\"lone\">a</div><div id=\"text\" class=\"\u{fffd}\">b</div></body></html>";
+        let mut doc = html_compile::<Config>(html);
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+        let root = doc.root();
+        let lone = find_node_by_id_attr(&doc, root, "lone").expect("lone");
+        doc.set_attribute(lone, "class", DomString::from_utf16(&[0xD800]));
+        let adapter = GosubDocumentAdapter::<Config>::new(Arc::new(doc));
+        let width = |id: &str| {
+            let node = find_node_by_id_attr(&adapter.doc, root, id).expect(id);
+            adapter.computed_style(node).size.width
+        };
+        assert_eq!(width("text"), LengthPercentageAuto::Px(100.0));
+        assert_eq!(width("lone"), LengthPercentageAuto::Px(200.0));
+    }
+
+    /// `[a\FFFD]` names the attribute `a` U+FFFD, not one a script named with a lone
+    /// surrogate: attribute names compare by code units.
+    #[test]
+    fn an_attribute_rule_does_not_match_a_lone_surrogate_name() {
+        use crate::common::document::pipeline_doc::PipelineDocument as _;
+        use gosub_interface::style::LengthPercentageAuto;
+        use gosub_shared::dom_string::DomString;
+
+        let html = "<html><head><style>
+          div { width: 200px }
+          [a\\FFFD] { width: 100px }
+        </style></head><body><div id=\"lone\">a</div><div id=\"text\" a\u{fffd}>b</div></body></html>";
+        let mut doc = html_compile::<Config>(html);
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+        let root = doc.root();
+        let lone = find_node_by_id_attr(&doc, root, "lone").expect("lone");
+        doc.set_attribute(lone, &DomString::from_utf16(&[0x61, 0xD800]), "");
+        let adapter = GosubDocumentAdapter::<Config>::new(Arc::new(doc));
+        let width = |id: &str| {
+            let node = find_node_by_id_attr(&adapter.doc, root, id).expect(id);
+            adapter.computed_style(node).size.width
+        };
+        assert_eq!(width("text"), LengthPercentageAuto::Px(100.0));
+        assert_eq!(width("lone"), LengthPercentageAuto::Px(200.0));
     }
 
     /// An invalid argument of `:is()` drops out of its specificity: `li:is(.x, #fake:nope)` is
@@ -1579,7 +1632,7 @@ mod rendertree_from_engine {
             target: &str,
         ) -> Option<gosub_shared::node::NodeId> {
             if let Some(attrs) = doc.attributes(node) {
-                if attrs.get("class").map(|s| s.as_str()) == Some(target) {
+                if attrs.get("class") == Some(target) {
                     return Some(node);
                 }
             }
@@ -2204,7 +2257,7 @@ mod rendertree_from_engine {
         target_class: &str,
     ) -> Option<gosub_shared::node::NodeId> {
         if let Some(attrs) = doc.attributes(node) {
-            if attrs.get("class").map(|s| s.as_str()) == Some(target_class) {
+            if attrs.get("class") == Some(target_class) {
                 return Some(node);
             }
         }
@@ -2493,7 +2546,7 @@ mod rendertree_from_engine {
         use gosub_interface::document::Document as _;
 
         if let Some(attrs) = doc.attributes(node) {
-            if attrs.get("id").map(|s| s.as_str()) == Some(target_id) {
+            if attrs.get("id") == Some(target_id) {
                 return Some(node);
             }
         }
@@ -4989,6 +5042,29 @@ mod rendertree_from_engine {
         assert_eq!(noscript_display(hidden, false), Display::None);
     }
 
+    /// HTML 15.3.1: an element with `hidden` is not rendered, unless it is `until-found` or an
+    /// `embed`; a page's own `display` wins over it.
+    #[test]
+    fn the_hidden_attribute_hides() {
+        use crate::common::document::pipeline_doc::PipelineDocument;
+        use gosub_interface::style::Display;
+
+        let html = r#"<html><head><style>#shown { display: flex }</style></head><body>
+            <p id="plain" hidden>a</p><p id="found" hidden="until-found">b</p>
+            <div id="shown" hidden>c</div><p id="visible">d</p></body></html>"#;
+        let mut doc = html_compile::<Config>(html);
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+        let adapter = GosubDocumentAdapter::<Config>::new(Arc::new(doc));
+        let display = |id: &str| {
+            let node = find_node_by_id_attr(&adapter.doc, adapter.doc.root(), id).expect(id);
+            adapter.computed_style(node).box_group.display
+        };
+        assert_eq!(display("plain"), Display::None);
+        assert_ne!(display("found"), Display::None);
+        assert_eq!(display("shown"), Display::Flex);
+        assert_ne!(display("visible"), Display::None);
+    }
+
     /// `@supports` gates a block on what the engine can actually do. The condition is settled
     /// when the stylesheet is built, so nothing about it reaches the cascade.
     #[test]
@@ -6389,6 +6465,83 @@ mod rendertree_from_engine {
         );
         assert_eq!(full.width, 800.0, "`width: 100%` still fills the container");
         assert_eq!(column.width, 800.0, "a column flex container still stretches it");
+    }
+
+    /// A script can nest `<optgroup>`s as deep as it likes. The select still finds its options
+    /// when it is laid out, without running out of stack.
+    #[test]
+    fn a_select_with_deeply_nested_optgroups_is_laid_out() {
+        use crate::layouter::taffy::TaffyLayouter;
+        use crate::layouter::CanLayout as _;
+        use gosub_shared::attributes::Attributes;
+        use gosub_shared::byte_stream::Location;
+
+        let mut doc = html_compile::<Config>(r#"<body><select id="s"><option>top</option></select></body>"#);
+        let mut parent = doc.node_by_named_id("s").expect("the select");
+        let html = Some(gosub_html5::node::HTML_NAMESPACE);
+        for _ in 0..5_000 {
+            let group = doc.create_element("optgroup", html, Attributes::new(), Location::default());
+            doc.attach_node(group, parent, None).expect("attached");
+            parent = group;
+        }
+        let option = doc.create_element("option", html, Attributes::new(), Location::default());
+        let text = doc.create_text("deep", Location::default());
+        doc.attach_node(option, parent, None).expect("attached");
+        doc.attach_node(text, option, None).expect("attached");
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+
+        // A small stack stands for a deeper tree: the depth a page can reach is not bounded.
+        let laid_out = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut rt = RenderTree::new(Arc::new(GosubDocumentAdapter::<Config>::new(Arc::new(doc))));
+                rt.parse().expect("a render tree");
+                let viewport = crate::common::geo::Dimension::new(800.0, 600.0);
+                !TaffyLayouter::new().layout(rt, Some(viewport), 1.0).arena.is_empty()
+            })
+            .expect("a thread")
+            .join();
+        assert!(matches!(laid_out, Ok(true)));
+    }
+
+    /// The same for `display: contents` elements, which the box tree and the counter walk
+    /// splice away level by level.
+    #[test]
+    fn deeply_nested_display_contents_is_laid_out() {
+        use crate::layouter::taffy::TaffyLayouter;
+        use crate::layouter::CanLayout as _;
+        use gosub_shared::attributes::Attributes;
+        use gosub_shared::byte_stream::Location;
+
+        let mut doc = html_compile::<Config>(
+            r#"<style>.c { display: contents; counter-increment: n } li::before { content: counter(n) }</style>
+            <body><ol id="o"></ol></body>"#,
+        );
+        let mut parent = doc.node_by_named_id("o").expect("the list");
+        let html = Some(gosub_html5::node::HTML_NAMESPACE);
+        for _ in 0..5_000 {
+            let mut attributes = Attributes::new();
+            attributes.insert("class".to_string(), "c".to_string());
+            let div = doc.create_element("div", html, attributes, Location::default());
+            doc.attach_node(div, parent, None).expect("attached");
+            parent = div;
+        }
+        let item = doc.create_element("li", html, Attributes::new(), Location::default());
+        doc.attach_node(item, parent, None).expect("attached");
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+
+        // as above: a small stack for a deeper tree
+        let laid_out = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut rt = RenderTree::new(Arc::new(GosubDocumentAdapter::<Config>::new(Arc::new(doc))));
+                rt.parse().expect("a render tree");
+                let viewport = crate::common::geo::Dimension::new(800.0, 600.0);
+                !TaffyLayouter::new().layout(rt, Some(viewport), 1.0).arena.is_empty()
+            })
+            .expect("a thread")
+            .join();
+        assert!(matches!(laid_out, Ok(true)));
     }
 
     /// An inline box is broken around a block inside it (CSS 2.1 §9.2.1.1): the block starts on a

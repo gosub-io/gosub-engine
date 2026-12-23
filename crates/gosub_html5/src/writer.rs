@@ -167,7 +167,12 @@ fn missing_xml_namespaces<C: HasDocument>(
             _ => continue,
         }
         let given = overrides.entry(id).or_insert_with(|| attrs(id));
-        let stored = doc.attributes(id).into_iter().flatten().map(|(name, _)| name.as_str());
+        // a name with a lone surrogate is left out of XML, so it declares nothing
+        let stored = doc
+            .attributes(id)
+            .into_iter()
+            .flat_map(|attrs| attrs.iter_dom())
+            .filter_map(|(name, _)| name.as_str());
         for name in stored.chain(given.iter().map(|(name, _)| *name)) {
             if name.starts_with("xlink ") || name.starts_with("xlink:") {
                 xlink_used = true;
@@ -247,6 +252,8 @@ fn write_node<C: HasDocument>(
 
         // Set by an element that hosts a shadow tree; pushed after its light children below.
         let mut shadow_root = None;
+        // Whose children are written: a template writes its contents' (HTML 13.3, DOM Parsing).
+        let mut children_of = id;
 
         match doc.node_type(id) {
             NodeType::DocumentNode => {}
@@ -282,14 +289,23 @@ fn write_node<C: HasDocument>(
                 buf.push_str(name);
                 let overrides = scanned.remove(&id).unwrap_or_else(|| attrs(id));
                 if let Some(attrs) = doc.attributes(id) {
-                    for (attr_name, attr_value) in attrs {
-                        if overrides.iter().any(|(name, _)| name == attr_name) {
+                    for (attr_name, attr_value) in attrs.iter_dom() {
+                        // A name with a lone surrogate is written as its text, with U+FFFD, so
+                        // two such names can come out the same. HTML keeps the first on reparse;
+                        // in XML a repeated name makes the whole document ill-formed, so there
+                        // such a name is left out.
+                        let attr_name = match (attr_name.as_str(), format) {
+                            (Some(text), _) => text,
+                            (None, Format::Html) => attr_name.lossy(),
+                            (None, Format::Xml) => continue,
+                        };
+                        if overrides.iter().any(|(name, _)| *name == attr_name) {
                             continue;
                         }
                         buf.push(' ');
                         write_attribute_name(attr_name, buf);
                         buf.push_str("=\"");
-                        write_escaped(attr_value, true, format, buf);
+                        write_escaped(attr_value.lossy(), true, format, buf);
                         buf.push('"');
                     }
                 }
@@ -321,16 +337,24 @@ fn write_node<C: HasDocument>(
                 // same document. `getHTML()` emits only shadow roots flagged serializable; this
                 // writer is a round-trip of the whole tree, so it emits every one.
                 shadow_root = doc.shadow_root(id);
+                if let Some(contents) = doc
+                    .template_contents(id)
+                    .filter(|&contents| doc.node_type(contents) == NodeType::DocumentFragmentNode)
+                {
+                    children_of = contents;
+                }
             }
             // A host writes its shadow root through `Step::ShadowRoot`, wrapper included, and
             // never enters the root node itself - so this is only reached by a direct call on a
             // shadow root, which writes the tree's contents alone, like `shadowRoot.innerHTML`.
             // The declarative wrapper belongs to the host's serialization, not the root's.
             NodeType::ShadowRootNode => {}
+            // Reached only by a direct call, which writes the fragment's children.
+            NodeType::DocumentFragmentNode => {}
         }
 
         // Reversed, so they pop back in document order.
-        stack.extend(doc.children(id).iter().rev().copied().map(Step::Enter));
+        stack.extend(doc.children(children_of).iter().rev().copied().map(Step::Enter));
 
         // Pushed last so it pops first: the shadow tree precedes the light children.
         if let Some(shadow_root) = shadow_root {

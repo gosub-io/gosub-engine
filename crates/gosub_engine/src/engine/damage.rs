@@ -82,6 +82,9 @@ pub struct Damage {
     /// Page-space rects known to need repainting. Empty means "the consumer works it out",
     /// which for a `Layout`-or-worse level means the whole page anyway.
     rects: Vec<PipelineRect>,
+    /// Damage reported since the last take, also what a stronger level already covers: a
+    /// change at [`DamageLevel::Rebuild`] records no node or rect.
+    reports: u64,
 }
 
 impl Damage {
@@ -93,6 +96,13 @@ impl Damage {
     #[must_use]
     pub fn level(&self) -> DamageLevel {
         self.level
+    }
+
+    /// How often damage was reported since the last [`Self::take`]: whether something changed
+    /// in between, whatever was pending.
+    #[must_use]
+    pub fn reports(&self) -> u64 {
+        self.reports
     }
 
     #[must_use]
@@ -112,6 +122,9 @@ impl Damage {
 
     /// Raise the level to at least `level`, leaving it alone if it is already stronger.
     pub fn escalate(&mut self, level: DamageLevel) {
+        if level > DamageLevel::None {
+            self.reports += 1;
+        }
         self.level = self.level.max(level);
         if self.level == DamageLevel::Rebuild {
             // Everything is stale, so the per-node and per-rect detail is dead weight.
@@ -125,6 +138,7 @@ impl Damage {
     /// Callers pair this with an `escalate` describing how far the consequences reach: a
     /// `:hover` change is `Paint`, a class change that resizes a box is `Layout`.
     pub fn add_node(&mut self, node: NodeId) {
+        self.reports += 1;
         if self.level == DamageLevel::Rebuild || self.nodes.contains(&node) {
             return;
         }
@@ -140,6 +154,7 @@ impl Damage {
 
     /// Record a page-space rect that needs repainting.
     pub fn add_rect(&mut self, rect: PipelineRect) {
+        self.reports += 1;
         if self.level == DamageLevel::Rebuild {
             return;
         }
