@@ -540,12 +540,13 @@ fn tls_name(value: &str, name: &str) -> Result<String, String> {
     }
 }
 
-/// The server name of a DoT server, which is a host name or an IP address, on port 853.
+/// The server name of a DoT server, which is a host name or an IP address, on port 853. The
+/// error does not show a value that is neither: it may be a URL with a password or a token.
 fn dot_server(value: &str) -> Result<(String, u16, String), String> {
     if let Ok(ip) = value.parse::<IpAddr>() {
         return Ok((ip.to_string(), 853, String::new()));
     }
-    let not_a_name = || format!("'{value}' is not a host name or an IP address");
+    let not_a_name = || "not a host name or an IP address".to_string();
     // The host parser would decode `%` escapes, read `\` as a separator and take a port.
     if value.contains(|c: char| c.is_whitespace() || c.is_control() || "%/\\?#@:[]".contains(c)) {
         return Err(not_a_name());
@@ -1134,31 +1135,35 @@ pub(crate) mod tests {
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns.example/x")],
-                "dns.remote.dot.server: 'dns.example/x' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
+            ),
+            (
+                &[("dns.mode", "dot"), ("dns.remote.dot.server", "https://user:secret@dns.example/token")],
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns example")],
-                "dns.remote.dot.server: 'dns example' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns.example:853")],
-                "dns.remote.dot.server: 'dns.example:853' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns.example\\x")],
-                "dns.remote.dot.server: 'dns.example\\x' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns.exa%6dple")],
-                "dns.remote.dot.server: 'dns.exa%6dple' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns\texample")],
-                "dns.remote.dot.server: 'dns\texample' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "[2001:db8::1]")],
-                "dns.remote.dot.server: '[2001:db8::1]' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[
