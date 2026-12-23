@@ -95,7 +95,8 @@ fn create_sealed(name: &std::ffi::CStr, len: usize, fill: impl FnOnce(&mut [u8])
     }
 
     // Write the contents through a temporary mapping, then unmap: F_SEAL_WRITE
-    // below is refused while any writable mapping exists.
+    // below is refused while any writable mapping exists. That includes a copy in
+    // a process another thread forks meanwhile, so the mapping stays out of those.
     unsafe {
         let ptr = libc::mmap(
             std::ptr::null_mut(),
@@ -108,6 +109,8 @@ fn create_sealed(name: &std::ffi::CStr, len: usize, fill: impl FnOnce(&mut [u8])
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
+        // Not checked: should it fail, a fork at the wrong moment fails the seal below.
+        libc::madvise(ptr, len, libc::MADV_DONTFORK);
         fill(std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len));
         libc::munmap(ptr, len);
     }
@@ -279,6 +282,31 @@ mod tests {
         let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
         assert_eq!(seals & REQUIRED_SEALS, REQUIRED_SEALS);
         assert_eq!(read_sealed_blob(fd, data.len()).unwrap(), data);
+    }
+
+    /// A process forked by another thread while the blob is filled does not stop the seal,
+    /// however long it lives: the kernel refuses `F_SEAL_WRITE` while a writable mapping is
+    /// left anywhere, and a child inherits its parent's.
+    #[test]
+    fn a_fork_during_the_fill_does_not_stop_the_seal() {
+        let mut child = 0;
+        let sealed = create_sealed_blob(4096, |buf| {
+            buf.fill(7);
+            // SAFETY: the child calls nothing but `pause`, which is async-signal-safe.
+            child = unsafe { libc::fork() };
+            if child == 0 {
+                loop {
+                    unsafe { libc::pause() };
+                }
+            }
+        });
+        assert!(child > 0, "fork: {}", io::Error::last_os_error());
+        // SAFETY: the child forked above, not yet waited for.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        assert_eq!(read_sealed_blob(sealed.expect("sealed"), 4096).unwrap(), [7; 4096]);
     }
 
     #[test]
