@@ -130,6 +130,8 @@ async fn a_face_landing_for_the_document_half_on_its_thread_comes_back_with_the_
     use crate::engine::context::tests::{ask, settle};
     let (mut ctx, registered) = page_at(900, false);
     render(&mut ctx);
+    // the frame's own note, so the one asserted below is the landing's
+    let _ = ctx.take_page_notes();
     assert!(!ctx.poll_deferred_fonts(), "nothing landed");
     assert!(!ctx.page_replies_due(), "nothing posted");
 
