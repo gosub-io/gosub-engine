@@ -1203,3 +1203,31 @@ async fn a_record_of_another_type_is_not_used() {
         assert_eq!(ips(&answer), [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))], "doh {doh}");
     }
 }
+
+/// With `silent`, a lookup whose try found no server while another lookup heard it since: the
+/// outage is over, so the name does not go to the system resolver.
+#[tokio::test]
+async fn a_failure_read_after_the_server_answered_does_not_fall_back() {
+    let (_closed, port) = closed_port().unwrap();
+    let (ca, _) = certificates(&["dns.test"], false);
+    let (dns, fallback) = secure(
+        &remote(port, &ca, false, LOOPBACK, Fallback::Silent),
+        false,
+        PROBE_EVERY,
+    );
+    let tried = Instant::now();
+    let name = crate::testing::name("a.test");
+    let read = || {
+        dns.inner.fall_back(
+            ResolveError::Timeout,
+            &name,
+            Purpose::Page,
+            FallbackReason::Unreachable,
+            Some(tried),
+        )
+    };
+    assert_eq!(read().await.map(|a| a.source), Ok(Source::System));
+    *dns.inner.answered.lock() = Some(Instant::now());
+    assert_eq!(read().await, Err(ResolveError::Timeout));
+    assert_eq!(fallback.asked(), ["a.test"]);
+}

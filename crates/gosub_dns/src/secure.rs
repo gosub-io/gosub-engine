@@ -106,10 +106,12 @@ impl Drop for Asking {
 }
 
 /// The server answered, or showed a certificate: an outage ends, and a try sent before now
-/// that gets no answer does not start one.
+/// that gets no answer does not start one. Both under the outage's lock, as in `started`: an
+/// outage that starts after this answer is not ended by it.
 fn heard(answered: &Mutex<Option<Instant>>, outage: &Mutex<Option<Outage>>, name: &str) {
+    let mut outage = outage.lock();
     *answered.lock() = Some(Instant::now());
-    if outage.lock().take().is_some() {
+    if outage.take().is_some() {
         log::info!("dns: {name} can be reached again");
     }
 }
@@ -418,9 +420,10 @@ impl Inner {
         let name = self.server.name.clone();
         let ask = self.ask.clone();
         let on_reply: OnReply = Arc::new(move || {
-            heard(&answered, &outage, &name);
             let withdrawn = {
+                // Held from before the reply counts: a question put after it is not taken away.
                 let mut consent = consent.lock();
+                heard(&answered, &outage, &name);
                 let out = consent.asking.is_some();
                 if consent.given() {
                     consent.forget();
@@ -500,8 +503,15 @@ impl Inner {
         match self.server.fallback {
             Fallback::Off => Err(error),
             Fallback::Ask => self.ask_user(error, name, purpose, reason, tried).await,
+            // The server answered since: the outage is over, and the name stays off the wire.
+            Fallback::Silent if self.answered_since(tried) => Err(error),
             Fallback::Silent => self.ask_system(name, purpose).await,
         }
+    }
+
+    /// Whether the server answered anything since `tried`.
+    fn answered_since(&self, tried: Option<Instant>) -> bool {
+        tried.is_some_and(|tried| self.answered.lock().is_some_and(|at| at >= tried))
     }
 
     /// The system resolver's answer, in place of the server's. Expired on arrival, so the
@@ -540,7 +550,7 @@ impl Inner {
             let mut consent = self.consent.lock();
             // Checked under the consent's lock: a reply forgets the consent after it is heard,
             // so a question put after that is not left out with nothing to take it away.
-            if tried.is_some_and(|tried| self.answered.lock().is_some_and(|at| at >= tried)) {
+            if self.answered_since(tried) {
                 return Err(error);
             }
             let host = name.as_str().to_string();
