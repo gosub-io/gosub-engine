@@ -11484,22 +11484,33 @@ mod tests {
         .await
         .expect("load");
         assert_eq!(finished_url(&mut events).await, "file:///pages/page.html");
-        let answer = script_answer(&tab, &mut events, "document.getElementById('b').click(); 1").await;
-        assert_eq!(script_value(answer), serde_json::json!(1.0));
-        let url = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Ok(EngineEvent::Navigation {
-                    event: NavigationEvent::Started { url, .. },
-                    ..
-                }) = events.recv().await
-                {
-                    return url;
+        tab.send(TabCommand::ExecuteScript {
+            source: "document.getElementById('b').click(); 1".to_owned(),
+        })
+        .await
+        .expect("send script");
+        // the submission can start before the script's answer is sent, so take both, in either
+        // order (`script_answer` skips what comes before the answer)
+        let (mut answer, mut url) = (None, None);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while answer.is_none() || url.is_none() {
+                match events.recv().await {
+                    Ok(ev @ (EngineEvent::ScriptResult { .. } | EngineEvent::JavaScriptError { .. })) => {
+                        answer = Some(ev);
+                    }
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Started { url: started, .. },
+                        ..
+                    }) => url = Some(started),
+                    Ok(_) => {}
+                    Err(e) => panic!("event stream closed: {e}"),
                 }
             }
         })
         .await
-        .expect("no navigation started");
-        assert_eq!(url.to_string(), "file:///pages/sent.html?q=x");
+        .expect("no answer to the script, or no navigation started");
+        assert_eq!(script_value(answer.expect("answered")), serde_json::json!(1.0));
+        assert_eq!(url.expect("started").to_string(), "file:///pages/sent.html?q=x");
 
         engine.shutdown().await.expect("shutdown");
     }
