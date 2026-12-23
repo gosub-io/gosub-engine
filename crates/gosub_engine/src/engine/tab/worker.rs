@@ -2198,6 +2198,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::CancelNavigation => {
+                // Also when the load failed already, waiting for the DNS fallback answer: an
+                // allow does not start it again.
+                self.clear_dns_wait();
                 if let Some(load) = self.load.take() {
                     log::warn!("Cancelling in-flight load for tab {:?}", self.tab_id);
                     load.cancel.cancel();
