@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used)] // a server that cannot start must fail the test
 
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::sync::Arc;
 
@@ -18,6 +18,9 @@ pub fn certificates(names: &[&str], doh: bool) -> (Vec<u8>, Arc<rustls::ServerCo
 pub(crate) fn issue(names: &[&str]) -> (Vec<u8>, CertificateDer<'static>, KeyPair) {
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    // Not rcgen's default name, which the certificate has: Windows takes a certificate with its
+    // issuer's name for self-signed, and reports a bad signature, not an unknown issuer.
+    ca_params.distinguished_name.push(DnType::CommonName, "gosub test CA");
     let ca_key = KeyPair::generate().unwrap();
     let ca = ca_params.self_signed(&ca_key).unwrap();
     let issuer = Issuer::new(ca_params, ca_key);
