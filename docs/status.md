@@ -116,10 +116,10 @@ property other than `color`, `outline-color: auto` and the physical-to-logical i
 so `getComputedStyle` reports the unresolved form for those. A hovered
 element whose inherited `color` changes leaves its descendants' cached styles stale: subtree
 invalidation compares only custom properties. `<svg>` is on the list of elements that never get
-a computed style, so no selector reaches one. `getComputedStyle` exists and is cached per
-document; the CSS WPT component stands at 3,349 of 5,759 subtests
-(`WPT_ROOT=... make wpt-css`), the property-parsing suites at 15,543 of 22,832
-(`make wpt-css-parsing`).
+a computed style, so no selector reaches one. The CSS WPT component stands at 5,010 of 10,369
+subtests (`WPT_ROOT=... make wpt-css`), the property-parsing suites at 10,407 of 22,880
+(`make wpt-css-parsing`). Most of what the second fails are `-computed` suites: the runner
+lends no layout, so `getComputedStyle` gives `""` there.
 
 
 ## Layout and paint - `gosub_render_pipeline`
@@ -242,10 +242,7 @@ its thread), `gosub_js_dom` (the DOM bindings), `gosub_js_api` (console, fetch h
 storage, events, text encoding, base64, DOMException, timers, navigator, performance), and
 `gosub_web_platform` (event loop, timers, listeners; not used).
 
-The WPT harness runs on QuickJS rather than V8.
-`gosub_js_rquickjs_dom` binds the DOM to QuickJS through `rquickjs` so that web-platform-tests
-can drive the engine's document (`document`, `node`, `text`, `event`, `style`, `select`,
-`timers`). It is test-only and holds no DOM logic of its own.
+The WPT harness (`gosub-wpt`) runs on V8 with `gosub_js_dom`, the bindings the browser runs.
 
 
 ## Embedder API - `gosub_engine`

@@ -46,12 +46,12 @@ cargo run --release -p gosub-wpt -- "$WPT_ROOT" css/css-values
 run ends with a rollup per directory and the totals:
 
 ```
-  css/css-values                 █░░░░░░░░░  192/4516    4.3%
-  css/css-values/calc-size       ███░░░░░░░    38/120   31.7%
+  css/css-values                 ███░░░░░░░  1846/5125   36.0%
+  css/css-values/calc-size       ██░░░░░░░░    40/187   21.4%
   css/css-values/urls            ███░░░░░░░    39/126   31.0%
 
-  270 files: 15 fully passing, 250 with failures, 5 could not run
-  5030 subtests: 328 passed, 4702 failed
+  270 files: 58 fully passing, 209 with failures, 3 could not run
+  9941 subtests: 4961 passed, 4980 failed
 ```
 
 A run with panics also ends with `N files crashed the engine (grep the run for CRASH)`.
@@ -65,8 +65,6 @@ With a checkout in `wpt/` (or `WPT_ROOT` set), these wrap the commands above:
 | | |
 |---|---|
 | `make wpt` | check the gate against `tests/wpt/expectations.txt` |
-| `make wpt-v8` | the same suites on V8 (`--engine v8`) against `tests/wpt/expectations-v8.txt` |
-| `make wpt-compare` | the subtests QuickJS passes and V8 does not, from the two baselines |
 | `make wpt-css` | check the CSS component against `tests/wpt/expectations-css.txt` |
 | `make wpt-css-parsing` | check property parsing (`css/*/parsing`) against `tests/wpt/expectations-css-parsing.txt` |
 | `make wpt-shortlist` | what to work on (`DIR=dom/events` to pick the subtree) |
@@ -99,8 +97,8 @@ halves, the `conformance-checkers/` fixtures and the manual tests are left out �
 `css/css-values` is 270 suites, not the 518 `.html` files it contains.
 
 Grouping in the rollup is by each suite's own directory, not by a fixed prefix depth, because
-that is the granularity work gets picked at: `calc-size` at 32% and `calc-size/animation` at 0%
-is the useful shape, and one averaged line is not.
+that is the granularity work gets picked at: `calc-size` at 21% and `urls` at 31% is the useful
+shape, and one averaged line is not.
 
 ## Picking something to fix
 
@@ -147,14 +145,20 @@ Read what passes against what fails: `1svw` is accepted and `1svh` is not. So th
 rg '"svw"' crates/gosub_css3/src/
 ```
 
-`crates/gosub_css3/src/matcher/syntax_matcher.rs` has `LENGTH_UNITS`, which lists `svw`, `lvw`
+`crates/gosub_css3/src/matcher/syntax_matcher.rs` had `LENGTH_UNITS`, which listed `svw`, `lvw`
 and `dvw` but none of the `h`/`i`/`b`/`min`/`max` spellings that go with them - while
-`stylesheet.rs` already knows how to resolve them. The validator and the resolver disagree, and
-the validator is the one that is wrong.
+`stylesheet.rs` already knew how to resolve them. The validator and the resolver disagreed, and
+the validator was the one that was wrong.
 
 **4. Fix it in engine code** rather than in a binding shim (see
-[The one rule](#the-one-rule)). Here that is the missing spellings added to `LENGTH_UNITS`,
-which takes the file to 24/24.
+[The one rule](#the-one-rule)). Here that was the missing spellings added to `LENGTH_UNITS`,
+which took the file to 24/24.
+
+`LENGTH_UNITS` has gone since: the matcher asks `unit_datatype` in
+`crates/gosub_css3/src/functions/calc.rs`, the one table of units. Taking the `sv*` spellings
+other than `svw` out of it brings back five of these failures (19/24), and putting them back
+fixes them again. The baseline already holds those passes, so steps 5 and 6 need a fix of your
+own.
 
 **5. Check the baseline.** The run now fails, and that is correct:
 
@@ -192,7 +196,7 @@ both drive the engine directly. Everything above is the first column.
 |---|---|---|
 | How a test passes | JS assertions report themselves | two renders are pixel-identical |
 | What it needs | a DOM and a JS engine | layout, painting, fonts |
-| Tool | `bin/gosub-wpt` (QuickJS via rquickjs) | `scripts/wpt-reftest.py` -> `gosub-screenshot` |
+| Tool | `bin/gosub-wpt` (V8, `gosub_js_dom`) | `scripts/wpt-reftest.py` -> `gosub-screenshot` |
 | In CI | the `wpt` gate on every PR, plus a nightly | manual only |
 
 ### What of wpt we can actually run
@@ -215,22 +219,26 @@ Measured at the pinned commit; regenerate rather than trust these.
 
 | Run | Tests | Passing | Time |
 |---|---:|---:|---:|
-| `wpt` gate - `dom/events`, `html/dom` | 621 files, 50,310 subtests | 2,348 (4.7%) | 30s |
-| CSS parser component - `css/css-syntax`, `css/css-values` | 309 files, 5,441 subtests | 343 (6.3%) | 30s |
-| CSS property parsing - `css/*/parsing` | 810 files, 22,832 subtests | 10,372 (45%) | 60s |
-| nightly - every testharness suite | 27,301 files | ~2% | 150s |
+| `wpt` gate - `dom/events`, `html/dom` | 621 files, 59,909 subtests | 31,576 (53%) | 21s |
+| CSS parser component - `css/css-syntax`, `css/css-values` | 309 files, 10,369 subtests | 5,010 (48%), 2,101 without interpolation | 2s |
+| CSS property parsing - `css/*/parsing` | 810 files, 22,880 subtests | 10,407 (45%) | 5s |
+| nightly - every testharness suite | 27,301 files | not measured on V8 (~2% on QuickJS) | - |
 | reftests - `css/CSS2` | 5,952 | ~1560 (26%) | 455s |
 
 The gate's subtest count jumped from 1,132 to 50,310 when the harness stopped forcing scripts
 into strict mode: most suites were dying on their first sloppy-mode line and reporting nothing
 at all. The rate fell from 8.9% to 4.7% because what was being measured before was the handful
-of suites that happened to survive, not the corpus.
+of suites that happened to survive, not the corpus. Those numbers were measured on QuickJS.
 
-The CSS component's rate is close to a floor rather than a measurement of the parser: a large
-part of its 309 suites assert that an invalid value is *rejected*, and the matcher checks a
-function's name against the property grammar without ever checking its arguments - so the
-engine accepts `min(red, 50px)` and the suite fails. Where the parser is actually reached the
-numbers are much higher - `calc-size` at 32%, `urls` at 31%, `position` at 25%.
+`element.style` and `CSS.supports` go through `gosub_css3`, so a `-valid` or `-invalid` suite
+measures the parser. Computed values are another matter: the runner lends no layout, so
+`getComputedStyle` gives `""` (see [What is not there](#what-is-not-there)). That cuts both ways.
+The `-computed.html` suites hold 10,998 of the property-parsing row's 12,473 failures. And the
+interpolation suites (`css/support/interpolation-testcommon.js`, mostly
+`css/css-values/calc-size/animation`) compare the computed style of the animated element with
+that of one holding the expected value; both are `""`, so their "CSS Transitions" and "CSS
+Animations" subtests pass whatever the expected value is. They are 2,909 of the component's
+5,010 passes; without them it passes 2,101.
 
 The reftest rate is the higher one because those exercise layout and painting, which the
 engine does, rather than DOM and Web APIs, which it mostly does not. Within CSS2 the
@@ -249,9 +257,7 @@ made things worse, so the cause is still open.
 
 - **`wpt`** (`ci.yaml`, every push and PR) - runs the gate against
   `tests/wpt/expectations.txt` at the commit in `tests/wpt/wpt-commit.txt`, and fails if
-  the results move in either direction. Then the same suites on V8 (`--engine v8`, the
-  `gosub_js_dom` bindings the browser runs) against `tests/wpt/expectations-v8.txt`, under
-  the same rule. Also uploads a coverage report of the QuickJS run. Without `WPT_ROOT` the
+  the results move in either direction. Also uploads a coverage report of the run. Without `WPT_ROOT` the
   test skips, so an ordinary `cargo test` needs no checkout.
 - **`wpt-full`** (`nightly.yaml`, 02:00 UTC) - every testharness suite at wpt HEAD, no
   baseline, report as an artifact. A failing subtest cannot turn it red.
@@ -284,12 +290,12 @@ subtests **pass**. Five record types - `FILE`, `PASS <path> :: <name>`, `HARNESS
 itself did not finish cleanly), `ERROR` (the suite cannot run at all, usually a support file
 outside the sparse checkout) and `CRASH` (the engine panicked).
 
-It records passes rather than failures. The engine fails most of the corpus - 2,348 of 50,310
-in the gate - so the pass list is a fifteenth the size the failure list was (3,384 lines against
-48,990, 250K against 4.1M), and *"these subtests pass and must keep passing"* is the property
-worth committing. A fix then shows up as added lines rather than as thousands disappearing out
-of a 48k file. The list only stops being the smaller one once the engine passes more than half
-the corpus, which is a long way off.
+It records passes rather than failures. When the format was chosen the engine failed most of
+the corpus - 2,348 of 50,310 in the gate on QuickJS - so the pass list was a fifteenth the size
+the failure list was, and *"these subtests pass and must keep passing"* is the property worth
+committing. A fix then shows up as added lines rather than as thousands disappearing out of a
+48k file. On V8 the gate and the CSS baselines pass about half, so the two lists are now of a
+size.
 
 Three outcomes fail the run:
 
@@ -338,8 +344,7 @@ cargo run --release -p gosub-wpt -- "$WPT_ROOT" --tests-from /tmp/parsing-dirs \
 Regenerating rewrites the whole file, so anything a baseline needs to say about itself lives
 here rather than in a comment at the top of it. For the gated file, that is:
 
-- **Covered:** `dom/events` and `html/dom`, the two directories the `gosub_js_rquickjs_dom` bindings
-  actually reach. The checkout also needs `dom/nodes`: three suites pull support scripts out of
+- **Covered:** `dom/events` and `html/dom`. The checkout also needs `dom/nodes`: three suites pull support scripts out of
   it (`Document-createEvent.js`, `DOMImplementation-createHTMLDocument.js`, `attributes.js`) and
   become `ERROR` records without it, as does `dom/events/Event-constants.html` without
   `dom/constants.js` and `html/dom/elements/name-content-attribute-and-property.html` without
@@ -415,28 +420,16 @@ stderr; only results go to stdout, so regenerating never picks up stray lines.
 
 ## The testharness bindings
 
-The engine has no scripting environment yet, so the WPT `testharness.js` suites cannot run
-against it as they stand. `gosub_js_rquickjs_dom` is a stopgap: a **test-only** DOM binding
-over a small JavaScript engine (QuickJS, through `rquickjs`), enough to let those tests drive
-the engine's own DOM.
+The suites run on V8 with `gosub_js_dom`, the DOM bindings the browser runs (see
+[javascript.md](javascript.md)), so a passing test says something about the code a page gets.
+A value set on `element.style` or asked about with `CSS.supports` is parsed by `gosub_css3` and
+checked against its property's grammar, so a green `test_valid_value` or `test_invalid_value`
+says the parser got that value right.
 
-CI covers `dom/events` and `html/dom` — the two directories these bindings actually reach.
-The harness itself is directory-agnostic: point it at any tree of `testharness.js` files.
-Form controls are **not** covered here. That work lives on its own branch and needs engine
-modules (`edit`, `form`, `focus`) that are not on main yet.
+CI covers `dom/events` and `html/dom`. The harness itself is directory-agnostic: point it at
+any tree of `testharness.js` files.
 
 It exists to find bugs, not to run websites.
-
-`--engine v8` runs the same suites on V8 with `gosub_js_dom`, the bindings the browser runs,
-against their own baseline, `tests/wpt/expectations-v8.txt`. That side has no timers yet:
-`setTimeout` is undefined, so testharness falls back to waiting through promise jobs, and a
-test that waits for something that never comes would keep them running. The driver ends any
-script or run of the jobs after 10 seconds, and the suite then counts as timed out (harness
-`TIMEOUT`), even when `done()` reports it complete afterwards.
-A panic in a binding aborts a V8 run instead of becoming a `CRASH` record: V8 does not let it
-unwind to the runner. Its message is left on stderr.
-`make wpt-compare` lists what QuickJS passes and V8 does not: the work before
-`gosub_js_rquickjs_dom` can go.
 
 ### The one rule
 
@@ -448,114 +441,33 @@ shim that makes the test go green.
 ### How a test runs
 
 1. The file is parsed into a `DocumentImpl` by `gosub_html5`.
-2. A fresh QuickJS context gets `self`, then wpt's own `testharness.js`.
+2. A fresh V8 realm (jitless, the engine's heap limit) gets `console` and `self`, then wpt's
+   own `testharness.js`.
 3. `document` is installed **after** testharness.js. testharness picks its environment by
    looking for `document` on the global scope; without one it uses the shell environment,
    which needs no window, no load event and no result-reporting DOM. Installing `document`
    afterwards keeps it in that mode while still giving tests a DOM.
 4. Every `<script>` in the document runs in tree order (`testharness.js` and
    `testharnessreport.js` are skipped — the driver loads the first and replaces the second).
-   Microtasks are drained after each one.
-5. The driver calls `done()`, then pumps the timer queue until the harness reports or the
-   queue runs dry.
-6. If the queue drains and nothing has reported, the driver calls testharness's `timeout()`.
-   The shell environment has no default timeout, so an async test whose event never arrives
-   would otherwise hang the run forever; this turns it into a TIMEOUT result instead.
-7. Results come out of an `add_completion_callback` hook.
+   The promise jobs run after each one.
+5. The driver calls `done()`. If nothing has reported after that, it calls testharness's
+   `timeout()`: the shell environment has no default timeout, so an async test whose event
+   never arrives would otherwise never finish; this turns it into a TIMEOUT result instead.
+6. Results come out of an `add_completion_callback` hook.
 
-### Timers
+### What is not there
 
-There is no clock. `setTimeout`, `setInterval`, `requestAnimationFrame` and their cancel
-functions all feed one queue ordered by due time and then insertion order, and firing a
-callback advances a virtual "now" to that callback's due time. Nothing waits on wall-clock
-time, and a test that schedules a 10-second timeout costs nothing to run.
-
-`requestAnimationFrame` resolves one frame (16ms of virtual time) later and passes a
-timestamp. Nothing paints — it is the delay that matters, since 57 of the forms tests use
-rAF purely to wait a turn.
-
-testharness passes `null` where a delay or a timer id is expected, which is not the same as
-omitting the argument, so both are taken as raw values and coerced.
-
-### Events
-
-`addEventListener`/`removeEventListener`/`dispatchEvent` are on nodes, on `document` and on
-the global object; `Event` is constructible with `bubbles`/`cancelable`/`composed`. Dispatch
-implements capture → at-target → bubble over the **real document tree**, with
-`stopPropagation`, `stopImmediatePropagation`, `preventDefault`, the `once` and `capture`
-listener options, and the spec's dedup rule (same type + callback + capture is ignored).
-
-`element.click()` fires a click event but has **no activation behaviour**: a checkbox does
-not toggle and a submit button does not submit, because that lives in `gosub_engine`'s
-private `edit`/`form` modules. Tests that click and then wait for the resulting change now
-report TIMEOUT rather than hanging.
-
-Removed listeners are tombstoned rather than deleted, because dispatch holds indices into
-the listener list and has to observe removals made by listeners that run before them.
-
-### What is bound
-
-`document`: `getElementById`, `createElement`, `createTextNode`, `querySelector`,
-`getElementsByTagName`, `body`, `head`, `documentElement`.
-
-`element.style`: the specified-value half of `CSSStyleDeclaration` - `getPropertyValue`,
-`setProperty`, `removeProperty`, `cssText`, `length`, `item`, and named access
-(`style.fontSize`, `style['font-size']`) through a proxy that maps the IDL spelling back to
-the CSS one. Assigning to `style` itself forwards to `cssText`, as `[PutForwards=cssText]`
-requires.
-
-The block **is** the element's `style` attribute, and whether a value is accepted at all is
-decided by `gosub_css3`: the declaration goes through the real parser and is then checked
-against the property's syntax definition. So a green `test_valid_value` says the CSS parser
-took the value, and a green `test_invalid_value` says it refused one it should refuse.
-
-`Node` also carries `addEventListener`, `removeEventListener`, `dispatchEvent` and `click`.
-
-`Node`: `nodeType`, `nodeName`, `tagName`, `localName`, `parentNode`, `parentElement`,
-`childNodes`, `children`, `firstChild`, `appendChild`, `removeChild`, `remove`,
-`hasChildNodes`, `get`/`set`/`remove`/`hasAttribute`, `getAttributeNS`/`setAttributeNS`,
-`id`, `className`, `textContent`, `outerHTML`, `querySelector`, `getElementsByTagName`, and
-the option/textarea reflections `value`, `label`, `text`, `type`.
-
-Node wrappers are cached per node, so `a.parentNode === b` holds.
-
-### What is not
-
-- **No activation behaviour** behind `click()`, and no `focus()`/`blur()`/`activeElement`
-  (288 uses in the forms corpus) — both need engine code that is not public yet.
-- **No `CustomEvent`, `MouseEvent` or `KeyboardEvent`** constructors, and no `EventTarget`
-  constructor. The forms corpus never uses the first; it uses the mouse and keyboard ones in
-  13 files.
-- **CSSOM serialization is partial.** A declaration now reads back as the serialization of the
-  value rather than as the text that was assigned, and `CssValue`'s `Display` is a CSS
-  serializer rather than the debug rendering it used to be. What is still missing is the
-  *unparsed* half: a function the engine does not implement is parsed and re-serialized instead
-  of being kept as the token stream css-values-5 calls an arbitrary substitution value, so
-  `random-item(auto, ,)` comes back with its whitespace normalised. Shorthands also do not
-  reserialize from their longhands.
-- **No layout behind `getComputedStyle`.** It reports computed values, not used ones, so any
-  suite that measures a box - `getComputedStyle(el).height` on an abspos, anything comparing
-  against a laid-out reference element - reads back `auto` and cannot pass. Several suites that
-  look like value bugs are really this.
-- **No CSSOM stylesheet.** `style.sheet`, `insertRule`, `deleteRule` and `cssRules[i].cssText`
-  are all missing, which is what `test_valid_selector` and `test_valid_rule` drive - so the
-  selector and at-rule parsers have no coverage here yet.
-- **No named access on the window object.** An element with an `id` is supposed to become a
-  global of that name, and wpt leans on it constantly - `<style id=page_sheet>` then
-  `page_sheet.sheet.cssRules`. Without it those suites die on their first line with
-  `page_sheet is not defined`. It is a document lookup rather than DOM logic, so it would sit
-  in the bindings legitimately; it is simply not written yet.
-- **No `window.onload`**, and no load event to fire it. Assigning to it is harmless now that
-  scripts run sloppy, but the handler never runs, so such a suite reports TIMEOUT.
-- **No interface hierarchy.** One `Node` class dispatches on tag name, so `instanceof`,
-  `Option`, `NodeList` and prototype-chain tests fail.
-- **No layout and no navigation**, so iframes, `getBoundingClientRect` and form submission
-  are out of reach.
-- **Scripts run after parsing**, not during it, so document.write and parser-timing tests
-  are meaningless here.
-- `querySelector` handles a single compound selector (`tag`, `#id`, `.class` and
-  combinations) and throws on anything else, rather than silently mismatching.
-- The document has no attribute namespaces; `setAttributeNS` parks the value under a key no
-  HTML attribute name can produce, which keeps it out of the reflection path.
-- `appendChild` cannot throw `HierarchyRequestError` properly — the document refuses to
-  build a cycle instead of raising, so the binding turns that refusal into a plain error.
+- **No timers.** `setTimeout` is undefined, so testharness falls back to waiting through
+  promise jobs, and a test that waits for something that never comes would keep them
+  running. The driver ends any script or run of the jobs after 10 seconds, and the suite then
+  counts as timed out (harness `TIMEOUT`), even when `done()` reports it complete afterwards.
+- **No layout.** `getComputedStyle` reads the layout the host lends, and the runner lends
+  none, so computed values come back as `""`, and `getBoundingClientRect` is not there.
+- **No named access on `window`** (`<div id=d>` gives no global `d`), and no per-element
+  interface objects (`HTMLDivElement`).
+- **No CSSOM stylesheet** (`style.sheet`, `cssRules`), which is what `test_valid_selector`
+  and `test_valid_rule` drive.
+- **No navigation, no network**, so iframes and form submission are out of reach, and
+  scripts run after parsing rather than during it.
+- **A panic in a binding aborts the run** instead of becoming a `CRASH` record: V8 does not
+  let it unwind to the runner. Its message is left on stderr.

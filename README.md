@@ -67,7 +67,7 @@ what works and what does not, with the numbers.
 Scripting is partly there: with the cargo feature `js` a page's scripts run in V8 while it is
 parsed, with `document` and a few window APIs, but there is no event loop yet (timers never
 fire, no events after the load) - see [docs/javascript.md](docs/javascript.md). WPT drives
-the DOM through a separate test-only QuickJS binding (`gosub_js_rquickjs_dom`).
+the DOM through the same V8 bindings (`gosub_js_dom`).
 
 
 ## Gosub Beacon

@@ -116,12 +116,6 @@ The DOM bindings page scripts see: `document`, nodes, elements, events, selector
 
 Implementations of browser Web APIs (console, timers, navigator, performance, fetch headers, URL, ...) that are callable from JavaScript inside the engine.
 
-### gosub_js_rquickjs_dom
-
-Test-only DOM bindings over a small JavaScript engine (QuickJS via `rquickjs`), so that
-web-platform-tests can drive the engine's DOM before real scripting lands. Holds no DOM
-logic of its own — see [`wpt.md`](wpt.md).
-
 ------------------------------------------------------------------------
 
 ## Infrastructure

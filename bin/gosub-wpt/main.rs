@@ -2,34 +2,37 @@
 //!
 //! The page is parsed once, up front, and then every `<script>` in it is evaluated in tree
 //! order - so unlike a browser, scripts see the whole document rather than only the part
-//! parsed so far. There is no navigation, and the event loop is a pumped virtual-time timer
-//! queue: `done()` is called once the last script has run, then timers are fired until the
-//! harness reports or the queue drains.
+//! parsed so far. There is no navigation. The scripts run on V8, with the bindings the
+//! browser has (`gosub_js_dom`), and `done()` is called once the last script has run.
 //!
-//! `--engine v8` runs the same suites on V8, with the bindings the browser has
-//! (`gosub_js_dom`). That side has no timers yet. testharness's `step_timeout` then waits in
-//! real time through promise jobs; a test that calls `setTimeout` itself fails or is left
-//! unrun (it is not defined), and one that waits for an event that never comes is timed out
-//! once the scripts have run.
+//! There are no timers yet. testharness's `step_timeout` then waits in real time through
+//! promise jobs; a test that calls `setTimeout` itself fails or is left unrun (it is not
+//! defined), and one that waits for an event that never comes is timed out once the scripts
+//! have run.
 //!
 //! Usage: `gosub-wpt <wpt-root> <test.html>...`
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 
 use anyhow::{bail, Context as _};
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use cow_utils::CowUtils;
+use gosub_css3::system::Css3System;
+use gosub_html5::document::builder::DocumentBuilderImpl;
+use gosub_html5::document::document_impl::DocumentImpl;
+use gosub_html5::parser::Html5Parser;
+use gosub_interface::config::ModuleConfiguration;
 use gosub_interface::document::Document as _;
 use gosub_js::{
     Caught, Ended, ProcessOptions, PropertyFlags, Realm as _, RealmOptions, Runtime, Scope as _, ScriptOrigin,
     Terminator as _, ValueKind,
 };
 use gosub_js_api::console::{ConsoleObject, LogLevel, Printer};
-use gosub_js_rquickjs_dom::parse_document;
-use gosub_js_rquickjs_dom::timers::{self, TimerState, Timers};
+use gosub_shared::byte_stream::{ByteStream, Encoding};
 use gosub_shared::node::NodeId;
-use rquickjs::{CatchResultExt, Context, Ctx, Function};
 use serde::Deserialize;
 
 /// Installed after testharness.js: the shell environment completes on an explicit `done()`,
@@ -47,9 +50,8 @@ const EXPECTATIONS_HEADER: &str = "\
 #
 #   gosub-wpt <wpt-root> <paths...> --write-expectations > this-file
 #
-# This records what PASSES, not what fails. The engine fails most of the corpus, so the pass
-# list is a fifteenth the size of the failure list would be, and \"these subtests pass and must
-# keep passing\" is the property worth committing. A fix then shows up as added lines.
+# This records what PASSES, not what fails: \"these subtests pass and must keep passing\" is
+# the property worth committing, and a fix then shows up as added lines.
 #
 # One record per line:
 #   FILE    <path>            a suite this baseline covers. Listed explicitly, so adding files
@@ -127,18 +129,6 @@ struct Args {
     /// the engine, then the ones that partly pass, most nearly-working first.
     #[arg(long)]
     shortlist: bool,
-    /// The script engine and DOM bindings to run the suites on
-    #[arg(long, value_enum, default_value_t = Engine::Quickjs)]
-    engine: Engine,
-}
-
-/// What runs the suites.
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Engine {
-    /// QuickJS with `gosub_js_rquickjs_dom`, and a virtual-time timer queue.
-    Quickjs,
-    /// V8 with `gosub_js_dom`, the bindings the browser runs. No timers yet.
-    V8,
 }
 
 /// What an expectations file records. Files are listed explicitly so that adding tests to a
@@ -151,10 +141,9 @@ struct Expectations {
     loaded: bool,
     files: Vec<String>,
     /// Subtests recorded as passing, indexed by the suite they belong to. The file lists passes
-    /// rather than failures because the engine fails most of the corpus: at 2,348 of 50,310 the
-    /// pass list is a fifteenth the size, and "these pass and must keep passing" is the property
-    /// worth committing. It also makes a fix read as added lines rather than as thousands
-    /// vanishing from a 48k file.
+    /// rather than failures because the engine fails most of the corpus, so the pass list is the
+    /// smaller one, and "these pass and must keep passing" is the property worth committing. It
+    /// also makes a fix read as added lines rather than as thousands vanishing.
     ///
     /// Grouped per suite rather than kept as one flat set so that a run can tell which records
     /// went unmatched. A subtest that stops being reported at all - renamed upstream, or its
@@ -268,19 +257,26 @@ fn status_name(status: u32) -> &'static str {
     }
 }
 
-/// Evaluate a classic script the way a page does, in sloppy mode.
-///
-/// rquickjs defaults to `strict: true`, which is the wrong default for wpt. Its tests are
-/// classic scripts, not modules, so `onload = ...` on an undeclared name creates a global and
-/// `for (unitEntry in units)` needs no declaration. Forced into strict mode both raise a
-/// ReferenceError, and the suite dies on a line every browser runs without complaint - a
-/// failure that says nothing at all about the engine.
-fn eval_classic(ctx: &Ctx<'_>, code: &[u8]) -> rquickjs::Result<()> {
-    // `EvalOptions` is #[non_exhaustive], so the one field is changed on a default rather than
-    // the struct being written out.
-    let mut options = rquickjs::context::EvalOptions::default();
-    options.strict = false;
-    ctx.eval_with_options(code, options)
+/// Parse-only module configuration: no renderer, no font system, no layout.
+#[derive(Clone, Debug, PartialEq)]
+struct DomConfig;
+
+impl ModuleConfiguration for DomConfig {
+    type CssSystem = Css3System;
+    type Document = DocumentImpl<Self>;
+    type HtmlParser = Html5Parser<'static, Self>;
+}
+
+type Doc = DocumentImpl<DomConfig>;
+
+/// Parse `html` into a document. Parse errors are dropped: a WPT test is allowed to contain
+/// markup the parser complains about.
+fn parse_document(html: &str) -> anyhow::Result<Rc<RefCell<Doc>>> {
+    let mut stream = ByteStream::from_str(html, Encoding::UTF8);
+    let mut doc = DocumentBuilderImpl::new_document::<DomConfig>(None);
+    Html5Parser::<DomConfig>::parse_document(&mut stream, &mut doc, None)
+        .map_err(|e| anyhow::anyhow!("html parse failed: {e}"))?;
+    Ok(Rc::new(RefCell::new(doc)))
 }
 
 /// A `<script>` in the document: either a source path to load, or inline text.
@@ -289,7 +285,7 @@ enum Script {
     Inline(String),
 }
 
-fn collect_scripts(doc: &gosub_js_rquickjs_dom::Doc) -> Vec<Script> {
+fn collect_scripts(doc: &Doc) -> Vec<Script> {
     let mut out = Vec::new();
     let mut stack: Vec<NodeId> = doc.children(doc.root()).iter().rev().copied().collect();
     while let Some(id) = stack.pop() {
@@ -322,37 +318,6 @@ fn resolve(wpt_root: &Path, test_dir: &Path, src: &str) -> PathBuf {
         Some(rest) => wpt_root.join(rest),
         None => test_dir.join(src),
     }
-}
-
-/// How many timer callbacks one test may fire before the driver gives up: a `setInterval`
-/// that nothing clears would otherwise run forever.
-const TIMER_BUDGET: usize = 100_000;
-
-/// Run queued microtasks. testharness marks itself loaded from a promise callback, so
-/// nothing completes until these have run. Real timers are still missing - the async tests
-/// need a fake timer queue before they can pass.
-fn drain_jobs(ctx: &Ctx<'_>) {
-    for _ in 0..10_000 {
-        if !ctx.execute_pending_job() {
-            return;
-        }
-    }
-}
-
-fn install_console(ctx: &Ctx<'_>, mode: Reporting) -> rquickjs::Result<()> {
-    let console = rquickjs::Object::new(ctx.clone())?;
-    // A test's own logging is a diagnostic like any other, so `--shortlist` drops it: that run
-    // is a listing, and a stray `console.log` in the middle of the table reads as part of it.
-    let quiet = mode.is_quiet();
-    let log = Function::new(ctx.clone(), move |msg: String| {
-        if !quiet {
-            eprintln!("  [console] {msg}");
-        }
-    })?;
-    console.set("log", log.clone())?;
-    console.set("warn", log.clone())?;
-    console.set("error", log)?;
-    ctx.globals().set("console", console)
 }
 
 /// The file's key in an expectations file: its path relative to the wpt root.
@@ -405,88 +370,6 @@ impl Reporting {
     }
 }
 
-/// The suite's scripts on QuickJS, with `gosub_js_rquickjs_dom` and a virtual-time timer
-/// queue. `None` when the harness never reported.
-fn run_quickjs(
-    doc: gosub_js_rquickjs_dom::DocHandle,
-    harness: &str,
-    scripts: &[(String, String)],
-    mode: Reporting,
-) -> anyhow::Result<Option<HarnessResults>> {
-    let runtime = rquickjs::Runtime::new()?;
-    let context = Context::full(&runtime)?;
-
-    context.with(|ctx| -> anyhow::Result<Option<HarnessResults>> {
-        install_console(&ctx, mode)?;
-
-        // testharness.js needs `self` to exist, but must not see `document` yet: it picks its
-        // environment by looking for one, and the window environment expects a message-passing
-        // browser we do not have. `document` is installed right after, still before any test runs.
-        ctx.eval::<(), _>("globalThis.self = globalThis;")
-            .catch(&ctx)
-            .map_err(|e| anyhow::anyhow!("globals: {e}"))?;
-        eval_classic(&ctx, harness.as_bytes())
-            .catch(&ctx)
-            .map_err(|e| anyhow::anyhow!("testharness.js: {e}"))?;
-        ctx.eval::<(), _>(RESULTS_HOOK)
-            .catch(&ctx)
-            .map_err(|e| anyhow::anyhow!("results hook: {e}"))?;
-
-        let timers: Timers = std::rc::Rc::new(std::cell::RefCell::new(TimerState::default()));
-        gosub_js_rquickjs_dom::install(&ctx, doc.clone(), &timers)?;
-        drain_jobs(&ctx);
-
-        for (label, code) in scripts {
-            if let Err(e) = eval_classic(&ctx, code.as_bytes()).catch(&ctx) {
-                // One line by default. A corpus run trips hundreds of these - mostly a Web API
-                // the engine has not got yet - and a stack under every one buries the results
-                // they are meant to annotate. `-v` keeps the full trace for investigating one,
-                // and `--shortlist` wants none of it: that run is a listing, not a diagnosis.
-                let text = e.to_string();
-                if mode.is_verbose() {
-                    eprintln!("  script {label} threw: {text}");
-                } else if !mode.is_quiet() {
-                    eprintln!("  script {label} threw: {}", text.lines().next().unwrap_or("").trim());
-                }
-            }
-            drain_jobs(&ctx);
-        }
-
-        ctx.eval::<(), _>("done()")
-            .catch(&ctx)
-            .map_err(|e| anyhow::anyhow!("done(): {e}"))?;
-        drain_jobs(&ctx);
-
-        // Async tests finish from a timer callback, so keep pumping until the harness
-        // reports or nothing is left to fire.
-        for _ in 0..TIMER_BUDGET {
-            if ctx.eval::<bool, _>("__wpt_results !== null").unwrap_or(false) {
-                break;
-            }
-            if !timers::run_next(&ctx, &timers)? {
-                break;
-            }
-        }
-
-        // An async test whose event never arrives would otherwise hang forever: the shell
-        // environment has no default timeout, so nothing marks it. Once the queue is dry the
-        // driver plays the part of the timeout the browser would have applied.
-        if !ctx.eval::<bool, _>("__wpt_results !== null").unwrap_or(false) {
-            ctx.eval::<(), _>("timeout()")
-                .catch(&ctx)
-                .map_err(|e| anyhow::anyhow!("timeout(): {e}"))?;
-            drain_jobs(&ctx);
-        }
-
-        let json: Option<String> = ctx
-            .eval::<Option<String>, _>("__wpt_results === null ? null : JSON.stringify(__wpt_results)")
-            .catch(&ctx)
-            .map_err(|e| anyhow::anyhow!("reading results: {e}"))?;
-
-        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
-    })
-}
-
 /// The heap a realm may grow to before its script is ended: the engine's default
 /// `scripting.heap_limit_bytes`.
 const HEAP_LIMIT: usize = 512 * 1024 * 1024;
@@ -495,8 +378,8 @@ const HEAP_LIMIT: usize = 512 * 1024 * 1024;
 ///
 /// Without timers testharness's `step_timeout` waits by queueing promise jobs until its time
 /// is up (`fake_set_timeout`), so a test that polls for something that never happens keeps the
-/// jobs running for ever. QuickJS's drain stops after a number of jobs; V8 runs the whole queue
-/// in one call, so the bound here is time, and generous, so that only such a loop reaches it.
+/// jobs running for ever. V8 runs the whole queue in one call, so the bound here is time, and
+/// generous, so that only such a loop reaches it.
 const STEP_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The suite's scripts on runtime `R`, with `gosub_js_dom`. `None` when the harness never
@@ -529,8 +412,9 @@ fn run_js<R: Runtime>(
     let setup = timed::<R, _>(&mut realm, step_time, |s| -> anyhow::Result<()> {
         s.try_catch(|s| install_js_console::<R>(s, quiet))
             .map_err(|e| anyhow::anyhow!("console: {}", caught_text::<R>(e)))?;
-        // As on QuickJS: `self` for testharness.js, and `document` only after it, so it picks
-        // the shell environment.
+        // testharness.js needs `self`, but must not see `document` yet: it picks its environment
+        // by looking for one, and the window environment expects a message-passing browser we do
+        // not have. `document` comes right after, still before any test runs.
         evaluate::<R>(s, "globalThis.self = globalThis;", "globals")?;
         evaluate::<R>(s, harness, "testharness.js")?;
         evaluate::<R>(s, RESULTS_HOOK, "results hook")?;
@@ -564,7 +448,8 @@ fn run_js<R: Runtime>(
         });
         match thrown {
             Ok(None) => {}
-            // One line unless `-v`, as on QuickJS.
+            // One line unless `-v`. A corpus run trips hundreds of these, mostly a Web API the
+            // engine has not got yet, and a stack under every one buries the results.
             Ok(Some((message, at))) => {
                 if mode.is_verbose() {
                     eprintln!("  script {label} threw: {message}{at}");
@@ -589,7 +474,7 @@ fn run_js<R: Runtime>(
     ended_any |= run_jobs::<R>(&mut realm, mode, step_time)?;
 
     // No timers here, so nothing that waits for one can still arrive: the driver times the
-    // suite out, as it does on QuickJS once the queue is dry.
+    // suite out, as a browser's timeout would.
     let reported = timed::<R, _>(&mut realm, step_time, |s| {
         evaluate::<R>(s, "__wpt_results !== null", "results").map(|value| s.to_boolean(value))
     });
@@ -692,8 +577,8 @@ fn caught_text<R: Runtime>(caught: Caught<'_, R>) -> String {
     }
 }
 
-/// `console` as the host puts it on a page's global, printing to stderr as the QuickJS one
-/// does. `quiet` drops the output, for the modes that print a listing.
+/// `console` as the host puts it on a page's global, printing to stderr. `quiet` drops the
+/// output, for the modes that print a listing.
 fn install_js_console<'s, R: Runtime>(s: &mut R::Scope<'s>, quiet: bool) -> gosub_js::JsResult<()> {
     let global = s.global();
     let console = ConsoleObject::new(Box::new(StderrPrinter { quiet }));
@@ -750,15 +635,9 @@ fn passing_by_name(tests: &[SubtestResult]) -> Vec<(String, bool)> {
         .collect()
 }
 
-fn run_test(
-    wpt_root: &Path,
-    test_path: &Path,
-    expect: &Expectations,
-    mode: Reporting,
-    engine: Engine,
-) -> anyhow::Result<Outcome> {
+fn run_test(wpt_root: &Path, test_path: &Path, expect: &Expectations, mode: Reporting) -> anyhow::Result<Outcome> {
     let source = std::fs::read_to_string(test_path).with_context(|| format!("reading {}", test_path.display()))?;
-    let (doc, _parse_errors) = parse_document(&source, None)?;
+    let doc = parse_document(&source)?;
 
     let test_dir = test_path.parent().unwrap_or(Path::new("."));
     let mut scripts = Vec::new();
@@ -776,11 +655,7 @@ fn run_test(
     let harness = std::fs::read_to_string(wpt_root.join("resources/testharness.js"))
         .with_context(|| format!("reading testharness.js under {}", wpt_root.display()))?;
 
-    let results = match engine {
-        Engine::Quickjs => run_quickjs(doc, &harness, &scripts, mode)?,
-        // The same document as the QuickJS run, so the two differ only in what runs on it.
-        Engine::V8 => run_js::<gosub_js_v8::V8>(doc, &harness, &scripts, mode, STEP_TIME)?,
-    };
+    let results = run_js::<gosub_js_v8::V8>(doc, &harness, &scripts, mode, STEP_TIME)?;
     let Some(results) = results else {
         bail!("the harness never reported: no completion callback ran");
     };
@@ -936,25 +811,23 @@ thread_local! {
     static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Route panic messages into `LAST_PANIC` instead of stderr. On V8 they go to stderr as well:
-/// a panic in a binding cannot unwind out of V8's callback to the runner that reads
-/// `LAST_PANIC`, the process aborts, and the line on stderr is all that is left of it.
-fn capture_panics(engine: Engine) {
-    std::panic::set_hook(Box::new(move |info| {
+/// Route panic messages into `LAST_PANIC`, and one line of each to stderr: a panic in a binding
+/// cannot unwind out of V8's callback to the runner that reads `LAST_PANIC`, the process aborts,
+/// and the line on stderr is all that is left of it.
+fn capture_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write as _;
         let payload = info
             .payload()
             .downcast_ref::<&str>()
             .map(|message| (*message).to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "panicked".to_string());
-        if engine == Engine::V8 {
-            use std::io::Write as _;
-            let at = info
-                .location()
-                .map(|at| format!(" at {}:{}", at.file(), at.line()))
-                .unwrap_or_default();
-            let _ = writeln!(std::io::stderr(), "panicked{at}: {payload}");
-        }
+        let at = info
+            .location()
+            .map(|at| format!(" at {}:{}", at.file(), at.line()))
+            .unwrap_or_default();
+        let _ = writeln!(std::io::stderr(), "panicked{at}: {payload}");
         let detail = match info.location() {
             Some(at) => format!("{payload} (at {}:{})", at.file(), at.line()),
             None => payload,
@@ -1043,13 +916,7 @@ fn today() -> String {
 }
 
 /// Run one file, turning a hard error into a pass when the expectations say it cannot run.
-fn run_or_expect_error(
-    wpt_root: &Path,
-    path: &Path,
-    expect: &Expectations,
-    mode: Reporting,
-    engine: Engine,
-) -> (bool, Row) {
+fn run_or_expect_error(wpt_root: &Path, path: &Path, expect: &Expectations, mode: Reporting) -> (bool, Row) {
     let key = expectation_key(wpt_root, path);
     let row = |pass, fail, harness, error| Row {
         path: key.clone(),
@@ -1073,12 +940,10 @@ fn run_or_expect_error(
     // A panic in engine code must not take the rest of the corpus with it: one bad property
     // definition would otherwise end a 309-suite run at whichever file reached it first, and
     // the report would silently describe only the part before the crash. The runtime is built
-    // inside `run_test` and dropped as the panic unwinds, so the next suite starts clean. On V8
-    // a panic inside a binding does not unwind past V8's callback but aborts the process, so a
-    // V8 run gets no CRASH record from one: the run ends there.
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_test(wpt_root, path, expect, mode, engine)
-    }));
+    // inside `run_test` and dropped as the panic unwinds, so the next suite starts clean. A
+    // panic inside a binding does not unwind past V8's callback but aborts the process, so it
+    // gives no CRASH record: the run ends there.
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_test(wpt_root, path, expect, mode)));
     let outcome = match caught {
         Ok(outcome) => outcome,
         Err(_) => {
@@ -1163,7 +1028,7 @@ fn read_test_list(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
 ///
 /// wpt keeps four kinds of file in one tree and only one of them means anything here: the
 /// reference halves of reftests, the `conformance-checkers/` fixtures and the manual tests
-/// all parse fine, report zero subtests, and cost a QuickJS context each. Selecting on the
+/// all parse fine, report zero subtests, and cost a realm each. Selecting on the
 /// harness script rather than on the path is what makes `gosub-wpt <root> css/css-values` a
 /// run of 270 suites rather than of 518 files.
 fn discover(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
@@ -1363,7 +1228,7 @@ fn main() -> ExitCode {
     );
 
     let args = Args::parse();
-    capture_panics(args.engine);
+    capture_panics();
     // Record wins over shortlist: it is the mode that writes a file, and getting a shortlist
     // into a committed baseline would be worse than ignoring a flag.
     let mode = match (args.write_expectations, args.shortlist, args.verbose) {
@@ -1430,20 +1295,13 @@ fn main() -> ExitCode {
     // the first time a contributor follows the documented workflow. Emitting it here means the
     // format stays documented no matter how often the baseline moves.
     if args.write_expectations {
-        match args.engine {
-            Engine::Quickjs => print!("{EXPECTATIONS_HEADER}"),
-            // Regenerating by the header's own line has to give this engine's baseline again.
-            Engine::V8 => print!(
-                "{}",
-                EXPECTATIONS_HEADER.cow_replace("gosub-wpt <wpt-root> ", "gosub-wpt <wpt-root> --engine v8 ")
-            ),
-        }
+        print!("{EXPECTATIONS_HEADER}");
     }
 
     let mut all_ok = true;
     let mut rows = Vec::with_capacity(paths.len());
     for path in &paths {
-        let (ok, row) = run_or_expect_error(&args.wpt_root, path, &expect, mode, args.engine);
+        let (ok, row) = run_or_expect_error(&args.wpt_root, path, &expect, mode);
         all_ok &= ok;
         rows.push(row);
     }
@@ -1495,7 +1353,7 @@ mod tests {
     ";
 
     fn run(scripts: &[&str]) -> HarnessResults {
-        let (doc, _) = parse_document("<!DOCTYPE html><p id=p>text</p>", None).unwrap();
+        let doc = parse_document("<!DOCTYPE html><p id=p>text</p>").unwrap();
         let scripts: Vec<(String, String)> = scripts
             .iter()
             .map(|code| ("<inline>".to_string(), code.to_string()))
@@ -1546,7 +1404,7 @@ mod tests {
 
     #[test]
     fn a_script_past_its_time_is_ended_and_the_suite_goes_on() {
-        let (doc, _) = parse_document("<!DOCTYPE html>", None).unwrap();
+        let doc = parse_document("<!DOCTYPE html>").unwrap();
         let scripts: Vec<(String, String)> = [
             "test(function () {}, 'before')",
             "while (true) {}",
@@ -1567,7 +1425,7 @@ mod tests {
 
     #[test]
     fn a_suite_whose_jobs_are_ended_is_timed_out() {
-        let (doc, _) = parse_document("<!DOCTYPE html>", None).unwrap();
+        let doc = parse_document("<!DOCTYPE html>").unwrap();
         let scripts: Vec<(String, String)> = [
             "test(function () {}, 'passes')",
             "(function spin() { Promise.resolve().then(spin) })()",
@@ -1676,7 +1534,7 @@ mod tests {
             fn end_group(&mut self) {}
         }
         if std::env::var_os(CHILD).is_some() {
-            capture_panics(Engine::V8);
+            capture_panics();
             let mut realm = realm();
             timed::<V8, _>(&mut realm, STEP_TIME, |s| {
                 let global = s.global();
