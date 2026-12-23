@@ -200,8 +200,6 @@ pub(super) struct PageFacts {
     pub select_open: bool,
     /// There is content to render, or tiles to add for where the page is scrolled to.
     pub needs_render: bool,
-    /// What it rendered is still there (see [`DocumentState::has_render`]).
-    pub has_render: bool,
     /// Autofocus candidates wait for a flush ([`DocumentState::flush_autofocus`]).
     pub autofocus_pending: bool,
     /// The content damage moves boxes: an internal page falling back here goes back to its
@@ -233,8 +231,7 @@ pub(super) struct TilePlacing {
     pub layers: Vec<zoom_tiles::PageLayer>,
     /// The page content the tiles show ([`DocumentState::content_generation`]).
     pub generation: u64,
-    /// The zoom tiles painted from that content, as the last answer about them left them;
-    /// `None` while the document half is here, which places its own.
+    /// The zoom tiles painted from that content, as the last answer about them left them.
     pub zoom: Option<zoom_tiles::ZoomTiles>,
 }
 
@@ -460,16 +457,8 @@ impl<C: RenderConfiguration> DocumentState<C> {
         self.deferred_fonts = fonts;
     }
 
-    /// A kept-back web font landing must wake the render loop if it applies already: the first
-    /// frame, or a resize, found it still on its way. Whether one did, and the page is to be
-    /// laid out again in it. The page went out in a fallback face meanwhile, as it would have
-    /// for any font slower than the document.
-    pub fn poll_deferred_fonts(&mut self) -> bool {
-        self.deferred_fonts.take_landed() && self.register_landed_fonts()
-    }
-
-    /// [`Self::poll_deferred_fonts`] once a landing was taken: the tab half takes it while this
-    /// half is on its thread.
+    /// Register the kept-back web fonts that apply, once a landing was taken: the tab half takes
+    /// it ([`BrowsingContext::poll_deferred_fonts`](super::BrowsingContext::poll_deferred_fonts)).
     pub fn register_landed_fonts(&mut self) -> bool {
         install_media_environment(self.media_environment());
         self.register_deferred_fonts()
@@ -778,20 +767,9 @@ impl<C: RenderConfiguration> DocumentState<C> {
         <C::CssSystem as CssSystem>::style_environment_fingerprint(doc.stylesheets())
     }
 
-    /// Poll whether a background media fetch (e.g. an image download started during layout) has
-    /// completed since the last call. When it has, the cached layout is stale, so mark the render
-    /// dirty and report `true` so the caller can also wake its own draw loop. The completion flag
-    /// is consumed (cleared) by this call.
-    pub fn poll_media_completed(&mut self) -> bool {
-        if !self.media_store.take_completed() {
-            return false;
-        }
-        self.media_landed();
-        true
-    }
-
-    /// [`Self::poll_media_completed`] once the flag was taken: the tab half, which shares the
-    /// media store, takes it while this half is on its thread.
+    /// A background media fetch (e.g. an image download started during layout) completed: the
+    /// cached layout is stale. The tab half, which shares the media store, takes the flag
+    /// ([`BrowsingContext::poll_media_completed`](super::BrowsingContext::poll_media_completed)).
     pub fn media_landed(&mut self) {
         self.note_invalidate("media");
         // The image's intrinsic size may only now be known, so boxes can move - but no
@@ -1199,11 +1177,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         self.scene_epoch = self.scene_epoch.wrapping_add(1);
     }
 
-    /// Whether anything this half rendered is still there: a change of screen or raster scale drops it.
-    pub(super) fn has_render(&self) -> bool {
-        self.scene_cache.is_some() || self.pipeline_cache.is_some()
-    }
-
     /// The active layer list for hit-testing - from the GPU scene cache or the CPU pipeline cache,
     /// whichever this tab's backend populates.
     pub(super) fn active_layer_list(&self) -> Option<&Arc<LayerList>> {
@@ -1217,6 +1190,9 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// of the document": the element whose `id` equals the (percent-decoded) fragment, else
     /// the first `<a name=…>` with that name. An empty fragment or `top` means the top of the
     /// document. `None` when nothing matches or layout has not run yet.
+    ///
+    /// The tab half answers from the frame's targets; tests hold it to this.
+    #[cfg(test)]
     pub fn fragment_target_y(&self, fragment: &str) -> Option<f64> {
         let decoded = percent_encoding::percent_decode_str(fragment).decode_utf8_lossy();
         if decoded.is_empty() || decoded == "top" {
@@ -1314,7 +1290,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
             drag_cursor: self.input.drag_cursor(),
             select_open: doc.is_some_and(|doc| self.interaction.open_select_in::<C>(doc).is_some()),
             needs_render: !self.damage.is_none() || self.raster_dirty,
-            has_render: self.has_render(),
             autofocus_pending: self.autofocus.pending(),
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             needs_geometry: self.damage.level().needs_geometry(),
@@ -1341,7 +1316,8 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// active backend rasterized GPU-resident tiles. Handed to `RenderBackend::composite_tiles`.
     ///
     /// A layer the zoom tiles cover on screen comes from them instead (see
-    /// [`Self::update_zoom_tiles`]).
+    /// [`Self::update_zoom_tiles`]). The tab half places the frame's; tests hold it to this.
+    #[cfg(test)]
     pub fn placed_gpu_tiles(&self, view: &CompositeView) -> Vec<PlacedGpuTile> {
         let Some(cache) = self.pipeline_cache.as_ref() else {
             return Vec::new();
@@ -1532,7 +1508,9 @@ impl<C: RenderConfiguration> DocumentState<C> {
         PageInput::area_scroll(self, vp_x, vp_y, delta_y)
     }
 
-    /// What the mouse cursor should be at a viewport point; see [`PageInput::cursor_at`].
+    /// What the mouse cursor should be at a viewport point; see [`PageInput::cursor_at`]. The
+    /// document half answers a pointer move with it; tests ask it here.
+    #[cfg(test)]
     pub fn cursor_at(&self, vp_x: f64, vp_y: f64) -> CursorShape {
         self.input.cursor_at(self, vp_x, vp_y)
     }

@@ -23,16 +23,6 @@ fn viewport(width: u32) -> Viewport {
 /// at `width`, and the families registered since. With `ready` the face's bytes are in, or
 /// else still on their way.
 fn page_at(width: u32, ready: bool) -> (Ctx, Arc<Mutex<Vec<String>>>) {
-    let (mut ctx, registered) = page_here(width, ready);
-    // after the fonts, as the tab worker moves it
-    ctx.move_page_to_thread(super::tests::script_thread())
-        .unwrap_or_else(|_| unreachable!("a new thread takes the document half"));
-    (ctx, registered)
-}
-
-/// [`page_at`] with the document half left on the tab, as a commit without a thread of its own
-/// leaves it.
-fn page_here(width: u32, ready: bool) -> (Ctx, Arc<Mutex<Vec<String>>>) {
     let mut ctx: Ctx = BrowsingContext::new(settings_store::default_config());
     ctx.set_viewport(viewport(width));
     let html = "<!DOCTYPE html><html><head><style>\
@@ -41,7 +31,7 @@ fn page_here(width: u32, ready: bool) -> (Ctx, Arc<Mutex<Vec<String>>>) {
     let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
     doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
     doc.url = Some(Url::parse("http://test.local/page.html").unwrap_or_else(|_| unreachable!()));
-    ctx.set_document(Arc::new(doc), None);
+    ctx.set_test_document(Arc::new(doc), None);
 
     let registered = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&registered);
@@ -88,22 +78,6 @@ fn a_face_kept_back_at_load_is_registered_for_the_first_frame_if_it_applies() {
     assert_eq!(*registered.lock(), ["Wide"]);
 }
 
-/// A face that lands after the frame that wanted it, with the document half on the tab: the
-/// landing wakes the render loop at once and the page is laid out again in it.
-#[test]
-fn a_face_that_lands_after_the_frame_that_wanted_it_is_registered_on_landing() {
-    let (mut ctx, registered) = page_here(900, false);
-    ctx.rebuild_pipeline_cache_if_needed();
-    assert!(registered.lock().is_empty(), "not in yet");
-    assert!(!ctx.poll_deferred_fonts(), "nothing landed");
-
-    ctx.page_mut().deferred_fonts.land_for_test();
-    assert!(ctx.poll_deferred_fonts(), "the landing wakes the frame loop");
-    assert_eq!(*registered.lock(), ["Wide"]);
-    assert!(!ctx.page().damage.is_none(), "and the page is to be laid out again");
-    assert!(!ctx.poll_deferred_fonts(), "once");
-}
-
 /// A face that lands while its condition does not hold waits for a resize, as it would have
 /// had it come in with the document.
 #[test]
@@ -112,7 +86,7 @@ fn a_face_that_lands_while_it_does_not_apply_waits() {
     render(&mut ctx);
     ctx.run_on_page(|page| page.deferred_fonts.land_for_test());
     let _ = ctx.take_page_notes();
-    assert!(!ctx.poll_deferred_fonts());
+    ctx.poll_deferred_fonts();
     ctx.wait_page();
     assert!(!ctx.take_page_notes().dirty, "nothing to lay out again for");
     assert!(registered.lock().is_empty());
@@ -132,16 +106,16 @@ async fn a_face_landing_for_the_document_half_on_its_thread_comes_back_with_the_
     render(&mut ctx);
     // the frame's own note, so the one asserted below is the landing's
     let _ = ctx.take_page_notes();
-    assert!(!ctx.poll_deferred_fonts(), "nothing landed");
+    ctx.poll_deferred_fonts();
     assert!(!ctx.page_replies_due(), "nothing posted");
 
     ask(&mut ctx, |page| page.deferred_fonts.land_for_test()).await;
-    assert!(!ctx.poll_deferred_fonts(), "the answer comes with the reply");
+    ctx.poll_deferred_fonts();
     settle(&mut ctx).await;
     assert!(ctx.take_page_notes().dirty, "the landing wakes the frame loop");
     assert_eq!(*registered.lock(), ["Wide"]);
     assert!(ctx.page_needs_render(), "and the page is to be laid out again");
-    assert!(!ctx.poll_deferred_fonts(), "once");
+    ctx.poll_deferred_fonts();
     assert!(!ctx.page_replies_due());
 }
 
@@ -158,7 +132,7 @@ async fn a_face_landing_on_the_thread_while_a_render_is_owed_wakes_the_frame_loo
 
     ask(&mut ctx, |page| page.deferred_fonts.land_for_test()).await;
     assert!(!ctx.take_page_notes().dirty, "nothing new yet");
-    assert!(!ctx.poll_deferred_fonts(), "the answer comes with the reply");
+    ctx.poll_deferred_fonts();
     settle(&mut ctx).await;
     assert!(ctx.take_page_notes().dirty, "the landing wakes the frame loop");
     assert_eq!(*registered.lock(), ["Wide"]);

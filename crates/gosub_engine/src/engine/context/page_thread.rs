@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// Numbers each install, so a task runs only on the document half its handle installed.
-static INSTALLS: AtomicU64 = AtomicU64::new(0);
+/// Numbers each set-up, so a task runs only on the document half its handle set up.
+static SETUPS: AtomicU64 = AtomicU64::new(0);
 
 /// The answer to one posted task, or news nothing posted asked for: a script the thread ran on
 /// its own (a timer, ExecuteScript) changed the document.
@@ -30,13 +30,10 @@ pub(super) struct PageReply {
     pub update: PageUpdate,
 }
 
-/// An install the thread refused, and the document half when it was not dropped with the task.
-pub(super) type Refused<C> = (ScriptError, Option<Box<DocumentState<C>>>);
-
 /// What the script thread keeps of the page between tasks.
 struct Resident<C: RenderConfiguration> {
-    /// The install that put the page there.
-    install: u64,
+    /// The set-up that put the page there.
+    setup: u64,
     page: DocumentState<C>,
     /// The scene epoch of the last frame sent back.
     sent_epoch: u64,
@@ -46,7 +43,7 @@ struct Resident<C: RenderConfiguration> {
 }
 
 /// What a thread that holds a document half of `C` lends a script it runs on its own
-/// (ExecuteScript, a timer): the document half it holds, whichever install put it there, or
+/// (ExecuteScript, a timer): the document half it holds, whichever set-up put it there, or
 /// nothing before one is there. What the script changed goes to the tab half as news. A thread
 /// that holds something else is a bug: the script is not run, and fails.
 pub(crate) fn lender<C: RenderConfiguration>() -> Lender {
@@ -74,8 +71,8 @@ pub(crate) fn lender<C: RenderConfiguration>() -> Lender {
 /// The tab half's end of a document half that lives on its script thread.
 pub(super) struct PageThread<C: RenderConfiguration> {
     thread: Arc<ScriptThread>,
-    /// This handle's install: its tasks run only on the document half it put there.
-    install: u64,
+    /// This handle's set-up: its tasks run only on the document half it put there.
+    setup: u64,
     replies: mpsc::UnboundedReceiver<PageReply>,
     /// The number of the last post.
     sent: u64,
@@ -96,55 +93,67 @@ pub(super) struct PageThread<C: RenderConfiguration> {
 pub(super) type Replies = Result<Vec<PageReply>, (Vec<PageReply>, String)>;
 
 impl<C: RenderConfiguration> PageThread<C> {
-    /// Move `page` onto `thread`. It stays there, after the work queued before it, until the
-    /// thread ends, and goes before the thread's script host does. The tab half holds the frame
-    /// of the page's scene epoch already: only a later render's comes back.
+    /// Set the document half up on `thread`, from `make`, run there after the work queued
+    /// before it. It stays there until the thread ends, and goes before the thread's script
+    /// host does. Its first reply, to the set-up, says what it is ([`PageUpdate::SetUp`]).
     ///
     /// One document half per thread: a thread that holds one keeps it, and the handle of the
-    /// second finds the thread gone. A thread that refuses the task at once (it has ended)
-    /// gives `page` back with the error: a refused task is dropped unrun.
+    /// second finds the thread gone, as does the handle of a thread that has ended.
     ///
-    /// The scripts the thread runs on its own reach `page` only when the thread was made with
+    /// The scripts the thread runs on its own reach the page only when the thread was made with
     /// [`lender::<C>`](lender).
     ///
-    /// `seq` is the number of the last command the tab half gave the page: the posts on this
-    /// handle are numbered on from it.
-    pub fn install(thread: Arc<ScriptThread>, page: Box<DocumentState<C>>, seq: u64) -> Result<Self, Refused<C>> {
+    /// `seq`, above 0, is the number of the set-up among the commands the tab half gives the
+    /// page: the posts on this handle are numbered on from it.
+    pub fn set_up(
+        thread: Arc<ScriptThread>,
+        seq: u64,
+        make: impl FnOnce() -> DocumentState<C> + Send + 'static,
+    ) -> Self {
         let (sender, replies) = mpsc::unbounded_channel();
-        let install = INSTALLS.fetch_add(1, Ordering::Relaxed);
-        let sent_epoch = page.scene_epoch;
-        // shared with the task until it runs, so a refused task does not take the page with it
-        let moving = Arc::new(parking_lot::Mutex::new(Some(page)));
-        let carried = Arc::clone(&moving);
-        let queued = thread.run_task(Box::new(move |slot| {
-            let Some(page) = carried.lock().take() else {
-                return;
-            };
+        let setup = SETUPS.fetch_add(1, Ordering::Relaxed);
+        let panicked: Arc<parking_lot::Mutex<Option<String>>> = Arc::default();
+        let said = Arc::clone(&panicked);
+        // A thread that has ended drops the task, and the reply channel with it: the handle finds
+        // it gone.
+        let _ = thread.run_task(Box::new(move |slot| {
             if slot.is_some() {
                 return;
             }
+            // The thread ends with a panic of `make`; what it said is kept for the tab half
+            // before the reply channel closes.
+            let page = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)) {
+                Ok(page) => page,
+                Err(payload) => {
+                    *said.lock() = Some(crate::engine::script::panic_message(payload.as_ref()));
+                    std::panic::resume_unwind(payload);
+                }
+            };
+            let _ = sender.send(PageReply {
+                acked: seq,
+                facts: page.facts(),
+                frame: None,
+                update: PageUpdate::SetUp,
+            });
             *slot = Some(Box::new(Resident {
-                install,
-                page: *page,
-                sent_epoch,
+                setup,
+                sent_epoch: page.scene_epoch,
+                page,
                 acked: seq,
                 replies: sender,
             }));
         }));
-        if let Err(error) = queued {
-            return Err((error, moving.lock().take()));
-        }
-        Ok(Self {
+        Self {
             thread,
-            install,
+            setup,
             replies,
             sent: seq,
-            answered: seq,
+            answered: seq.saturating_sub(1),
             taken: Vec::new(),
-            panicked: Arc::default(),
+            panicked,
             ended: false,
             page: PhantomData,
-        })
+        }
     }
 
     /// Run `call` on the document half, in turn with the page's scripts. The update it answers
@@ -163,16 +172,16 @@ impl<C: RenderConfiguration> PageThread<C> {
         call: impl FnOnce(&mut DocumentState<C>, &mut Scripts<'_>) -> PageUpdate + Send + 'static,
     ) -> Result<u64, ScriptError> {
         let panicked = Arc::clone(&self.panicked);
-        let install = self.install;
+        let setup = self.setup;
         let seq = self.sent + 1;
         let queued = self.thread.run_task_with_scripts(Box::new(move |slot, scripts| {
-            // Without this handle's document half here its install was refused, and its channel
-            // is closed: the handle finds the thread gone. The half another install put there is
+            // Without this handle's document half in the slot its set-up was refused, and its channel
+            // is closed: the handle finds the thread gone. The half another set-up put there is
             // not this handle's to call or answer for.
             let Some(resident) = slot
                 .as_mut()
                 .and_then(|kept| kept.downcast_mut::<Resident<C>>())
-                .filter(|resident| resident.install == install)
+                .filter(|resident| resident.setup == setup)
             else {
                 return;
             };
@@ -212,13 +221,13 @@ impl<C: RenderConfiguration> PageThread<C> {
     #[cfg(test)]
     pub fn peek<R: Send + 'static>(&self, call: impl FnOnce(&DocumentState<C>) -> R + Send + 'static) -> R {
         let (answer, answered) = std::sync::mpsc::channel();
-        let install = self.install;
+        let setup = self.setup;
         self.thread
             .run_task(Box::new(move |slot| {
                 let resident = slot
                     .as_mut()
                     .and_then(|kept| kept.downcast_mut::<Resident<C>>())
-                    .filter(|resident| resident.install == install);
+                    .filter(|resident| resident.setup == setup);
                 if let Some(resident) = resident {
                     let _ = answer.send(call(&resident.page));
                 }
@@ -375,7 +384,7 @@ mod tests {
         thread: Arc<ScriptThread>,
         seen: Seen,
         page_gone_first: Arc<parking_lot::Mutex<Option<bool>>>,
-        /// Held by the document half only, once it is installed.
+        /// Held by the document half only, once it is set up.
         marker: Arc<Marker>,
     }
 
@@ -401,8 +410,10 @@ mod tests {
         }
     }
 
-    /// A context with a document laid out at 800x600, and the document half taken out of it.
-    fn context_and_page(body: &str) -> (Ctx, DocumentState<DefaultRenderConfig>) {
+    type Make = Box<dyn FnOnce() -> DocumentState<DefaultRenderConfig> + Send>;
+
+    /// A context at 800x600, and what makes the document half of `body` for it.
+    fn context_and_page(body: &str) -> (Ctx, Make) {
         let mut ctx: Ctx = BrowsingContext::new(settings_store::default_config());
         ctx.set_viewport(Viewport {
             x: 0,
@@ -414,11 +425,24 @@ mod tests {
         let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(&html);
         doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
         doc.url = Some(url::Url::parse("http://test.local/").unwrap_or_else(|_| unreachable!()));
-        ctx.set_document(Arc::new(doc), None);
-        let Some(crate::engine::context::PageHandle::Here(page)) = ctx.page.take() else {
-            unreachable!()
-        };
-        (ctx, *page)
+        let doc = Arc::new(doc);
+        let setup = ctx.document_setup(super::super::PageInput::default());
+        (ctx, Box::new(move || DocumentState::new(doc, setup)))
+    }
+
+    /// A handle with its set-up answered.
+    async fn set_up(thread: &Arc<ScriptThread>, page: Make) -> PageThread<DefaultRenderConfig> {
+        let mut handle = PageThread::set_up(Arc::clone(thread), 1, page);
+        let replies = within(handle.settle()).await.unwrap_or_else(|_| unreachable!());
+        assert!(matches!(
+            replies[..],
+            [PageReply {
+                acked: 1,
+                update: PageUpdate::SetUp,
+                ..
+            }]
+        ));
+        handle
     }
 
     fn origin() -> ScriptOrigin {
@@ -433,8 +457,7 @@ mod tests {
     async fn a_posted_task_runs_on_the_script_thread_in_turn_with_scripts() {
         let f = fixture();
         let (mut ctx, page) = context_and_page("<p>x</p>");
-        let mut handle =
-            PageThread::install(Arc::clone(&f.thread), Box::new(page), 0).unwrap_or_else(|_| unreachable!());
+        let mut handle = set_up(&f.thread, page).await;
 
         let (first, second) = (Arc::clone(&f.seen), Arc::clone(&f.seen));
         handle
@@ -500,10 +523,8 @@ mod tests {
     async fn a_reply_carries_the_facts_and_a_new_frame() {
         let f = fixture();
         let (mut ctx, page) = context_and_page("<p>x</p>");
-        let mut handle =
-            PageThread::install(Arc::clone(&f.thread), Box::new(page), 0).unwrap_or_else(|_| unreachable!());
+        let mut handle = PageThread::set_up(Arc::clone(&f.thread), 1, page);
 
-        handle.post(|_| PageUpdate::Nothing).unwrap_or_else(|_| unreachable!());
         handle
             .post(|page| {
                 page.rebuild_pipeline_cache_if_needed();
@@ -519,6 +540,7 @@ mod tests {
         let replies = handle.settle().await.unwrap_or_else(|_| unreachable!());
 
         assert_eq!(replies.len(), 3);
+        assert!(matches!(replies[0].update, PageUpdate::SetUp), "the set-up's");
         assert!(replies[0].facts.needs_render, "nothing rendered yet");
         assert!(replies[0].frame.is_none());
         assert!(!replies[1].facts.needs_render);
@@ -538,15 +560,16 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn the_document_half_goes_before_the_host() {
         let f = fixture();
-        let (_ctx, mut page) = context_and_page("<p>x</p>");
-        page.set_rasterizer(
-            Arc::clone(&f.marker) as Arc<dyn Rasterable + Send + Sync>,
-            RasterStrategy::ParallelCached,
-        );
+        let (_ctx, make) = context_and_page("<p>x</p>");
+        let held = Arc::clone(&f.marker) as Arc<dyn Rasterable + Send + Sync>;
         let marker = Arc::downgrade(&f.marker);
         drop(f.marker);
-        let mut handle =
-            PageThread::install(Arc::clone(&f.thread), Box::new(page), 0).unwrap_or_else(|_| unreachable!());
+        let page: Make = Box::new(move || {
+            let mut page = make();
+            page.set_rasterizer(held, RasterStrategy::ParallelCached);
+            page
+        });
+        let mut handle = set_up(&f.thread, page).await;
         f.thread
             .submit("1".to_owned(), origin(), Box::new(|_| {}))
             .unwrap_or_else(|_| unreachable!());
@@ -580,8 +603,7 @@ mod tests {
     async fn replies_are_taken_as_they_come_in() {
         let f = fixture();
         let (_ctx, page) = context_and_page("<p>x</p>");
-        let mut handle =
-            PageThread::install(Arc::clone(&f.thread), Box::new(page), 0).unwrap_or_else(|_| unreachable!());
+        let mut handle = set_up(&f.thread, page).await;
         let (release, held) = std::sync::mpsc::channel::<()>();
 
         handle
@@ -616,8 +638,7 @@ mod tests {
     async fn a_dropped_settle_keeps_what_it_took() {
         let f = fixture();
         let (_ctx, page) = context_and_page("<p>x</p>");
-        let mut handle =
-            PageThread::install(Arc::clone(&f.thread), Box::new(page), 0).unwrap_or_else(|_| unreachable!());
+        let mut handle = set_up(&f.thread, page).await;
         let (release, held) = std::sync::mpsc::channel::<()>();
 
         handle
@@ -645,20 +666,67 @@ mod tests {
         );
     }
 
-    /// A page rendered before it moves sends no frame for that render: the tab half has it.
+    /// The document half is made on its thread, not on the tab's.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_render_from_before_the_move_is_not_sent_again() {
+    async fn the_document_half_is_made_on_its_thread() {
         let f = fixture();
-        let (_ctx, mut page) = context_and_page("<p>x</p>");
-        page.rebuild_pipeline_cache_if_needed();
-        assert_ne!(page.scene_epoch, 0, "rendered");
-        let mut handle =
-            PageThread::install(Arc::clone(&f.thread), Box::new(page), 0).unwrap_or_else(|_| unreachable!());
+        let (_ctx, make) = context_and_page("<p>x</p>");
+        let seen = Arc::clone(&f.seen);
+        let page: Make = Box::new(move || {
+            note(&seen, "made");
+            make()
+        });
+        let mut handle = set_up(&f.thread, page).await;
+        let ran = Arc::clone(&f.seen);
+        handle
+            .post(move |_| {
+                note(&ran, "task");
+                PageUpdate::Nothing
+            })
+            .unwrap_or_else(|_| unreachable!());
+        within(handle.settle()).await.unwrap_or_else(|_| unreachable!());
 
-        handle.post(|_| PageUpdate::Nothing).unwrap_or_else(|_| unreachable!());
-        let replies = within(handle.settle()).await.unwrap_or_else(|_| unreachable!());
+        let seen = f.seen.lock().clone();
+        assert_eq!(seen.iter().map(|(what, _)| *what).collect::<Vec<_>>(), ["made", "task"]);
+        assert_eq!(seen[0].1, seen[1].1, "where its tasks run");
+        assert_ne!(seen[0].1, std::thread::current().id(), "not the tab's");
+    }
 
-        assert!(replies[0].frame.is_none());
+    /// A thread that has ended refuses the set-up: the handle finds it gone, with nothing
+    /// posted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_set_up_on_a_thread_that_has_ended_finds_it_gone() {
+        let f = fixture();
+        let (_ctx, page) = context_and_page("<p>x</p>");
+        f.thread
+            .run_task(Box::new(|_| panic!("the thread ends")))
+            .unwrap_or_else(|_| unreachable!());
+        within(async {
+            while f.thread.run_task(Box::new(|_| {})).is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        let mut handle = PageThread::set_up(Arc::clone(&f.thread), 1, page);
+        assert!(handle.waiting(), "that it is gone");
+        let Err((replies, _)) = within(handle.settle()).await else {
+            unreachable!()
+        };
+        assert!(replies.is_empty());
+    }
+
+    /// A set-up that panics ends the thread, and the handle is told what it said.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_set_up_that_panics_says_why_the_thread_is_gone() {
+        let f = fixture();
+        let page: Make = Box::new(|| panic!("a document that fails"));
+        let mut handle = PageThread::set_up(Arc::clone(&f.thread), 1, page);
+        let Err((replies, why)) = within(handle.settle()).await else {
+            unreachable!()
+        };
+        assert!(replies.is_empty());
+        assert_eq!(why, "a document that fails");
     }
 
     /// A second document half for a thread that has one is refused: the first goes on, the
@@ -668,16 +736,14 @@ mod tests {
         let f = fixture();
         let (_ctx, page) = context_and_page("<p>x</p>");
         let (_other_ctx, other) = context_and_page("<p>y</p>");
-        let mut first =
-            PageThread::install(Arc::clone(&f.thread), Box::new(page), 0).unwrap_or_else(|_| unreachable!());
-        let mut second =
-            PageThread::install(Arc::clone(&f.thread), Box::new(other), 0).unwrap_or_else(|_| unreachable!());
+        let mut first = set_up(&f.thread, page).await;
+        let mut second = PageThread::set_up(Arc::clone(&f.thread), 1, other);
 
         first.post(|_| PageUpdate::Nothing).unwrap_or_else(|_| unreachable!());
         let replies = within(first.settle()).await.unwrap_or_else(|_| unreachable!());
         assert_eq!(replies.len(), 1);
 
-        // the second install ran before the first's post: refused, with nothing posted on it
+        // the second set-up ran before the first's post: refused, with nothing posted on it
         assert!(within(second.settle()).await.is_err(), "refused");
         assert!(second.take_replies().is_err());
         // a task of the refused handle does not run on the first's document half, nor is it
@@ -703,8 +769,7 @@ mod tests {
     async fn a_panicking_task_leaves_the_thread_gone() {
         let f = fixture();
         let (_ctx, page) = context_and_page("<p>x</p>");
-        let mut handle =
-            PageThread::install(Arc::clone(&f.thread), Box::new(page), 0).unwrap_or_else(|_| unreachable!());
+        let mut handle = set_up(&f.thread, page).await;
         let (release, held) = std::sync::mpsc::channel::<()>();
 
         // held until all three are queued, so none is posted to a thread already gone
@@ -744,8 +809,7 @@ mod tests {
     async fn a_thread_that_ends_with_nothing_owed_is_found_gone() {
         let f = fixture();
         let (_ctx, page) = context_and_page("<p>x</p>");
-        let mut handle =
-            PageThread::install(Arc::clone(&f.thread), Box::new(page), 0).unwrap_or_else(|_| unreachable!());
+        let mut handle = set_up(&f.thread, page).await;
         handle.post(|_| PageUpdate::Nothing).unwrap_or_else(|_| unreachable!());
         assert!(within(handle.settle()).await.is_ok());
         assert!(!handle.waiting());
@@ -766,8 +830,7 @@ mod tests {
     async fn replies_are_handed_out_up_to_a_post() {
         let f = fixture();
         let (_ctx, page) = context_and_page("<p>x</p>");
-        let mut handle =
-            PageThread::install(Arc::clone(&f.thread), Box::new(page), 7).unwrap_or_else(|_| unreachable!());
+        let mut handle = PageThread::set_up(Arc::clone(&f.thread), 7, page);
         let mut numbers = Vec::new();
         for _ in 0..2 {
             numbers.push(handle.post(|_| PageUpdate::Nothing).unwrap_or_else(|_| unreachable!()));
@@ -791,7 +854,7 @@ mod tests {
             }))
             .unwrap_or_else(|_| unreachable!());
         numbers.push(handle.post(|_| PageUpdate::Nothing).unwrap_or_else(|_| unreachable!()));
-        assert_eq!(numbers, [8, 9, 10], "numbered on from the install's");
+        assert_eq!(numbers, [8, 9, 10], "numbered on from the set-up's");
         within(async {
             while handle.answered < handle.sent {
                 let reply = handle.replies.recv().await.expect("a reply");
@@ -804,7 +867,7 @@ mod tests {
             unreachable!()
         };
         let acked: Vec<_> = first.iter().map(|reply| reply.acked).collect();
-        assert_eq!(acked, [8, 9, 9], "the news after the second answer goes with it");
+        assert_eq!(acked, [7, 8, 9, 9], "the news after the second answer goes with it");
         assert!(handle.waiting(), "the third is still to be handed out");
         let Ok(rest) = handle.take_replies() else {
             unreachable!()

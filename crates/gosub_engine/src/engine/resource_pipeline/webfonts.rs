@@ -115,12 +115,13 @@ impl DeferredFonts {
         self.slots.lock().is_empty()
     }
 
-    /// What [`Self::take_landed`] reads: whoever holds it can take a landing instead.
+    /// What a landing sets: whoever holds it takes the landing.
     pub(crate) fn landed_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.landed)
     }
 
     /// Whether a fetch has landed since the last call.
+    #[cfg(test)]
     pub(crate) fn take_landed(&self) -> bool {
         self.landed.swap(false, Ordering::Relaxed)
     }
