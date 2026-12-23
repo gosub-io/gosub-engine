@@ -22,8 +22,9 @@ use std::sync::Arc;
 pub(crate) struct DnsWatch {
     plan: Plan,
     watcher: Option<notify::RecommendedWatcher>,
-    /// A watched directory was removed or made. One removed and made again before the next
-    /// update leaves the plan as it was, but its watch went with the old one.
+    /// A watched directory was removed or made, or the watcher reported an error. One removed
+    /// and made again before the next update leaves the plan as it was, but its watch went
+    /// with the old one.
     stale: Arc<AtomicBool>,
     /// A watch could not be set, for lack of inotify watches or the like.
     failed: bool,
@@ -117,7 +118,7 @@ impl DnsWatch {
     /// Watch `files` from now on, and call `changed` when one of them is written, replaced
     /// or removed. Nothing changes when the files, their symlink targets and which of their
     /// directories are there are the same, unless a watched directory was removed or made
-    /// since: its watch may have gone with it.
+    /// since, or the watcher reported an error: its watch may have gone with it.
     /// Returns whether the watch changed: the files were read before it was set, so read them
     /// again to catch a change in between.
     pub(crate) fn update(&mut self, files: &[PathBuf], changed: impl Fn() + Send + Sync + 'static) -> bool {
@@ -144,7 +145,17 @@ impl DnsWatch {
 
 /// What `event` means for the watch: `None` when it is about nothing watched, else whether the
 /// watch has to be set again before the files are read.
-fn reaction(event: &notify::Event, paths: &BTreeSet<PathBuf>, dirs: &BTreeSet<PathBuf>) -> Option<bool> {
+fn reaction(
+    event: &notify::Result<notify::Event>,
+    paths: &BTreeSet<PathBuf>,
+    dirs: &BTreeSet<PathBuf>,
+) -> Option<bool> {
+    // notify drops a watch whose directory it can no longer read, with only this error to say
+    // so. On Windows a watched directory removed and made again can end that way instead of
+    // with its removal.
+    let Ok(event) = event else {
+        return Some(true);
+    };
     if matches!(event.kind, EventKind::Access(_)) {
         return None;
     }
@@ -164,16 +175,16 @@ fn start(
     stale: Arc<AtomicBool>,
 ) -> (Option<notify::RecommendedWatcher>, bool) {
     let (paths, dirs) = (plan.paths.clone(), plan.dirs.clone());
-    let handler = move |event: notify::Result<notify::Event>| match event {
-        Ok(event) => {
-            if let Some(set_again) = reaction(&event, &paths, &dirs) {
-                if set_again {
-                    stale.store(true, Ordering::Release);
-                }
-                changed();
-            }
+    let handler = move |event: notify::Result<notify::Event>| {
+        if let Err(e) = &event {
+            log::debug!("dns: watching the system files: {e}");
         }
-        Err(e) => log::debug!("dns: watching the system files: {e}"),
+        if let Some(set_again) = reaction(&event, &paths, &dirs) {
+            if set_again {
+                stale.store(true, Ordering::Release);
+            }
+            changed();
+        }
     };
     let config = notify::Config::default().with_event_kinds(EventKindMask::CORE);
     let mut watcher = match notify::RecommendedWatcher::new(handler, config) {
@@ -422,7 +433,7 @@ mod tests {
     }
 
     /// The same with the file right in the directory and nothing watched above it: the
-    /// directory's own removal says its watch is gone.
+    /// directory's own removal says its watch is gone, or on Windows the error reading it.
     #[test]
     fn a_directory_remade_under_an_unwatched_parent_is_watched_again() {
         let (_tmp, dir) = dir();
@@ -478,18 +489,33 @@ mod tests {
         use std::collections::BTreeSet;
         let paths = BTreeSet::from([PathBuf::from("/etc"), PathBuf::from("/etc/hosts")]);
         let dirs = BTreeSet::from([PathBuf::from("/etc")]);
-        let reaction = |event: &Event| super::reaction(event, &paths, &dirs);
+        let reaction = |event: Event| super::reaction(&Ok(event), &paths, &dirs);
         let written = EventKind::Modify(ModifyKind::Data(DataChange::Any));
 
         assert_eq!(
-            reaction(&Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            reaction(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
             Some(true)
         );
+        assert_eq!(reaction(Event::new(written).add_path("/etc/hosts".into())), Some(false));
+        assert_eq!(reaction(Event::new(written).add_path("/etc/passwd".into())), None);
+    }
+
+    /// An error from the watcher, as Windows gives for a watched directory removed and made
+    /// again, makes the files be read again and the watch set again: the watch it was about
+    /// is gone.
+    #[test]
+    fn an_error_from_the_watcher_sets_the_watch_again() {
+        use std::collections::BTreeSet;
+        let paths = BTreeSet::from([PathBuf::from("/etc"), PathBuf::from("/etc/hosts")]);
+        let dirs = BTreeSet::from([PathBuf::from("/etc")]);
+        let reaction = |error: notify::Error| super::reaction(&Err(error), &paths, &dirs);
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+
         assert_eq!(
-            reaction(&Event::new(written).add_path("/etc/hosts".into())),
-            Some(false)
+            reaction(notify::Error::io(denied()).add_path("/etc".into())),
+            Some(true)
         );
-        assert_eq!(reaction(&Event::new(written).add_path("/etc/passwd".into())), None);
+        assert_eq!(reaction(notify::Error::io(denied())), Some(true));
     }
 
     /// A directory that cannot be watched now (no read permission here; out of inotify
