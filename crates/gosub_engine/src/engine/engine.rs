@@ -1291,6 +1291,60 @@ mod tests {
         }
     }
 
+    /// A tab closed while its failed navigation waits for the DNS fallback answer leaves nothing
+    /// behind, whether it closes alone or with its zone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closed_tab_no_longer_waits_for_the_dns_fallback() {
+        use crate::net::dns_fallback::{DnsFallbackAnswer, DnsFallbackReason, Reply};
+
+        struct Waits;
+        impl Reply for Waits {
+            fn wanted(&self) -> bool {
+                true
+            }
+            fn answer(self: Box<Self>, _: DnsFallbackAnswer) {}
+        }
+
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        let _ = engine
+            .settings()
+            .set_transient("security.network_process", gosub_config::settings::Setting::Bool(false));
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let context = Arc::clone(&engine.context);
+        let prompt = &context.dns_fallback;
+        prompt.set_enabled(true);
+        let question = gosub_dns::FallbackQuestion {
+            server: "dns.test".into(),
+            host: "a.test".into(),
+            reason: DnsFallbackReason::Unreachable,
+            proxy: false,
+        };
+        assert!(prompt.ask(question, Box::new(Waits), &context.event_tx).is_ok());
+        prompt.note_pending("a.test");
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let error = format!(
+            "host a.test did not resolve: {}",
+            gosub_dns::ResolveError::FallbackPending
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut tabs = Vec::new();
+        for _ in 0..2 {
+            let tab = zone.tab_builder().create().await.expect("tab");
+            assert!(prompt.note_failed(tab.tab_id, &error, tx.downgrade()));
+            tabs.push(tab);
+        }
+        assert_eq!(prompt.waiting_tabs(), 2);
+        assert!(zone.close_tab(tabs[0].tab_id).await);
+        assert_eq!(prompt.waiting_tabs(), 1);
+        engine.close_zone(zone).await;
+        assert_eq!(prompt.waiting_tabs(), 0);
+        let _ = engine.shutdown().await;
+    }
+
     /// A shared bus would drop the oldest event - possibly `TabCrashed` - once more than
     /// `DEFAULT_CHANNEL_CAPACITY` piled up behind a busy shell.
     #[tokio::test(flavor = "current_thread")]

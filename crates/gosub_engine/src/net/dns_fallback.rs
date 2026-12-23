@@ -269,9 +269,15 @@ impl DnsFallbackPrompt {
         true
     }
 
-    /// `tab_id` navigates again: a failure it showed is not started again.
+    /// `tab_id` navigates again, or closed: a failure it showed is not started again.
     pub(crate) fn forget(&self, tab_id: TabId) {
         self.state.lock().failed.remove(&tab_id);
+    }
+
+    /// How many tabs wait to be started again.
+    #[cfg(test)]
+    pub(crate) fn waiting_tabs(&self) -> usize {
+        self.state.lock().failed.len()
     }
 
     /// The asker for a resolver in this process.
