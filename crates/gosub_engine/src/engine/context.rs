@@ -1235,10 +1235,69 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     /// A call into the document half as the tab half makes one, so what the tab half answers
-    /// from follows it. Tests that read the tab half afterwards go through here.
+    /// from follows it: on its thread the test waits for the answer, and everything posted
+    /// before it, to be applied. Tests that read the tab half afterwards go through here.
     #[cfg(test)]
-    pub(crate) fn run_on_page<R>(&mut self, call: impl FnOnce(&mut DocumentState<C>) -> R) -> R {
-        self.page_task_here(call).expect("a document parsed here")
+    pub(crate) fn run_on_page<R: Send + 'static>(
+        &mut self,
+        call: impl FnOnce(&mut DocumentState<C>) -> R + Send + 'static,
+    ) -> R {
+        if self.here().is_some() {
+            return self.page_task_here(call).expect("a document parsed here");
+        }
+        let answer = Arc::new(parking_lot::Mutex::new(None));
+        let put = Arc::clone(&answer);
+        assert!(
+            self.page_task(move |page| {
+                *put.lock() = Some(call(page));
+                PageUpdate::Nothing
+            }),
+            "a document half"
+        );
+        self.wait_page();
+        let out = answer.lock().take();
+        out.expect("the document half answered")
+    }
+
+    /// What `call` reads of the document half, after everything posted to it so far; the tab
+    /// half is left as it is. On its thread the test waits for the answer.
+    #[cfg(test)]
+    pub(crate) fn peek<R: Send + 'static>(&self, call: impl FnOnce(&DocumentState<C>) -> R + Send + 'static) -> R {
+        match self.page.as_ref() {
+            Some(PageHandle::Here(page)) => call(page),
+            Some(PageHandle::Thread(thread)) => thread.peek(call),
+            None => panic!("a document parsed here"),
+        }
+    }
+
+    /// [`Self::settle_page`] for a test that is not async: block until everything posted to the
+    /// document half on its thread is answered, and apply it. A thread that ended fails the test.
+    #[cfg(test)]
+    pub(crate) fn wait_page(&mut self) {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Wake};
+        // wakes this thread, which polls again
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Arc::new(Unpark(std::thread::current())).into();
+        let mut cx = Context::from_waker(&waker);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut settle = std::pin::pin!(self.settle_page());
+        let settled = loop {
+            if let Poll::Ready(settled) = settle.as_mut().poll(&mut cx) {
+                break settled;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "the document half did not answer in time");
+            std::thread::park_timeout(left);
+        };
+        if let Err(PageGone(why)) = settled {
+            panic!("the document thread ended: {why}");
+        }
     }
 
     /// Hold the document half on its thread at `gate` with a call whose answer the tab waits
@@ -3293,20 +3352,14 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// Mouse wheel over an open dropdown: scroll its list one row per notch (paint-only).
     #[cfg(test)]
     pub(crate) fn popup_scroll(&mut self, vp_x: f64, vp_y: f64, delta_y: f64) -> bool {
-        self.wheel_may_go_to_page(vp_x, vp_y)
-            && self
-                .page_task_here(|page| page.popup_scroll(vp_x, vp_y, delta_y))
-                .unwrap_or(false)
+        self.wheel_may_go_to_page(vp_x, vp_y) && self.run_on_page(move |page| page.popup_scroll(vp_x, vp_y, delta_y))
     }
 
     /// Wheel over a textarea whose rows overflow scrolls it by `delta_y` px (~3 rows per notch
     /// of 120). Returns whether the wheel was consumed.
     #[cfg(test)]
     pub(crate) fn area_scroll(&mut self, vp_x: f64, vp_y: f64, delta_y: f64) -> bool {
-        self.wheel_may_go_to_page(vp_x, vp_y)
-            && self
-                .page_task_here(|page| page.area_scroll(vp_x, vp_y, delta_y))
-                .unwrap_or(false)
+        self.wheel_may_go_to_page(vp_x, vp_y) && self.run_on_page(move |page| page.area_scroll(vp_x, vp_y, delta_y))
     }
 
     /// A wheel turn at a viewport point, offered to the page before it scrolls: an open
@@ -6463,11 +6516,11 @@ mod tests {
                 adapter.computed_style(id).inherited.color == Color::rgba(255, 0, 0, 255)
             };
 
-            assert!(ctx.run_on_page(|page| page.set_focus(Some(a), true)));
+            assert!(ctx.run_on_page(move |page| page.set_focus(Some(a), true)));
             ctx.rebuild_pipeline_cache_if_needed();
             assert!(red(&ctx, a) && !red(&ctx, b));
 
-            assert!(ctx.run_on_page(|page| page.set_focus(Some(b), true)));
+            assert!(ctx.run_on_page(move |page| page.set_focus(Some(b), true)));
             ctx.rebuild_pipeline_cache_if_needed();
             assert!(!red(&ctx, a) && red(&ctx, b));
         }
@@ -7382,12 +7435,12 @@ mod tests {
                     .expect("#t")
             };
             let id = t(&light);
-            assert!(light.run_on_page(|page| page.set_focus(Some(id), true)));
+            assert!(light.run_on_page(move |page| page.set_focus(Some(id), true)));
             assert_eq!(light.page().damage.level(), DamageLevel::Paint);
             light.rebuild_pipeline_cache_if_needed();
             assert_eq!(scheme(&light), (light_colour, false), "a repaint of the light tab");
             let id = t(&dark);
-            assert!(dark.run_on_page(|page| page.set_focus(Some(id), true)));
+            assert!(dark.run_on_page(move |page| page.set_focus(Some(id), true)));
             dark.rebuild_pipeline_cache_if_needed();
             assert_eq!(scheme(&dark), (dark_colour, true), "a repaint of the dark tab");
 

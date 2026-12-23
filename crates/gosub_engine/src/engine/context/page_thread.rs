@@ -206,6 +206,29 @@ impl<C: RenderConfiguration> PageThread<C> {
         Ok(seq)
     }
 
+    /// What `call` reads of the document half, after everything posted before it: the test
+    /// waits for it here. Not a post: nothing is answered for it, and the tab half is left as
+    /// it is.
+    #[cfg(test)]
+    pub fn peek<R: Send + 'static>(&self, call: impl FnOnce(&DocumentState<C>) -> R + Send + 'static) -> R {
+        let (answer, answered) = std::sync::mpsc::channel();
+        let install = self.install;
+        self.thread
+            .run_task(Box::new(move |slot| {
+                let resident = slot
+                    .as_mut()
+                    .and_then(|kept| kept.downcast_mut::<Resident<C>>())
+                    .filter(|resident| resident.install == install);
+                if let Some(resident) = resident {
+                    let _ = answer.send(call(&resident.page));
+                }
+            }))
+            .expect("the document thread takes the task");
+        answered
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the document half answers")
+    }
+
     /// The replies that are in, without waiting.
     pub fn take_replies(&mut self) -> Replies {
         self.take_replies_through(u64::MAX)
