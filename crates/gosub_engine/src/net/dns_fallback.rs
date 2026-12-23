@@ -242,21 +242,30 @@ impl DnsFallbackPrompt {
             return false;
         };
         let mut state = self.state.lock();
-        if state.pending.contains_key(&name) {
-            state.failed.insert(tab_id, Failed { name, tab });
-            return true;
-        }
         if state.every_name && !state.allowed.contains_key(&name) {
             state.allow(name.clone());
         }
-        let Some(started) = state.allowed.get_mut(&name) else {
-            return false;
-        };
-        if !started.insert(tab_id) {
+        // Before `pending`: a lookup that noted itself after the allow, with the next question
+        // out by then, waits there for an answer that is not its own. Not with a question out
+        // about the name itself: that allow was for an earlier outage.
+        let asked = state
+            .open
+            .iter()
+            .any(|open| name_of(&open.question.host).as_deref() == Some(name.as_str()));
+        if !asked
+            && state
+                .allowed
+                .get_mut(&name)
+                .is_some_and(|started| started.insert(tab_id))
+        {
+            drop(state);
+            retry_tab(tab);
+            return true;
+        }
+        if !state.pending.contains_key(&name) {
             return false;
         }
-        drop(state);
-        retry_tab(tab);
+        state.failed.insert(tab_id, Failed { name, tab });
         true
     }
 
@@ -921,5 +930,39 @@ mod tests {
             prompt.note_pending(&format!("n{n}.test"));
         }
         assert_eq!(prompt.state.lock().pending.len(), MOST_PENDING);
+    }
+
+    /// A lookup of an allowed name notes itself only after the next question went out: its
+    /// navigation is started again at once, and no later answer is needed for it. Started again
+    /// it may wait like any other, once more in a new outage.
+    #[tokio::test]
+    async fn a_name_noted_after_its_allow_does_not_wait_for_the_next_question() {
+        for next in [DnsFallbackAnswer::Deny, DnsFallbackAnswer::ThisName] {
+            let (prompt, events, _rx) = enabled();
+            ask(&prompt, "a.test", &events);
+            answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+            ask(&prompt, "b.test", &events);
+            prompt.note_pending("a.test");
+            let (a, a_tx, mut a_rx) = tab();
+            assert!(prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
+            assert!(retried(&mut a_rx).await, "{next:?}: a.test was not started again");
+            answer_out(&prompt, next, &events);
+            assert!(!retried(&mut a_rx).await, "{next:?}: a.test was started twice");
+
+            // The next outage asks about it again: it waits for that answer, also in a tab that
+            // was not started again before.
+            ask(&prompt, "a.test", &events);
+            prompt.note_pending("a.test");
+            let (other, other_tx, mut other_rx) = tab();
+            assert!(prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
+            assert!(prompt.note_failed(other, &waiting("a.test"), other_tx.downgrade()));
+            for rx in [&mut a_rx, &mut other_rx] {
+                assert!(!retried(rx).await, "{next:?}: started before the answer");
+            }
+            answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+            for rx in [&mut a_rx, &mut other_rx] {
+                assert!(retried(rx).await, "{next:?}: not started after the answer");
+            }
+        }
     }
 }
