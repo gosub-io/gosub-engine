@@ -1169,6 +1169,44 @@ async fn a_lookup_after_a_flush_asks_again() {
     }
 }
 
+/// A flush while the server's name is looked up: the client that lookup gives is only for the
+/// try that started it, the next one looks the name up again.
+#[tokio::test]
+async fn a_flush_while_the_server_name_is_looked_up_counts() {
+    let server = serve(false, &["dns.test"], Behaviour::Answer).await;
+    let wait = Arc::new(tokio::sync::Notify::new());
+    let bootstrap = Fake::waiting(IpAddr::V4(Ipv4Addr::LOCALHOST), Arc::clone(&wait));
+    let (dns, _) = secure_over(
+        &remote(server.port, &server.ca, false, &[], Fallback::Off),
+        false,
+        bootstrap.clone(),
+        PROBE_EVERY,
+    );
+    let dns = Arc::new(dns);
+    let start = || {
+        let dns = Arc::clone(&dns);
+        tokio::spawn(async move { lookup(&*dns, "a.test", Purpose::Page).await })
+    };
+    let first = start();
+    while bootstrap.asked().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    dns.flush();
+    let second = start();
+    let go = tokio::spawn(async move {
+        loop {
+            wait.notify_one();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    for lookup in [first, second] {
+        assert_eq!(lookup.await.unwrap().map(|a| a.source), Ok(Source::Dot));
+    }
+    go.abort();
+    assert_eq!(bootstrap.asked().len(), 2, "the client from before the flush was kept");
+    assert_eq!(server.asked().len(), 4, "A and AAAA, twice");
+}
+
 /// The end of a try from before a flush leaves the newer one for its name on the list.
 #[tokio::test]
 async fn an_old_try_does_not_take_a_newer_one_off_the_list() {

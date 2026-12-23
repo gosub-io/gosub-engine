@@ -58,6 +58,9 @@ struct Inner {
     hosts: Option<Arc<Hosts>>,
     /// Built from the bootstrap addresses, or once the server's name resolved.
     client: Mutex<Option<Arc<Client>>>,
+    /// Goes up with each flush, under the lock of `client`: a client whose server name lookup
+    /// started before it is not kept.
+    flushes: AtomicUsize,
     /// Held while the server's name is looked up, so lookups that come in together build one
     /// client. Holds when the last lookup of the name failed, and how.
     building: tokio::sync::Mutex<Option<(Instant, ResolveError)>>,
@@ -189,6 +192,7 @@ impl Secure {
         });
         let inner = Inner {
             client: Mutex::new(None),
+            flushes: AtomicUsize::new(0),
             building: tokio::sync::Mutex::new(None),
             answered: Arc::default(),
             probing: AtomicBool::new(false),
@@ -381,6 +385,7 @@ impl Inner {
                 return Err(failed(error.clone()));
             }
         }
+        let flushes = self.flushes.load(Ordering::SeqCst);
         // The system resolver does not look at the purpose.
         let answer = match lookup(&*self.bootstrap, &self.server.name, Purpose::Page).await {
             Ok(answer) => answer,
@@ -392,14 +397,20 @@ impl Inner {
         };
         let ips: Vec<IpAddr> = answer.addrs.iter().map(|addr| addr.ip()).collect();
         let client = Arc::new(self.client_for(&ips));
-        *self.client.lock() = Some(client.clone());
+        let mut kept = self.client.lock();
+        if self.flushes.load(Ordering::SeqCst) == flushes {
+            *kept = Some(client.clone());
+        }
         Ok(client)
     }
 
     /// A new client for the bootstrap addresses; without them the next lookup builds it.
     fn renew_client(&self) {
         let bootstrap = &self.server.bootstrap;
-        *self.client.lock() = (!bootstrap.is_empty()).then(|| Arc::new(self.client_for(bootstrap)));
+        let new = (!bootstrap.is_empty()).then(|| Arc::new(self.client_for(bootstrap)));
+        let mut client = self.client.lock();
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+        *client = new;
     }
 
     fn client_for(&self, ips: &[IpAddr]) -> Client {
