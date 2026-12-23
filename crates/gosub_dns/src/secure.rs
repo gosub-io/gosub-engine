@@ -486,13 +486,19 @@ impl Inner {
     }
 
     /// The system resolver's answer, in place of the server's. Expired on arrival, so the
-    /// cache does not keep it past the end of the outage.
+    /// cache does not keep it past the end of the outage; for the same reason a name without
+    /// addresses is `Upstream`, as [`System`] gives most failures.
     async fn ask_system(&self, name: &Name, purpose: Purpose) -> Result<Answer, ResolveError> {
-        let answer = self.fallback.resolve(name, purpose).await?;
-        Ok(Answer {
-            valid_until: Some(Instant::now()),
-            ..answer
-        })
+        let not_kept = |e: ResolveError| Err(ResolveError::Upstream(e.to_string()));
+        match self.fallback.resolve(name, purpose).await {
+            Ok(answer) if answer.addrs.is_empty() => not_kept(ResolveError::NoAddresses),
+            Ok(answer) => Ok(Answer {
+                valid_until: Some(Instant::now()),
+                ..answer
+            }),
+            Err(e @ (ResolveError::NotFound | ResolveError::NoAddresses)) => not_kept(e),
+            Err(e) => Err(e),
+        }
     }
 
     /// `ask`: the system's resolver answers if the user allowed it, `error` if they did not or

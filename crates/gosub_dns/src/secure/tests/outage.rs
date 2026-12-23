@@ -1113,3 +1113,26 @@ async fn a_late_failure_does_not_drop_a_newer_client() {
     build().await;
     assert_eq!(bootstrap.asked().len(), 3);
 }
+
+/// The cache does not keep a name the system resolver knows no addresses for either: the server
+/// may know it.
+#[tokio::test]
+async fn a_failed_fallback_is_not_kept() {
+    let (_closed, port) = closed_port().unwrap();
+    let (ca, _) = certificates(&["dns.test"], false);
+    for not_found in [true, false] {
+        let (dns, fallback) = secure(
+            &remote(port, &ca, false, LOOPBACK, Fallback::Silent),
+            false,
+            PROBE_EVERY,
+        );
+        fallback.ips.lock().clear();
+        fallback.fail.store(not_found, Ordering::SeqCst);
+        let cache = Cache::new(Arc::new(dns), CacheRules::default());
+        for _ in 0..2 {
+            let failed = lookup(&cache, "a.test", Purpose::Page).await;
+            assert!(matches!(failed, Err(ResolveError::Upstream(_))), "{failed:?}");
+        }
+        assert_eq!(fallback.asked(), ["a.test", "a.test"], "not found {not_found}");
+    }
+}
