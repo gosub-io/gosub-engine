@@ -1087,3 +1087,29 @@ async fn a_bad_handshake_signature_next_to_a_silent_address_is_a_certificate_fai
         assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
     }
 }
+
+/// A try that fails late, on the addresses the server had before, leaves the client another
+/// lookup built since for the new ones.
+#[tokio::test]
+async fn a_late_failure_does_not_drop_a_newer_client() {
+    let (_closed, port) = closed_port().unwrap();
+    let (ca, _) = certificates(&["dns.test"], false);
+    let bootstrap = Fake::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let (dns, _) = secure_over(
+        &remote(port, &ca, false, &[], Fallback::Off),
+        false,
+        bootstrap.clone(),
+        PROBE_EVERY,
+    );
+    let build = || async { dns.inner.client().await.unwrap_or_else(|e| panic!("{e:?}")) };
+    let old = build().await;
+    dns.inner.forget_addresses(&old);
+    let new = build().await;
+    assert_eq!(bootstrap.asked().len(), 2);
+    dns.inner.forget_addresses(&old);
+    assert!(dns.inner.started(Instant::now(), &ResolveError::Timeout, Some(&old)));
+    assert!(Arc::ptr_eq(&build().await, &new), "the newer client was dropped");
+    dns.inner.forget_addresses(&new);
+    build().await;
+    assert_eq!(bootstrap.asked().len(), 3);
+}
