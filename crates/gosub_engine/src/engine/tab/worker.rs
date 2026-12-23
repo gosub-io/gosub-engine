@@ -249,6 +249,15 @@ struct ActiveNav {
     pub start: NavStart,
 }
 
+impl ActiveNav {
+    /// Whether an allow of the DNS fallback may start this navigation again after `failed`
+    /// failed. Not a POST: its form would go out again without the user asking. Not a cancelled
+    /// one either: its failure can come in after the cancel.
+    fn may_start_again(&self, failed: NavigationId) -> bool {
+        self.nav_id == failed && !self.post && !self.cancel.is_cancelled()
+    }
+}
+
 /// How a navigation went out, to start it again the same way.
 #[derive(Clone)]
 struct NavStart {
@@ -1223,8 +1232,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     .unwrap_or_else(about_blank);
 
                 // Started again once the user allows the DNS fallback, if its lookup waited for
-                // that. Not a POST: its form would go out again without the user asking.
-                if let Some(nav) = self.active_nav.as_ref().filter(|a| a.nav_id == nav_id && !a.post) {
+                // that.
+                if let Some(nav) = self.active_nav.as_ref().filter(|a| a.may_start_again(nav_id)) {
                     let waits = self.zone_context.engine_context.dns_fallback.note_failed(
                         self.tab_id,
                         &error.to_string(),
@@ -4624,6 +4633,31 @@ mod tests {
         );
         let plain = form_request_body(FormBody::UrlEncoded("a=1".into()));
         assert_eq!(plain.content_type.as_deref(), Some("application/x-www-form-urlencoded"));
+    }
+
+    /// The failure of a cancelled navigation can be on its way when the cancel comes in.
+    #[test]
+    fn a_cancelled_navigation_or_a_post_may_not_start_again() {
+        let nav = |post| super::ActiveNav {
+            nav_id: super::NavigationId::new(),
+            cancel: super::CancellationToken::new(),
+            url: super::about_blank(),
+            history: super::HistoryIntent::Push,
+            post,
+            error_page: false,
+            start: super::NavStart {
+                initiator: None,
+                referrer_policy: None,
+                cache_mode: super::CacheMode::Default,
+            },
+        };
+        let get = nav(false);
+        assert!(get.may_start_again(get.nav_id));
+        assert!(!get.may_start_again(super::NavigationId::new()));
+        get.cancel.cancel();
+        assert!(!get.may_start_again(get.nav_id));
+        let post = nav(true);
+        assert!(!post.may_start_again(post.nav_id));
     }
 
     #[test]
