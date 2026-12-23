@@ -172,6 +172,11 @@ fn reply(query: &[u8], asked: &Mutex<Vec<Asked>>) -> Option<Vec<u8>> {
             };
             response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
         }
+        // An IPv4 address, whatever was asked.
+        ("wrong.test", _) => {
+            let data = RData::A(A(Ipv4Addr::new(192, 0, 2, 1)));
+            response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
+        }
         ("fail.test", _) => response.metadata.response_code = ResponseCode::ServFail,
         // Only an alias, to a.test and slow.test.
         (alias @ ("alias.test" | "toslow.test"), _) => {

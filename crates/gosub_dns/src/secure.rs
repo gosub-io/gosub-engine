@@ -47,6 +47,14 @@ pub(crate) struct Secure {
     inner: Arc<Inner>,
 }
 
+/// A lookup of the server's name that failed.
+struct BuildFailure {
+    at: Instant,
+    /// `Inner::flushes` when it started.
+    flushes: usize,
+    error: ResolveError,
+}
+
 struct Inner {
     server: Server,
     doh: bool,
@@ -58,9 +66,12 @@ struct Inner {
     hosts: Option<Arc<Hosts>>,
     /// Built from the bootstrap addresses, or once the server's name resolved.
     client: Mutex<Option<Arc<Client>>>,
+    /// Goes up with each flush, under the lock of `client`: a client whose server name lookup
+    /// started before it is not kept.
+    flushes: AtomicUsize,
     /// Held while the server's name is looked up, so lookups that come in together build one
     /// client. Holds when the last lookup of the name failed, and how.
-    building: tokio::sync::Mutex<Option<(Instant, ResolveError)>>,
+    building: tokio::sync::Mutex<Option<BuildFailure>>,
     /// The tries running now, by name. A lookup of a name that is being asked waits for that
     /// try and takes its result: hickory sends one query for both, so only the first can see
     /// what happened to it.
@@ -89,19 +100,29 @@ struct Inner {
 struct Asking {
     inner: Arc<Inner>,
     key: String,
+    attempt: Attempt,
 }
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        self.inner.asking.lock().remove(&self.key);
+        let mut asking = self.inner.asking.lock();
+        // Not a newer try, started for the name after a flush.
+        if asking
+            .get(&self.key)
+            .is_some_and(|running| running.ptr_eq(&self.attempt))
+        {
+            asking.remove(&self.key);
+        }
     }
 }
 
 /// The server answered, or showed a certificate: an outage ends, and a try sent before now
-/// that gets no answer does not start one.
+/// that gets no answer does not start one. Both under the outage's lock, as in `started`: an
+/// outage that starts after this answer is not ended by it.
 fn heard(answered: &Mutex<Option<Instant>>, outage: &Mutex<Option<Outage>>, name: &str) {
+    let mut outage = outage.lock();
     *answered.lock() = Some(Instant::now());
-    if outage.lock().take().is_some() {
+    if outage.take().is_some() {
         log::info!("dns: {name} can be reached again");
     }
 }
@@ -179,6 +200,7 @@ impl Secure {
         });
         let inner = Inner {
             client: Mutex::new(None),
+            flushes: AtomicUsize::new(0),
             building: tokio::sync::Mutex::new(None),
             answered: Arc::default(),
             probing: AtomicBool::new(false),
@@ -199,10 +221,7 @@ impl Secure {
             #[cfg(test)]
             logged: AtomicUsize::new(0),
         };
-        if !inner.server.bootstrap.is_empty() {
-            let client = inner.client_for(&inner.server.bootstrap);
-            *inner.client.lock() = Some(Arc::new(client));
-        }
+        inner.renew_client();
         Ok(Secure { inner: Arc::new(inner) })
     }
 }
@@ -215,7 +234,14 @@ impl Resolver for Secure {
         spawned(async move { inner.resolve(&name, purpose).await })
     }
 
-    fn flush(&self) {}
+    /// Keeps no answers, but a lookup joins a query that runs already: one after a flush asks
+    /// again. With a client of its own, as hickory joins queries for one name too.
+    fn flush(&self) {
+        self.inner.renew_client();
+        let running = std::mem::take(&mut *self.inner.asking.lock());
+        // Outside the lock.
+        drop(running);
+    }
 }
 
 impl Inner {
@@ -295,6 +321,7 @@ impl Inner {
                     started = Some(Asking {
                         inner: Arc::clone(self),
                         key,
+                        attempt: attempt.clone(),
                     });
                     attempt
                 }
@@ -360,10 +387,12 @@ impl Inner {
         }
         // Offline at start: an outage that ends once the name resolves.
         let failed = Failure::outage;
-        // The lookup this one waited for failed: that is the answer for this one too.
-        if let Some((at, error)) = building.as_ref() {
-            if *at >= waited {
-                return Err(failed(error.clone()));
+        let flushes = self.flushes.load(Ordering::SeqCst);
+        // The lookup this one waited for failed: that is the answer for this one too, unless it
+        // is from before a flush.
+        if let Some(last) = building.as_ref() {
+            if last.at >= waited && last.flushes == flushes {
+                return Err(failed(last.error.clone()));
             }
         }
         // The system resolver does not look at the purpose.
@@ -371,14 +400,30 @@ impl Inner {
             Ok(answer) => answer,
             Err(e) => {
                 let error = ResolveError::Upstream(format!("the DNS server {} cannot be found: {e}", self.server.name));
-                *building = Some((Instant::now(), error.clone()));
+                *building = Some(BuildFailure {
+                    at: Instant::now(),
+                    flushes,
+                    error: error.clone(),
+                });
                 return Err(failed(error));
             }
         };
         let ips: Vec<IpAddr> = answer.addrs.iter().map(|addr| addr.ip()).collect();
         let client = Arc::new(self.client_for(&ips));
-        *self.client.lock() = Some(client.clone());
+        let mut kept = self.client.lock();
+        if self.flushes.load(Ordering::SeqCst) == flushes {
+            *kept = Some(client.clone());
+        }
         Ok(client)
+    }
+
+    /// A new client for the bootstrap addresses; without them the next lookup builds it.
+    fn renew_client(&self) {
+        let bootstrap = &self.server.bootstrap;
+        let new = (!bootstrap.is_empty()).then(|| Arc::new(self.client_for(bootstrap)));
+        let mut client = self.client.lock();
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+        *client = new;
     }
 
     fn client_for(&self, ips: &[IpAddr]) -> Client {
@@ -399,9 +444,10 @@ impl Inner {
         let name = self.server.name.clone();
         let ask = self.ask.clone();
         let on_reply: OnReply = Arc::new(move || {
-            heard(&answered, &outage, &name);
             let withdrawn = {
+                // Held from before the reply counts: a question put after it is not taken away.
                 let mut consent = consent.lock();
+                heard(&answered, &outage, &name);
                 let out = consent.asking.is_some();
                 if consent.given() {
                     consent.forget();
@@ -481,8 +527,15 @@ impl Inner {
         match self.server.fallback {
             Fallback::Off => Err(error),
             Fallback::Ask => self.ask_user(error, name, purpose, reason, tried).await,
+            // The server answered since: the outage is over, and the name stays off the wire.
+            Fallback::Silent if self.answered_since(tried) => Err(error),
             Fallback::Silent => self.ask_system(name, purpose).await,
         }
+    }
+
+    /// Whether the server answered anything since `tried`.
+    fn answered_since(&self, tried: Option<Instant>) -> bool {
+        tried.is_some_and(|tried| self.answered.lock().is_some_and(|at| at >= tried))
     }
 
     /// The system resolver's answer, in place of the server's. Expired on arrival, so the
@@ -521,7 +574,7 @@ impl Inner {
             let mut consent = self.consent.lock();
             // Checked under the consent's lock: a reply forgets the consent after it is heard,
             // so a question put after that is not left out with nothing to take it away.
-            if tried.is_some_and(|tried| self.answered.lock().is_some_and(|at| at >= tried)) {
+            if self.answered_since(tried) {
                 return Err(error);
             }
             let host = name.as_str().to_string();

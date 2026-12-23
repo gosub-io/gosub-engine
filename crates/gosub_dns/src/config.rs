@@ -214,13 +214,26 @@ impl DnsConfig {
                 config.remote = config.read_remote(&get, files, &read);
             }
         }
-        if get("dns.local.enabled") == "true" {
+        // Read also when the setting is neither: it may hold blocks.
+        if config.read_bool(&get, "dns.local.enabled") != Some(false) {
             let (table, warnings) = OverrideTable::parse(&get("dns.local.table"));
             config.overrides = table;
             config.warnings.extend(warnings);
         }
         config.cache = config.read_cache(&get);
         config
+    }
+
+    /// A setting that is `true` or `false`; anything else, typed into the store by hand, is an
+    /// error and gives `None`.
+    fn read_bool(&mut self, get: &impl Fn(&str) -> String, setting: &str) -> Option<bool> {
+        let value = get(setting);
+        let parsed = value.parse().ok();
+        if parsed.is_none() {
+            self.errors
+                .push(SettingError::new(setting, format!("'{value}' is not true or false")));
+        }
+        parsed
     }
 
     /// The `dns.cache.*` settings. A value outside the schema's range is a warning, and the
@@ -245,9 +258,16 @@ impl DnsConfig {
         if let Some(max_entries) = max_entries {
             rules.max_entries = max_entries as usize;
         }
-        if get("dns.cache.ttl.override.enabled") == "true" {
-            rules.ttl_override =
-                number("dns.cache.ttl.override.seconds", 86_400, "the TTL override is off").map(Duration::from_secs);
+        match get("dns.cache.ttl.override.enabled").as_str() {
+            "true" => {
+                rules.ttl_override = number("dns.cache.ttl.override.seconds", 86_400, "the TTL override is off")
+                    .map(Duration::from_secs);
+            }
+            "false" => {}
+            other => self.warnings.push(SettingError::new(
+                "dns.cache.ttl.override.enabled",
+                format!("'{other}' is not true or false, so the TTL override is off"),
+            )),
         }
         rules
     }
@@ -287,7 +307,7 @@ impl DnsConfig {
                 format!("'{}' is not a number from 0 to 10", get("dns.remote.retries")),
             ),
         }
-        if get("dns.remote.use_hosts_file") == "true" {
+        if self.read_bool(get, "dns.remote.use_hosts_file") == Some(true) {
             remote.hosts = self.read_hosts_file(files, read);
         }
         remote
@@ -540,12 +560,13 @@ fn tls_name(value: &str, name: &str) -> Result<String, String> {
     }
 }
 
-/// The server name of a DoT server, which is a host name or an IP address, on port 853.
+/// The server name of a DoT server, which is a host name or an IP address, on port 853. The
+/// error does not show a value that is neither: it may be a URL with a password or a token.
 fn dot_server(value: &str) -> Result<(String, u16, String), String> {
     if let Ok(ip) = value.parse::<IpAddr>() {
         return Ok((ip.to_string(), 853, String::new()));
     }
-    let not_a_name = || format!("'{value}' is not a host name or an IP address");
+    let not_a_name = || "not a host name or an IP address".to_string();
     // The host parser would decode `%` escapes, read `\` as a separator and take a port.
     if value.contains(|c: char| c.is_whitespace() || c.is_control() || "%/\\?#@:[]".contains(c)) {
         return Err(not_a_name());
@@ -974,6 +995,39 @@ pub(crate) mod tests {
         );
     }
 
+    /// A mistyped switch does not count as off: the table's blocks hold, and names go nowhere
+    /// until it is put right. The TTL override says only how long names are kept.
+    #[tokio::test]
+    async fn a_switch_that_is_not_true_or_false_is_an_error() {
+        let settings = Settings::new(&[
+            ("dns.local.enabled", "tru"),
+            ("dns.local.table", "blocked.test="),
+            ("dns.cache.ttl.override.enabled", "yes"),
+        ]);
+        let config = settings.config();
+        assert_eq!(errors(&config), ["dns.local.enabled: 'tru' is not true or false"]);
+        let warnings: Vec<String> = config.warnings().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            warnings,
+            ["dns.cache.ttl.override.enabled: 'yes' is not true or false, so the TTL override is off"]
+        );
+        let dns = build(&config).cached;
+        assert_eq!(
+            lookup(&*dns, "blocked.test", Purpose::Page).await,
+            Err(ResolveError::Blocked)
+        );
+        let other = lookup(&*dns, "a.test", Purpose::Page).await;
+        assert!(matches!(other, Err(ResolveError::Misconfigured(_))), "{other:?}");
+
+        let config = Settings::new(&[
+            ("dns.mode", "nameservers"),
+            ("dns.remote.nameservers", "192.0.2.1"),
+            ("dns.remote.use_hosts_file", "1"),
+        ])
+        .config();
+        assert_eq!(errors(&config), ["dns.remote.use_hosts_file: '1' is not true or false"]);
+    }
+
     #[test]
     fn a_setting_error_names_the_setting() {
         let error = SettingError {
@@ -1134,31 +1188,35 @@ pub(crate) mod tests {
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns.example/x")],
-                "dns.remote.dot.server: 'dns.example/x' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
+            ),
+            (
+                &[("dns.mode", "dot"), ("dns.remote.dot.server", "https://user:secret@dns.example/token")],
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns example")],
-                "dns.remote.dot.server: 'dns example' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns.example:853")],
-                "dns.remote.dot.server: 'dns.example:853' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns.example\\x")],
-                "dns.remote.dot.server: 'dns.example\\x' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns.exa%6dple")],
-                "dns.remote.dot.server: 'dns.exa%6dple' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns\texample")],
-                "dns.remote.dot.server: 'dns\texample' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "[2001:db8::1]")],
-                "dns.remote.dot.server: '[2001:db8::1]' is not a host name or an IP address",
+                "dns.remote.dot.server: not a host name or an IP address",
             ),
             (
                 &[

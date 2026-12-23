@@ -546,6 +546,7 @@ fn nameservers() -> i32 {
                 "dns.remote.timeout" => "2",
                 "dns.remote.retries" => "1",
                 "dns.remote.use_hosts_file" if hosts_file => "true",
+                "dns.remote.use_hosts_file" | "dns.local.enabled" => "false",
                 _ => "",
             }
             .to_string()
@@ -777,6 +778,7 @@ fn doh_config(url: &str) -> Result<gosub_dns::DnsConfig, String> {
                 "dns.remote.fallback" => "off",
                 "dns.remote.timeout" => "2",
                 "dns.remote.retries" => "1",
+                "dns.remote.use_hosts_file" | "dns.local.enabled" => "false",
                 _ => "",
             }
             .to_string()
@@ -1296,7 +1298,7 @@ fn untrusted() -> i32 {
 /// the navigation fails waiting for the answer and the embedder is asked. A settings change
 /// replaces the process's resolver, which takes the question back, so the next name is asked
 /// about at once. Once the embedder allows the system's resolver the tab's navigation starts
-/// again, and then fails on that resolver (no resolver knows `b.test`) instead of waiting.
+/// again, and then fails on that resolver (no resolver knows `b.invalid`) instead of waiting.
 fn engine_dns_ask() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{DnsFallbackAnswer, EngineEvent, NavigationEvent};
@@ -1378,10 +1380,10 @@ fn engine_dns_ask() -> i32 {
             // The change reaches the network process through the I/O thread.
             let mut second = (false, false);
             for _ in 0..20 {
-                tab.navigate("http://b.test/")
+                tab.navigate("http://b.invalid/")
                     .await
                     .map_err(|e| format!("navigate: {e:?}"))?;
-                let (waited, asked, _) = ended("b.test").await?;
+                let (waited, asked, _) = ended("b.invalid").await?;
                 second = (waited, asked);
                 if second.1 {
                     break;
@@ -1390,18 +1392,18 @@ fn engine_dns_ask() -> i32 {
             }
             if second != (true, true) {
                 return Err(format!(
-                    "after the settings change (waited, asked about b.test): {second:?}, want (true, true)"
+                    "after the settings change (waited, asked about b.invalid): {second:?}, want (true, true)"
                 ));
             }
             let question = engine
                 .dns_fallback_question()
-                .ok_or("no question out after b.test was asked about")?;
-            if question.host != "b.test" {
-                return Err(format!("the question out is about {}, want b.test", question.host));
+                .ok_or("no question out after b.invalid was asked about")?;
+            if question.host != "b.invalid" {
+                return Err(format!("the question out is about {}, want b.invalid", question.host));
             }
             engine.answer_dns_fallback(question.token, DnsFallbackAnswer::UntilRecovered);
             // No navigation of our own: the engine starts the tab's again.
-            let (waited, asked, error) = ended("b.test").await?;
+            let (waited, asked, error) = ended("b.invalid").await?;
             if (waited, asked) != (false, false) {
                 return Err(format!(
                     "after the allow (waited, asked): {:?}, want (false, false)",
@@ -1411,8 +1413,8 @@ fn engine_dns_ask() -> i32 {
             // The system's resolver answered the lookup started again; a no that reached the
             // network process instead would fail it on the DoH server. The error is the one the
             // system's resolver gives here, in the platform's words.
-            let system = match gosub_dns::lookup(&gosub_dns::System, "b.test", gosub_dns::Purpose::Page).await {
-                Ok(answer) => return Err(format!("the system's resolver knows b.test: {answer:?}")),
+            let system = match gosub_dns::lookup(&gosub_dns::System, "b.invalid", gosub_dns::Purpose::Page).await {
+                Ok(answer) => return Err(format!("the system's resolver knows b.invalid: {answer:?}")),
                 Err(e) => e.to_string(),
             };
             if !error.contains(&system) {

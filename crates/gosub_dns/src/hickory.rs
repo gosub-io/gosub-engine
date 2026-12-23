@@ -14,6 +14,7 @@ use hickory_resolver::proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Ed
 use hickory_resolver::proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::{ConnectionProvider, Hosts, NameServerPool, PoolContext, TlsConfig};
+use parking_lot::Mutex;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -116,7 +117,9 @@ fn pad(request: &mut DnsRequest) {
 /// resolver is not used: it keeps a cache, and reads the hosts file from disk. Caching is a
 /// layer of its own, and the hosts file comes from the broker.
 pub(crate) struct Hickory {
-    client: Client,
+    client: Mutex<Client>,
+    /// Makes a client for the same nameservers.
+    renew: Box<dyn Fn() -> Client + Send + Sync>,
     hosts: Option<Arc<Hosts>>,
     /// Query tasks that ran to the end.
     #[cfg(test)]
@@ -125,13 +128,13 @@ pub(crate) struct Hickory {
 
 impl Hickory {
     pub(crate) fn new(remote: &Remote) -> Result<Hickory, String> {
-        let servers = remote.nameservers.iter().map(|addr| {
+        let server = |addr: &SocketAddr| {
             let mut udp = ConnectionConfig::udp();
             udp.port = addr.port();
             let mut tcp = ConnectionConfig::tcp();
             tcp.port = addr.port();
             NameServerConfig::new(addr.ip(), true, vec![udp, tcp])
-        });
+        };
         // No TLS here: an empty root store, so the system's is not read (and not needed).
         let config =
             rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
@@ -139,9 +142,15 @@ impl Hickory {
                 .map_err(|e| e.to_string())?
                 .with_root_certificates(rustls::RootCertStore::empty())
                 .with_no_client_auth();
-        let tls = TlsConfig { config };
+        let nameservers = remote.nameservers.clone();
+        let (timeout, retries) = (remote.timeout, remote.retries);
+        let renew = Box::new(move || {
+            let tls = TlsConfig { config: config.clone() };
+            client(nameservers.iter().map(server), timeout, retries, tls, Arc::new(|| {}))
+        });
         Ok(Hickory {
-            client: client(servers, remote.timeout, remote.retries, tls, Arc::new(|| {})),
+            client: Mutex::new(renew()),
+            renew,
             hosts: hosts(remote),
             #[cfg(test)]
             finished: Arc::default(),
@@ -187,7 +196,7 @@ pub(crate) fn hosts(remote: &Remote) -> Option<Arc<Hosts>> {
 
 impl Resolver for Hickory {
     fn resolve(&self, name: &Name, _purpose: Purpose) -> Resolving {
-        let client = self.client.clone();
+        let client = self.client.lock().clone();
         let hosts = self.hosts.clone();
         let name = name.as_str().to_string();
         #[cfg(test)]
@@ -208,7 +217,11 @@ impl Resolver for Hickory {
         })
     }
 
-    fn flush(&self) {}
+    /// Keeps no answers, but hickory joins queries for one name: a new client, so a lookup
+    /// after a flush does not get the answer to a query from before it.
+    fn flush(&self) {
+        *self.client.lock() = (self.renew)();
+    }
 }
 
 /// Runs `lookup` as a task of its own: a caller that gives up (sonar's connect timeout) does
@@ -425,7 +438,7 @@ async fn addresses(
         let records: Vec<_> = response
             .answers
             .iter()
-            .filter(|record| record.name.eq_ignore_root(&target))
+            .filter(|record| record.record_type() == kind && record.name.eq_ignore_root(&target))
             .filter_map(|record| ip(&record.data).map(|ip| (ip, record.ttl)))
             .collect();
         if records.is_empty() {
@@ -513,7 +526,6 @@ mod tests {
     use hickory_resolver::proto::op::Message;
     use hickory_resolver::proto::rr::rdata::{A, AAAA};
     use hickory_resolver::proto::rr::Record;
-    use parking_lot::Mutex;
     use std::collections::HashMap;
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -902,7 +914,8 @@ mod tests {
             assert_eq!(server.asked(RecordType::A).last().map(|(n, _)| n.as_str()), Some(name));
         }
         // A backslash is a character, not an escape: the server gets the name given.
-        let _ = ask(&dns.client, query_name("a\\.b.test").unwrap(), Source::Nameserver, None).await;
+        let client = dns.client.lock().clone();
+        let _ = ask(&client, query_name("a\\.b.test").unwrap(), Source::Nameserver, None).await;
         let asked = server.asked.lock().last().map(|(n, _, _, _)| n.clone());
         assert_eq!(asked.as_deref(), Some("a\\.b.test"));
 
@@ -1187,5 +1200,28 @@ mod tests {
             "{asked:?}"
         );
         assert!(asked.iter().all(|(_, _, _, padded)| !padded), "{asked:?}");
+    }
+
+    /// A lookup after a flush does not join a query from before it.
+    #[tokio::test]
+    async fn a_lookup_after_a_flush_asks_again() {
+        let zone = Zone {
+            records: HashMap::from([("a.test", (vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))], 60))]),
+            delay: Some(Duration::from_millis(300)),
+            ..Zone::default()
+        };
+        let server = server(zone).await;
+        let dns = Arc::new(Hickory::new(&remote(&server)).unwrap());
+        let first = tokio::spawn({
+            let dns = Arc::clone(&dns);
+            async move { lookup(&*dns, "a.test", Purpose::Page).await }
+        });
+        while server.asked(RecordType::A).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        dns.flush();
+        lookup(&*dns, "a.test", Purpose::Page).await.unwrap();
+        first.await.unwrap().unwrap();
+        assert_eq!(server.asked(RecordType::A).len(), 2);
     }
 }

@@ -951,3 +951,36 @@ async fn a_restored_history_drops_the_failure_it_replaced() {
 
     t.stop().await;
 }
+
+/// A navigation cancelled after it failed waiting for the answer is not started again; another
+/// tab's is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_navigation_is_not_started_again() {
+    let mut t = asking().await;
+    let cancelled = t.zone.tab_builder().create().await.expect("tab");
+    let kept = t.zone.tab_builder().create().await.expect("tab");
+    for tab in [&cancelled, &kept] {
+        tab.navigate("http://a.test/").await.unwrap();
+        let got = told_until(&mut t.events, failed(tab.tab_id)).await;
+        assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
+    }
+    cancelled.send(TabCommand::CancelNavigation).await.unwrap();
+    // Shown after the cancel, so the cancel is taken once this is.
+    cancelled.send(failure_page("http://a.test/")).await.unwrap();
+    told_until(&mut t.events, finished(cancelled.tab_id)).await;
+
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    let mut got = told_until(&mut t.events, failed(kept.tab_id)).await;
+    got.extend(told_within(&mut t.events, Duration::from_secs(1)).await);
+    assert!(
+        got.contains(&Told::Started(kept.tab_id, "http://a.test/".into())),
+        "{got:?}"
+    );
+    assert!(
+        !got.iter()
+            .any(|t| matches!(t, Told::Started(tab, _) if *tab == cancelled.tab_id)),
+        "{got:?}"
+    );
+
+    t.stop().await;
+}

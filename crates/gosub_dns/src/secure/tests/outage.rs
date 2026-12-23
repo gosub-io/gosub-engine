@@ -1136,3 +1136,163 @@ async fn a_failed_fallback_is_not_kept() {
         assert_eq!(fallback.asked(), ["a.test", "a.test"], "not found {not_found}");
     }
 }
+
+/// A lookup after a flush does not join a query from before it, and that query's end does not
+/// take the newer one off the list. Without a bootstrap address the server's name is looked up
+/// again too.
+#[tokio::test]
+async fn a_lookup_after_a_flush_asks_again() {
+    for bootstrap_ips in [LOOPBACK, &[]] {
+        let server = serve(false, &["dns.test"], Behaviour::Silent).await;
+        let mut settings = remote(server.port, &server.ca, false, bootstrap_ips, Fallback::Off);
+        settings.timeout = Duration::from_secs(3);
+        let bootstrap = Fake::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (dns, _) = secure_over(&settings, false, bootstrap.clone(), PROBE_EVERY);
+        let dns = Arc::new(dns);
+        let start = || {
+            let dns = Arc::clone(&dns);
+            tokio::spawn(async move { lookup(&*dns, "a.test", Purpose::Page).await })
+        };
+        let queries = || server.asked().len();
+        let first = start();
+        while queries() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        dns.flush();
+        server.set(Behaviour::Answer);
+        let answer = lookup(&*dns, "a.test", Purpose::Page).await;
+        assert_eq!(answer.map(|a| a.source), Ok(Source::Dot));
+        assert_eq!(queries(), 4, "A and AAAA, twice");
+        let looked_up = if bootstrap_ips.is_empty() { 2 } else { 0 };
+        assert_eq!(bootstrap.asked().len(), looked_up);
+        first.abort();
+    }
+}
+
+/// A flush while the server's name is looked up: the client that lookup gives is only for the
+/// try that started it, the next one looks the name up again.
+#[tokio::test]
+async fn a_flush_while_the_server_name_is_looked_up_counts() {
+    let server = serve(false, &["dns.test"], Behaviour::Answer).await;
+    let wait = Arc::new(tokio::sync::Notify::new());
+    let bootstrap = Fake::waiting(IpAddr::V4(Ipv4Addr::LOCALHOST), Arc::clone(&wait));
+    let (dns, _) = secure_over(
+        &remote(server.port, &server.ca, false, &[], Fallback::Off),
+        false,
+        bootstrap.clone(),
+        PROBE_EVERY,
+    );
+    let dns = Arc::new(dns);
+    let start = || {
+        let dns = Arc::clone(&dns);
+        tokio::spawn(async move { lookup(&*dns, "a.test", Purpose::Page).await })
+    };
+    let first = start();
+    while bootstrap.asked().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    dns.flush();
+    let second = start();
+    let go = tokio::spawn(async move {
+        loop {
+            wait.notify_one();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    for lookup in [first, second] {
+        assert_eq!(lookup.await.unwrap().map(|a| a.source), Ok(Source::Dot));
+    }
+    go.abort();
+    assert_eq!(bootstrap.asked().len(), 2, "the client from before the flush was kept");
+    assert_eq!(server.asked().len(), 4, "A and AAAA, twice");
+}
+
+/// A lookup of the server's name that fails after a flush, but started before it, is not the
+/// answer for a lookup after the flush.
+#[tokio::test]
+async fn a_failed_server_name_lookup_is_not_shared_across_a_flush() {
+    let bootstrap = Arc::new(SlowFailing {
+        delay: Duration::from_millis(300),
+        asked: AtomicUsize::new(0),
+    });
+    let (ca, _) = certificates(&["dns.test"], false);
+    let settings = remote(1, &ca, false, &[], Fallback::Off);
+    let dns = Arc::new(secure_over(&settings, false, bootstrap.clone(), PROBE_EVERY).0);
+    let start = || {
+        let dns = Arc::clone(&dns);
+        tokio::spawn(async move { lookup(&*dns, "a.test", Purpose::Page).await })
+    };
+    let first = start();
+    while bootstrap.asked.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    dns.flush();
+    let second = start();
+    for lookup in [first, second] {
+        assert!(lookup.await.unwrap().is_err());
+    }
+    assert_eq!(bootstrap.asked.load(Ordering::SeqCst), 2);
+}
+
+/// The end of a try from before a flush leaves the newer one for its name on the list.
+#[tokio::test]
+async fn an_old_try_does_not_take_a_newer_one_off_the_list() {
+    let (_closed, port) = closed_port().unwrap();
+    let (ca, _) = certificates(&["dns.test"], false);
+    let (dns, _) = secure(&remote(port, &ca, false, LOOPBACK, Fallback::Off), false, PROBE_EVERY);
+    let attempt = || -> Attempt { async { Err(Failure::outage(ResolveError::Timeout)) }.boxed().shared() };
+    let (old, new) = (attempt(), attempt());
+    let started = |attempt: &Attempt| Asking {
+        inner: Arc::clone(&dns.inner),
+        key: "a.test".to_string(),
+        attempt: attempt.clone(),
+    };
+    dns.inner.asking.lock().insert("a.test".to_string(), new.clone());
+    drop(started(&old));
+    assert_eq!(dns.inner.asking.lock().len(), 1);
+    drop(started(&new));
+    assert!(dns.inner.asking.lock().is_empty());
+}
+
+/// An A record in the answer to an AAAA query is not an address of the name.
+#[tokio::test]
+async fn a_record_of_another_type_is_not_used() {
+    for doh in [true, false] {
+        let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+        let (dns, _) = secure(
+            &remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Off),
+            doh,
+            PROBE_EVERY,
+        );
+        let answer = lookup(&dns, "wrong.test", Purpose::Page).await.unwrap();
+        assert_eq!(ips(&answer), [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))], "doh {doh}");
+    }
+}
+
+/// With `silent`, a lookup whose try found no server while another lookup heard it since: the
+/// outage is over, so the name does not go to the system resolver.
+#[tokio::test]
+async fn a_failure_read_after_the_server_answered_does_not_fall_back() {
+    let (_closed, port) = closed_port().unwrap();
+    let (ca, _) = certificates(&["dns.test"], false);
+    let (dns, fallback) = secure(
+        &remote(port, &ca, false, LOOPBACK, Fallback::Silent),
+        false,
+        PROBE_EVERY,
+    );
+    let tried = Instant::now();
+    let name = crate::testing::name("a.test");
+    let read = || {
+        dns.inner.fall_back(
+            ResolveError::Timeout,
+            &name,
+            Purpose::Page,
+            FallbackReason::Unreachable,
+            Some(tried),
+        )
+    };
+    assert_eq!(read().await.map(|a| a.source), Ok(Source::System));
+    *dns.inner.answered.lock() = Some(Instant::now());
+    assert_eq!(read().await, Err(ResolveError::Timeout));
+    assert_eq!(fallback.asked(), ["a.test"]);
+}

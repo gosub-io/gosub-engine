@@ -46,14 +46,15 @@ struct State {
     failed: HashMap<TabId, Failed>,
     /// Names an allow let through, with the tabs started again for them since. A navigation
     /// whose failure on one comes in after the answer is started again at once, once: a
-    /// lookup that still waits does not start it over and over.
+    /// lookup that still waits does not start it over and over. The next allow counts anew.
     allowed: HashMap<String, HashSet<TabId>>,
     /// The last answer was for every name, and no question was put since: a name whose
     /// lookup noted itself only after that answer counts as allowed too.
     every_name: bool,
-    /// Groups whose answer is on its way to the resolvers. Their names still wait until it is
-    /// taken: a navigation started again before that would only fail again.
-    applying: Vec<Group>,
+    /// Groups whose answer is on its way to the resolvers, with the names asked about. Their
+    /// names still wait until it is taken: a navigation started again before that would only
+    /// fail again.
+    applying: Vec<(Group, Vec<String>)>,
 }
 
 /// A navigation that failed waiting for the answer.
@@ -92,6 +93,11 @@ struct Open {
 impl Open {
     fn group(&self) -> Group {
         (self.question.server.clone(), self.question.reason)
+    }
+
+    /// The name asked about, as the resolver saw it.
+    fn name(&self) -> String {
+        name_of(&self.question.host).unwrap_or_else(|| self.question.host.clone())
     }
 
     fn told(&self) -> DnsFallbackQuestion {
@@ -182,28 +188,29 @@ impl DnsFallbackPrompt {
         let (mut answered, open): (Vec<Open>, Vec<Open>) = std::mem::take(&mut state.open).into_iter().partition(same);
         answered.insert(0, told);
         state.open = open;
-        state.applying.push(group.clone());
+        let hosts: Vec<String> = answered.iter().map(Open::name).collect();
+        state.applying.push((group.clone(), hosts.clone()));
         if !state.open.is_empty() {
             state.tell(events);
         }
         // Not under the lock: a resolver asks about the next name that waited from here.
         drop(state);
-        let hosts: Vec<String> = answered
-            .iter()
-            .map(|open| name_of(&open.question.host).unwrap_or_else(|| open.question.host.clone()))
-            .collect();
         for open in answered {
             open.reply.answer(answer);
         }
         // The resolvers have the answer: what waited for it may go now.
         let mut state = self.state.lock();
-        if let Some(at) = state.applying.iter().position(|applying| *applying == group) {
+        if let Some(at) = state.applying.iter().position(|(applying, _)| *applying == group) {
             state.applying.remove(at);
         }
         let only = (answer == DnsFallbackAnswer::ThisName).then_some(host.as_str());
         let allow = answer != DnsFallbackAnswer::Deny;
         let retry = state.settle(&group, only, allow);
         state.every_name = answer == DnsFallbackAnswer::UntilRecovered;
+        if state.every_name {
+            // The names allowed before are allowed anew.
+            state.allowed.values_mut().for_each(HashSet::clear);
+        }
         if allow {
             // An embedder that answers from the event handler can be in before the lookup that
             // asked has noted its name.
@@ -222,7 +229,7 @@ impl DnsFallbackPrompt {
         let Some(name) = name_of(host) else { return };
         let mut state = self.state.lock();
         let mut groups: Vec<Group> = state.open.iter().map(Open::group).collect();
-        groups.extend(state.applying.iter().cloned());
+        groups.extend(state.applying.iter().map(|(group, _)| group.clone()));
         if groups.is_empty() || (state.pending.len() >= MOST_PENDING && !state.pending.contains_key(&name)) {
             return;
         }
@@ -242,27 +249,40 @@ impl DnsFallbackPrompt {
             return false;
         };
         let mut state = self.state.lock();
-        if state.pending.contains_key(&name) {
-            state.failed.insert(tab_id, Failed { name, tab });
-            return true;
-        }
         if state.every_name && !state.allowed.contains_key(&name) {
             state.allow(name.clone());
         }
-        let Some(started) = state.allowed.get_mut(&name) else {
-            return false;
-        };
-        if !started.insert(tab_id) {
+        // Before `pending`: a lookup that noted itself after the allow, with the next question
+        // out by then, waits there for an answer that is not its own. Not with a question out
+        // about the name itself, or its answer on the way: that allow was for an earlier outage.
+        let asked = state.open.iter().any(|open| open.name() == name)
+            || state.applying.iter().any(|(_, names)| names.contains(&name));
+        if !asked
+            && state
+                .allowed
+                .get_mut(&name)
+                .is_some_and(|started| started.insert(tab_id))
+        {
+            drop(state);
+            retry_tab(tab);
+            return true;
+        }
+        if !state.pending.contains_key(&name) {
             return false;
         }
-        drop(state);
-        retry_tab(tab);
+        state.failed.insert(tab_id, Failed { name, tab });
         true
     }
 
-    /// `tab_id` navigates again: a failure it showed is not started again.
+    /// `tab_id` navigates again, or closed: a failure it showed is not started again.
     pub(crate) fn forget(&self, tab_id: TabId) {
         self.state.lock().failed.remove(&tab_id);
+    }
+
+    /// How many tabs wait to be started again.
+    #[cfg(test)]
+    pub(crate) fn waiting_tabs(&self) -> usize {
+        self.state.lock().failed.len()
     }
 
     /// The asker for a resolver in this process.
@@ -288,7 +308,9 @@ impl State {
         }
         for open in &gone {
             let group = open.group();
-            if !self.open.iter().any(|open| open.group() == group) && !self.applying.contains(&group) {
+            if !self.open.iter().any(|open| open.group() == group)
+                && !self.applying.iter().any(|(applying, _)| *applying == group)
+            {
                 self.settle(&group, None, false);
             }
         }
@@ -337,7 +359,7 @@ impl State {
         if self.allowed.len() >= MOST_PENDING && !self.allowed.contains_key(&name) {
             self.allowed.clear();
         }
-        self.allowed.entry(name).or_default();
+        self.allowed.insert(name, HashSet::new());
     }
 
     /// Tells the embedder about the first question out.
@@ -827,6 +849,7 @@ mod tests {
 
     /// A navigation that fails while the answer is on its way to the resolver waits for it to
     /// be taken, and is started again after, not before: started before, it would fail again.
+    /// Also when the name was allowed in an earlier outage.
     #[tokio::test]
     async fn a_failure_while_the_answer_is_taken_waits_for_it() {
         struct Taking {
@@ -846,23 +869,54 @@ mod tests {
                 self.queued.store(queued, Ordering::SeqCst);
             }
         }
-        let (events, _rx) = broadcast::channel(8);
-        let prompt = Arc::new(DnsFallbackPrompt::default());
-        prompt.set_enabled(true);
-        let (a, a_tx, mut a_rx) = tab();
-        let queued = Arc::new(AtomicBool::new(false));
-        let reply = Box::new(Taking {
-            prompt: Arc::downgrade(&prompt),
-            tab: (a, a_tx.downgrade()),
-            queued: Arc::clone(&queued),
-        });
-        assert!(prompt.ask(question("a.test"), reply, &events).is_ok());
-        answer_out(&prompt, DnsFallbackAnswer::UntilRecovered, &events);
-        assert!(
-            queued.load(Ordering::SeqCst),
-            "started before the resolver had the answer"
-        );
-        assert!(retried(&mut a_rx).await);
+        for allowed_before in [false, true] {
+            let (prompt, events, _rx) = enabled();
+            let prompt = Arc::new(prompt);
+            if allowed_before {
+                ask(&prompt, "a.test", &events);
+                answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+            }
+            let (a, a_tx, mut a_rx) = tab();
+            let queued = Arc::new(AtomicBool::new(false));
+            let reply = Box::new(Taking {
+                prompt: Arc::downgrade(&prompt),
+                tab: (a, a_tx.downgrade()),
+                queued: Arc::clone(&queued),
+            });
+            assert!(prompt.ask(question("a.test"), reply, &events).is_ok());
+            answer_out(&prompt, DnsFallbackAnswer::UntilRecovered, &events);
+            assert!(
+                queued.load(Ordering::SeqCst),
+                "allowed before {allowed_before}: started before the resolver had the answer"
+            );
+            assert!(retried(&mut a_rx).await, "allowed before {allowed_before}");
+        }
+    }
+
+    /// A tab started again at once after one allow is started again at once after the next one
+    /// too, each time once.
+    #[tokio::test]
+    async fn a_late_failure_starts_again_once_after_every_allow() {
+        // The question the second allow answers: about the name itself, or another one.
+        for (host, answer) in [
+            ("a.test", DnsFallbackAnswer::ThisName),
+            ("a.test", DnsFallbackAnswer::UntilRecovered),
+            ("b.test", DnsFallbackAnswer::UntilRecovered),
+        ] {
+            let (prompt, events, _rx) = enabled();
+            let (a, a_tx, mut a_rx) = tab();
+            for (host, answer) in [("a.test", DnsFallbackAnswer::ThisName), (host, answer)] {
+                ask(&prompt, host, &events);
+                answer_out(&prompt, answer, &events);
+                assert!(
+                    prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()),
+                    "{host} {answer:?}"
+                );
+                assert!(retried(&mut a_rx).await, "{host} {answer:?}");
+                assert!(!prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
+                assert!(!retried(&mut a_rx).await);
+            }
+        }
     }
 
     /// A no to one server's question leaves the navigations that may wait for another's: that
@@ -921,5 +975,39 @@ mod tests {
             prompt.note_pending(&format!("n{n}.test"));
         }
         assert_eq!(prompt.state.lock().pending.len(), MOST_PENDING);
+    }
+
+    /// A lookup of an allowed name notes itself only after the next question went out: its
+    /// navigation is started again at once, and no later answer is needed for it. Started again
+    /// it may wait like any other, once more in a new outage.
+    #[tokio::test]
+    async fn a_name_noted_after_its_allow_does_not_wait_for_the_next_question() {
+        for next in [DnsFallbackAnswer::Deny, DnsFallbackAnswer::ThisName] {
+            let (prompt, events, _rx) = enabled();
+            ask(&prompt, "a.test", &events);
+            answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+            ask(&prompt, "b.test", &events);
+            prompt.note_pending("a.test");
+            let (a, a_tx, mut a_rx) = tab();
+            assert!(prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
+            assert!(retried(&mut a_rx).await, "{next:?}: a.test was not started again");
+            answer_out(&prompt, next, &events);
+            assert!(!retried(&mut a_rx).await, "{next:?}: a.test was started twice");
+
+            // The next outage asks about it again: it waits for that answer, also in a tab that
+            // was not started again before.
+            ask(&prompt, "a.test", &events);
+            prompt.note_pending("a.test");
+            let (other, other_tx, mut other_rx) = tab();
+            assert!(prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
+            assert!(prompt.note_failed(other, &waiting("a.test"), other_tx.downgrade()));
+            for rx in [&mut a_rx, &mut other_rx] {
+                assert!(!retried(rx).await, "{next:?}: started before the answer");
+            }
+            answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+            for rx in [&mut a_rx, &mut other_rx] {
+                assert!(retried(rx).await, "{next:?}: not started after the answer");
+            }
+        }
     }
 }
