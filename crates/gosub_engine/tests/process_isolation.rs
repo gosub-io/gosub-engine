@@ -575,7 +575,8 @@ fn dns_reply(query: &[u8]) -> Option<(String, Vec<u8>)> {
 }
 
 /// `doh` mode inside the sandbox: the network process asks a DoH server over HTTPS, checks
-/// its certificate against the platform trust store plus the test's CA, and loads the page.
+/// its certificate against the test's CA alone, and loads the page. The platform's verifier is
+/// `the_network_process_checks_a_doh_certificate_with_the_platform_verifier`'s.
 #[test]
 fn the_network_process_asks_a_doh_server() {
     let (port, ca, asked) = doh_server();
@@ -584,7 +585,6 @@ fn the_network_process_asks_a_doh_server() {
     assert!(asked.lock().iter().any(|name| name == "doh.test"), "{:?}", asked.lock());
 }
 
-#[cfg(target_os = "macos")]
 fn expect_untrusted(variant: &str) {
     let (port, _, asked) = doh_server();
     expect_ok(&["untrusted", variant, &port.to_string()]);
@@ -592,15 +592,13 @@ fn expect_untrusted(variant: &str) {
 }
 
 /// The platform's verifier checks a DoH server's certificate inside the sandbox: one that no
-/// trust store has is refused. Security.framework needs trustd for that.
-#[cfg(target_os = "macos")]
+/// trust store has is refused. On macOS Security.framework needs trustd for that.
 #[test]
 fn the_network_process_checks_a_doh_certificate_with_the_platform_verifier() {
     expect_untrusted("doh");
 }
 
 /// The same for a page over HTTPS.
-#[cfg(target_os = "macos")]
 #[test]
 fn the_network_process_checks_an_https_certificate_with_the_platform_verifier() {
     expect_untrusted("https");

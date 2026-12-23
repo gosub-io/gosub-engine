@@ -97,6 +97,9 @@ impl FetcherSettings {
             total_body_timeout: self.total_body_timeout,
             // Set by `reach_config`, which puts the policy in front of the engine's resolver.
             dns_resolver: None,
+            // The unit tests' servers are on this machine, not behind its proxy.
+            #[cfg(test)]
+            proxy: gosub_sonar::ProxyConfig::Disabled,
             ..FetcherConfig::default()
         }
     }

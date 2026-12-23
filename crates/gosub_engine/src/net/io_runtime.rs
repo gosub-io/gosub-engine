@@ -1894,7 +1894,7 @@ mod tests {
                 .await
                 .expect("the fetch ends");
             assert!(
-                dns.asked().len() > before,
+                dns.asked()[before..].iter().any(|name| name == "a.test"),
                 "the {reach:?} fetcher did not ask the router's resolver"
             );
         }
