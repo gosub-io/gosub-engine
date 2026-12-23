@@ -198,8 +198,8 @@ impl Inner {
         let (found, until) = match found {
             // `lookup` gives this as `NoAddresses`; kept as one.
             Ok(answer) if answer.addrs.is_empty() => (Err(ResolveError::NoAddresses), Some(now + NEGATIVE)),
-            // Expired already, as half an answer is (one family failed): not kept, override or
-            // not.
+            // Expired already, as half an answer (one family failed) and a fallback answer are:
+            // not kept, override or not.
             Ok(answer) if answer.valid_until.is_some_and(|until| until <= now) => (Ok(answer), None),
             Ok(mut answer) => {
                 let until = match self.rules.ttl_override {

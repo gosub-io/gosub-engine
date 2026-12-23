@@ -57,7 +57,7 @@ struct Inner {
     verifier: Arc<Recording>,
     hosts: Option<Arc<Hosts>>,
     /// Built from the bootstrap addresses, or once the server's name resolved.
-    client: Mutex<Option<Client>>,
+    client: Mutex<Option<Arc<Client>>>,
     /// Held while the server's name is looked up, so lookups that come in together build one
     /// client. Holds when the last lookup of the name failed, and how.
     building: tokio::sync::Mutex<Option<(Instant, ResolveError)>>,
@@ -201,7 +201,7 @@ impl Secure {
         };
         if !inner.server.bootstrap.is_empty() {
             let client = inner.client_for(&inner.server.bootstrap);
-            *inner.client.lock() = Some(client);
+            *inner.client.lock() = Some(Arc::new(client));
         }
         Ok(Secure { inner: Arc::new(inner) })
     }
@@ -313,7 +313,7 @@ impl Inner {
         let client = match self.client().await {
             Ok(client) => client,
             Err(failure) => {
-                let outage = self.started(sent, &failure.error);
+                let outage = self.started(sent, &failure.error, None);
                 return Err(Failure { outage, ..failure });
             }
         };
@@ -333,6 +333,7 @@ impl Inner {
             // The server was reached, so this ends an outage as a reply does: the lookups after
             // it fail on the certificate instead of falling back.
             heard(&self.answered, &self.outage, &self.server.name);
+            self.forget_addresses(&client);
             let reason = self.verifier.last.lock().clone();
             return Err(Failure::rejected(ResolveError::Upstream(format!(
                 "the certificate of {} was rejected: {reason}",
@@ -340,14 +341,15 @@ impl Inner {
             ))));
         }
         if !failure.outage {
+            self.forget_addresses(&client);
             return Err(failure);
         }
-        let outage = self.started(sent, &failure.error);
+        let outage = self.started(sent, &failure.error, Some(&client));
         Err(Failure { outage, ..failure })
     }
 
     /// The client, built first if the server's name has to be looked up.
-    async fn client(&self) -> Result<Client, Failure> {
+    async fn client(&self) -> Result<Arc<Client>, Failure> {
         if let Some(client) = self.client.lock().clone() {
             return Ok(client);
         }
@@ -374,7 +376,7 @@ impl Inner {
             }
         };
         let ips: Vec<IpAddr> = answer.addrs.iter().map(|addr| addr.ip()).collect();
-        let client = self.client_for(&ips);
+        let client = Arc::new(self.client_for(&ips));
         *self.client.lock() = Some(client.clone());
         Ok(client)
     }
@@ -421,10 +423,11 @@ impl Inner {
         )
     }
 
-    /// Starts an outage for a try sent at `sent` that got no answer, unless the server
-    /// answered anything since: then it is there, and slow for that name only. Decided under
-    /// the outage's lock, so an answer that ends it is not overtaken by an older verdict.
-    fn started(&self, sent: Instant, error: &ResolveError) -> bool {
+    /// Starts an outage for a try sent at `sent` through `client` that got no answer, unless
+    /// the server answered anything since: then it is there, and slow for that name only.
+    /// Decided under the outage's lock, so an answer that ends it is not overtaken by an older
+    /// verdict.
+    fn started(&self, sent: Instant, error: &ResolveError, client: Option<&Arc<Client>>) -> bool {
         let mut outage = self.outage.lock();
         if self.answered.lock().is_some_and(|at| at >= sent) {
             return false;
@@ -448,15 +451,22 @@ impl Inner {
             });
         }
         drop(outage);
-        self.forget_addresses();
+        if let Some(client) = client {
+            self.forget_addresses(client);
+        }
         true
     }
 
-    /// The server's addresses may be what stopped working: without bootstrap addresses its
-    /// name is looked up again next time.
-    fn forget_addresses(&self) {
-        if self.server.bootstrap.is_empty() {
-            *self.client.lock() = None;
+    /// The server's addresses may be what stopped working, or a captive portal's: without
+    /// bootstrap addresses its name is looked up again next time. Only for the client the try
+    /// went through: another lookup may have built one for the new addresses since.
+    fn forget_addresses(&self, tried: &Arc<Client>) {
+        if !self.server.bootstrap.is_empty() {
+            return;
+        }
+        let mut client = self.client.lock();
+        if client.as_ref().is_some_and(|client| Arc::ptr_eq(client, tried)) {
+            *client = None;
         }
     }
 
@@ -471,7 +481,23 @@ impl Inner {
         match self.server.fallback {
             Fallback::Off => Err(error),
             Fallback::Ask => self.ask_user(error, name, purpose, reason, tried).await,
-            Fallback::Silent => self.fallback.resolve(name, purpose).await,
+            Fallback::Silent => self.ask_system(name, purpose).await,
+        }
+    }
+
+    /// The system resolver's answer, in place of the server's. Expired on arrival, so the
+    /// cache does not keep it past the end of the outage; for the same reason a name without
+    /// addresses is `Upstream`, as [`System`] gives most failures.
+    async fn ask_system(&self, name: &Name, purpose: Purpose) -> Result<Answer, ResolveError> {
+        let not_kept = |e: ResolveError| Err(ResolveError::Upstream(e.to_string()));
+        match self.fallback.resolve(name, purpose).await {
+            Ok(answer) if answer.addrs.is_empty() => not_kept(ResolveError::NoAddresses),
+            Ok(answer) => Ok(Answer {
+                valid_until: Some(Instant::now()),
+                ..answer
+            }),
+            Err(e @ (ResolveError::NotFound | ResolveError::NoAddresses)) => not_kept(e),
+            Err(e) => Err(e),
         }
     }
 
@@ -527,6 +553,6 @@ impl Inner {
                 return Err(ResolveError::FallbackPending);
             }
         }
-        self.fallback.resolve(name, purpose).await
+        self.ask_system(name, purpose).await
     }
 }

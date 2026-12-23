@@ -297,6 +297,41 @@ async fn a_rejected_certificate_asks_with_ask() {
     }
 }
 
+/// The cache does not keep what the system resolver answers once the user allowed it, for
+/// either reason and either allow.
+#[tokio::test]
+async fn an_allowed_fallback_answer_is_not_kept() {
+    let server = serve(true, &["dns.test"], Behaviour::Answer).await;
+    let (stranger, _) = certificates(&["dns.test"], true);
+    let (_closed, closed_port) = closed_port().unwrap();
+    for (port, what) in [(server.port, "rejected"), (closed_port, "closed")] {
+        for allow in [FallbackAnswer::UntilRecovered, FallbackAnswer::ThisName] {
+            let (dns, fallback, asker) = asking(
+                &remote(port, &stranger, true, LOOPBACK, Fallback::Off),
+                true,
+                PROBE_EVERY,
+                false,
+            );
+            let cache = Cache::new(Arc::new(dns), CacheRules::default());
+            assert_eq!(
+                lookup(&cache, "a.test", Purpose::Page).await,
+                Err(ResolveError::FallbackPending),
+                "{what}, {allow:?}"
+            );
+            asker.answer(allow);
+            for _ in 0..2 {
+                let answer = lookup(&cache, "a.test", Purpose::Page).await.unwrap();
+                assert_eq!(
+                    (answer.source, answer.cached),
+                    (Source::System, false),
+                    "{what}, {allow:?}"
+                );
+            }
+            assert_eq!(fallback.asked(), ["a.test", "a.test"], "{what}, {allow:?}");
+        }
+    }
+}
+
 /// An answer with an error is the answer with `ask` too: nothing is asked.
 #[tokio::test]
 async fn an_error_answer_asks_nothing() {

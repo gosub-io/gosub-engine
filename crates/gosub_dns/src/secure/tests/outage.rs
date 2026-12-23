@@ -335,6 +335,130 @@ async fn the_server_name_is_looked_up_again_after_an_outage() {
     assert!(bootstrap.asked().len() >= 3, "{:?}", bootstrap.asked());
 }
 
+/// Without a bootstrap address the server's name is looked up again after its certificate was
+/// rejected: a captive portal gave its own address for it, and is gone.
+#[tokio::test]
+async fn the_server_name_is_looked_up_again_after_a_rejected_certificate() {
+    for doh in [true, false] {
+        let Some((v4, v6)) = both_loopbacks().await else { return };
+        let _portal = serve_on(v4, doh, &["portal.test"], Behaviour::Answer);
+        let server = serve_on(v6, doh, &["dns.test"], Behaviour::Answer);
+        let bootstrap = Fake::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (dns, fallback) = secure_over(
+            &remote(server.port, &server.ca, doh, &[], Fallback::Silent),
+            doh,
+            bootstrap.clone(),
+            PROBE_EVERY,
+        );
+        let failed = lookup(&dns, "a.test", Purpose::Page).await;
+        assert!(
+            matches!(&failed, Err(ResolveError::Upstream(e)) if e.starts_with("the certificate of dns.test was rejected")),
+            "doh {doh}: {failed:?}"
+        );
+        *bootstrap.ips.lock() = vec![IpAddr::V6(Ipv6Addr::LOCALHOST)];
+        let source = if doh { Source::Doh } else { Source::Dot };
+        for host in ["a.test", "v4.test"] {
+            let answer = lookup(&dns, host, Purpose::Page).await;
+            assert_eq!(answer.map(|a| a.source), Ok(source), "doh {doh}, {host}");
+        }
+        assert_eq!(bootstrap.asked(), ["dns.test", "dns.test"], "doh {doh}");
+        assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
+    }
+}
+
+/// The same when what answers at the old address does not speak TLS.
+#[tokio::test]
+async fn the_server_name_is_looked_up_again_after_a_failed_handshake() {
+    for doh in [true, false] {
+        let Some((v4, v6)) = both_loopbacks().await else { return };
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = v4.accept().await {
+                let mut hello = [0; 1024];
+                let _ = tcp.read(&mut hello).await;
+                let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            }
+        });
+        let server = serve_on(v6, doh, &["dns.test"], Behaviour::Answer);
+        let bootstrap = Fake::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (dns, _) = secure_over(
+            &remote(server.port, &server.ca, doh, &[], Fallback::Off),
+            doh,
+            bootstrap.clone(),
+            PROBE_EVERY,
+        );
+        assert!(lookup(&dns, "a.test", Purpose::Page).await.is_err());
+        assert!(dns.inner.outage.lock().is_none(), "doh {doh}: an outage");
+        *bootstrap.ips.lock() = vec![IpAddr::V6(Ipv6Addr::LOCALHOST)];
+        let answer = lookup(&dns, "a.test", Purpose::Page).await;
+        let source = if doh { Source::Doh } else { Source::Dot };
+        assert_eq!(answer.map(|a| a.source), Ok(source), "doh {doh}");
+    }
+}
+
+/// Bootstrap addresses are the user's: a rejected certificate does not make the name looked
+/// up.
+#[tokio::test]
+async fn bootstrap_addresses_stay_after_a_rejected_certificate() {
+    let server = serve(true, &["dns.test"], Behaviour::Answer).await;
+    let (stranger, _) = certificates(&["dns.test"], true);
+    let bootstrap = Fake::new(SYSTEM_IP);
+    let (dns, _) = secure_over(
+        &remote(server.port, &stranger, true, LOOPBACK, Fallback::Off),
+        true,
+        bootstrap.clone(),
+        PROBE_EVERY,
+    );
+    for _ in 0..2 {
+        assert!(lookup(&dns, "a.test", Purpose::Page).await.is_err());
+    }
+    assert!(bootstrap.asked().is_empty(), "{:?}", bootstrap.asked());
+}
+
+/// The cache does not keep what the system resolver answers during an outage, with a TTL
+/// override or without: once the server is back, it is asked.
+#[tokio::test]
+async fn a_fallback_answer_is_not_kept_past_the_outage() {
+    for doh in [true, false] {
+        for ttl_override in [None, Some(Duration::from_secs(86400))] {
+            let server = serve(doh, &["dns.test"], Behaviour::Silent).await;
+            let (dns, fallback) = secure(
+                &remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Silent),
+                doh,
+                Duration::ZERO,
+            );
+            let inner = Arc::clone(&dns.inner);
+            let rules = CacheRules {
+                ttl_override,
+                ..CacheRules::default()
+            };
+            let cache = Cache::new(Arc::new(dns), rules);
+            for _ in 0..2 {
+                let answer = lookup(&cache, "a.test", Purpose::Page).await.unwrap();
+                assert_eq!((answer.source, answer.cached), (Source::System, false), "doh {doh}");
+            }
+            assert_eq!(fallback.asked(), ["a.test", "a.test"]);
+
+            server.set(Behaviour::Answer);
+            for _ in 0..100 {
+                if inner.outage.lock().is_none() {
+                    break;
+                }
+                let _ = lookup(&cache, "nx.test", Purpose::Page).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let source = if doh { Source::Doh } else { Source::Dot };
+            for cached in [false, true] {
+                let answer = lookup(&cache, "a.test", Purpose::Page).await.unwrap();
+                assert_eq!(
+                    (answer.source, answer.cached),
+                    (source, cached),
+                    "doh {doh}, {ttl_override:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A listener on 127.0.0.1 and one on ::1, on the same port: a server has one port. `None`
 /// without IPv6 loopback.
 async fn both_loopbacks() -> Option<(TcpListener, TcpListener)> {
@@ -961,5 +1085,54 @@ async fn a_bad_handshake_signature_next_to_a_silent_address_is_a_certificate_fai
             "doh {doh}: {failed:?}"
         );
         assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
+    }
+}
+
+/// A try that fails late, on the addresses the server had before, leaves the client another
+/// lookup built since for the new ones.
+#[tokio::test]
+async fn a_late_failure_does_not_drop_a_newer_client() {
+    let (_closed, port) = closed_port().unwrap();
+    let (ca, _) = certificates(&["dns.test"], false);
+    let bootstrap = Fake::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let (dns, _) = secure_over(
+        &remote(port, &ca, false, &[], Fallback::Off),
+        false,
+        bootstrap.clone(),
+        PROBE_EVERY,
+    );
+    let build = || async { dns.inner.client().await.unwrap_or_else(|e| panic!("{e:?}")) };
+    let old = build().await;
+    dns.inner.forget_addresses(&old);
+    let new = build().await;
+    assert_eq!(bootstrap.asked().len(), 2);
+    dns.inner.forget_addresses(&old);
+    assert!(dns.inner.started(Instant::now(), &ResolveError::Timeout, Some(&old)));
+    assert!(Arc::ptr_eq(&build().await, &new), "the newer client was dropped");
+    dns.inner.forget_addresses(&new);
+    build().await;
+    assert_eq!(bootstrap.asked().len(), 3);
+}
+
+/// The cache does not keep a name the system resolver knows no addresses for either: the server
+/// may know it.
+#[tokio::test]
+async fn a_failed_fallback_is_not_kept() {
+    let (_closed, port) = closed_port().unwrap();
+    let (ca, _) = certificates(&["dns.test"], false);
+    for not_found in [true, false] {
+        let (dns, fallback) = secure(
+            &remote(port, &ca, false, LOOPBACK, Fallback::Silent),
+            false,
+            PROBE_EVERY,
+        );
+        fallback.ips.lock().clear();
+        fallback.fail.store(not_found, Ordering::SeqCst);
+        let cache = Cache::new(Arc::new(dns), CacheRules::default());
+        for _ in 0..2 {
+            let failed = lookup(&cache, "a.test", Purpose::Page).await;
+            assert!(matches!(failed, Err(ResolveError::Upstream(_))), "{failed:?}");
+        }
+        assert_eq!(fallback.asked(), ["a.test", "a.test"], "not found {not_found}");
     }
 }
