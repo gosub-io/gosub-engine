@@ -546,6 +546,7 @@ fn nameservers() -> i32 {
                 "dns.remote.timeout" => "2",
                 "dns.remote.retries" => "1",
                 "dns.remote.use_hosts_file" if hosts_file => "true",
+                "dns.remote.use_hosts_file" | "dns.local.enabled" => "false",
                 _ => "",
             }
             .to_string()
@@ -777,6 +778,7 @@ fn doh_config(url: &str) -> Result<gosub_dns::DnsConfig, String> {
                 "dns.remote.fallback" => "off",
                 "dns.remote.timeout" => "2",
                 "dns.remote.retries" => "1",
+                "dns.remote.use_hosts_file" | "dns.local.enabled" => "false",
                 _ => "",
             }
             .to_string()
