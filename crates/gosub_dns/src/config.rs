@@ -214,9 +214,14 @@ impl DnsConfig {
                 config.remote = config.read_remote(&get, files, &read);
             }
         }
-        // Read also when the setting is neither: it may hold blocks.
-        if config.read_bool(&get, "dns.local.enabled") != Some(false) {
-            let (table, warnings) = OverrideTable::parse(&get("dns.local.table"));
+        // When the setting is neither, only its blocks hold: no name goes to an address the
+        // user may have turned off.
+        let enabled = config.read_bool(&get, "dns.local.enabled");
+        if enabled != Some(false) {
+            let (mut table, warnings) = OverrideTable::parse(&get("dns.local.table"));
+            if enabled.is_none() {
+                table.keep_blocks();
+            }
             config.overrides = table;
             config.warnings.extend(warnings);
         }
@@ -1001,7 +1006,10 @@ pub(crate) mod tests {
     async fn a_switch_that_is_not_true_or_false_is_an_error() {
         let settings = Settings::new(&[
             ("dns.local.enabled", "tru"),
-            ("dns.local.table", "blocked.test="),
+            (
+                "dns.local.table",
+                "blocked.test=,a.test=192.0.2.9,*.ads.test=,*.dev.test=192.0.2.9",
+            ),
             ("dns.cache.ttl.override.enabled", "yes"),
         ]);
         let config = settings.config();
@@ -1012,12 +1020,17 @@ pub(crate) mod tests {
             ["dns.cache.ttl.override.enabled: 'yes' is not true or false, so the TTL override is off"]
         );
         let dns = build(&config).cached;
-        assert_eq!(
-            lookup(&*dns, "blocked.test", Purpose::Page).await,
-            Err(ResolveError::Blocked)
-        );
-        let other = lookup(&*dns, "a.test", Purpose::Page).await;
-        assert!(matches!(other, Err(ResolveError::Misconfigured(_))), "{other:?}");
+        for blocked in ["blocked.test", "x.ads.test"] {
+            let answer = lookup(&*dns, blocked, Purpose::Page).await;
+            assert_eq!(answer, Err(ResolveError::Blocked), "{blocked}");
+        }
+        for other in ["a.test", "x.dev.test", "c.test"] {
+            let answer = lookup(&*dns, other, Purpose::Page).await;
+            assert!(
+                matches!(answer, Err(ResolveError::Misconfigured(_))),
+                "{other}: {answer:?}"
+            );
+        }
 
         let config = Settings::new(&[
             ("dns.mode", "nameservers"),
