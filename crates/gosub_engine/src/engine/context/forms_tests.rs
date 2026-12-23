@@ -398,6 +398,7 @@ fn escape_keeps_the_focus() {
         key: "Escape".to_owned(),
         modifiers: 0,
     });
+    ctx.wait_page();
     assert_eq!(focused_id(&ctx).as_deref(), Some("t"));
 }
 
