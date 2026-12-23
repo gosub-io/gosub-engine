@@ -125,6 +125,8 @@ fn hover_matches<C: RenderConfiguration>(fp: &HoverFingerprints, doc: &EngineDoc
 }
 
 /// Cached output of stages 1–6 for the whole page. Re-used on every scroll tick.
+// cloned by tests that read it off the document thread
+#[cfg_attr(test, derive(Clone))]
 struct PipelineCache {
     tiles: Vec<BakedTile>,
     page_height: f64,
@@ -1257,6 +1259,39 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.wait_page();
         let out = answer.lock().take();
         out.expect("the document half answered")
+    }
+
+    /// A frame as the tab worker asks for one, with the test waiting for the document half on its
+    /// thread to render it.
+    #[cfg(test)]
+    pub(crate) fn render_and_wait(&mut self) {
+        self.rebuild_pipeline_cache_if_needed();
+        self.wait_page();
+    }
+
+    /// [`Self::render_and_wait`] on the GPU scene path.
+    #[cfg(test)]
+    pub(crate) fn render_scene_and_wait(&mut self) {
+        self.rebuild_scene_cache_if_needed();
+        self.wait_page();
+    }
+
+    /// [`Self::update_zoom_tiles`], with the test waiting for the fill on the document half's
+    /// thread: whether the tiles to composite changed.
+    #[cfg(test)]
+    pub(crate) fn update_zoom_tiles_and_wait(&mut self, view: &CompositeView, settled: bool) -> bool {
+        let landed = self.update_zoom_tiles(view, settled);
+        self.wait_page();
+        landed | std::mem::take(&mut self.zoom_fill.landed)
+    }
+
+    /// Move the document half onto a script thread of its own that runs no scripts, as the tab
+    /// worker moves it onto the document's.
+    #[cfg(test)]
+    pub(crate) fn move_page_to_test_thread(&mut self) {
+        if self.move_page_to_thread(tests::script_thread()).is_err() {
+            panic!("a new thread takes the document half");
+        }
     }
 
     /// What `call` reads of the document half, after everything posted to it so far; the tab
@@ -4791,6 +4826,14 @@ mod tests {
         const LINK: &str = r#"<style>a:hover { color: red }</style><a href="about:next" style="display:block;margin:0;height:100px">x</a><div style="height:3000px"></div>"#;
 
         fn internal(html: &str) -> BrowsingContext<DefaultRenderConfig> {
+            let mut ctx = internal_here(html);
+            ctx.move_page_to_test_thread();
+            ctx
+        }
+
+        /// [`internal`] with the document half left on the tab, for the Here half of the tests
+        /// that run both modes and the tests of the Here path.
+        fn internal_here(html: &str) -> BrowsingContext<DefaultRenderConfig> {
             let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
             ctx.set_viewport(Viewport {
                 x: 0,
@@ -4842,7 +4885,7 @@ mod tests {
             let (_, _, l) = ctx.update_hover(10.0, 10.0);
             assert!(l.is_some(), "over the link, from the renderer's regions");
             assert!(link(&ctx).is_some());
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(ctx.take_remote_failure().is_none());
             assert!(ctx.page_height() > 1000.0, "rendered in-process: {}", ctx.page_height());
             ctx
@@ -4868,7 +4911,7 @@ mod tests {
             ctx.set_scroll(0.0, 900.0);
             assert_eq!(ctx.scroll_xy(), (0.0, 400.0), "clamped to the remote page");
             ctx.invalidate_render();
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(ctx.page_height() > 1000.0, "rendered in-process");
             assert_eq!(ctx.scroll_xy(), (0.0, 400.0), "where the tab stood");
         }
@@ -4876,9 +4919,9 @@ mod tests {
         #[test]
         fn the_link_under_a_still_pointer_survives_the_renderer_taking_the_page_back() {
             let mut ctx = internal(LINK);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(ctx.page_height() > 0.0, "fell back");
-            let (dirty, _, l) = ctx.update_hover(10.0, 10.0);
+            let (dirty, l) = hover(&mut ctx, 10.0, 10.0);
             assert!(dirty && l.is_some(), "hovering the link in-process");
             assert!(link(&ctx).is_some());
             take_back(&mut ctx);
@@ -4905,6 +4948,7 @@ mod tests {
             for event in [key("Tab"), key("Tab"), key(" ")] {
                 assert!(ctx.input(event).is_some());
             }
+            ctx.wait_page();
             assert!(!ctx.page_shown(), "the renderer shows the page");
             assert_eq!(ctx.cursor_at(10.0, 10.0), CursorShape::Default);
         }
@@ -4914,19 +4958,20 @@ mod tests {
         #[test]
         fn a_selection_drag_keeps_its_cursor_over_a_link_the_renderer_shows() {
             let mut ctx = internal(CONTROLS);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(ctx.page_height() > 0.0, "fell back");
             let ta = {
-                let page = ctx.page();
-                let doc = page.document().expect("parsed here");
-                let node = doc.node_by_named_id("ta").expect("the textarea");
-                let ll = page.active_layer_list().expect("rendered");
-                ll.layout_tree
-                    .arena
-                    .values()
-                    .find(|el| el.dom_node_id == node)
-                    .map(|el| el.box_model.content_box)
-                    .expect("laid out")
+                ctx.peek(|page| {
+                    let doc = page.document().expect("parsed here");
+                    let node = doc.node_by_named_id("ta").expect("the textarea");
+                    let ll = page.active_layer_list().expect("rendered");
+                    ll.layout_tree
+                        .arena
+                        .values()
+                        .find(|el| el.dom_node_id == node)
+                        .map(|el| el.box_model.content_box)
+                        .expect("laid out")
+                })
             };
             assert!(ctx
                 .input(InputEvent::PointerDown {
@@ -4935,6 +4980,7 @@ mod tests {
                     button: crate::engine::events::MouseButton::Left,
                 })
                 .is_some());
+            ctx.wait_page();
             ctx.invalidate_render();
             ctx.retry_renderer();
             ctx.adopt_remote_page(remote_page(1000.0), 1.0);
@@ -4994,21 +5040,22 @@ mod tests {
             let mut plain = internal(LINK);
             plain.set_rasterizer(Box::new(Solid), RasterStrategy::ParallelCached);
             plain.remote_renderer = None;
-            plain.rebuild_render_list_if_needed();
+            draw(&mut plain);
             let drawn = plain.render_list().items.len();
             assert!(blits(&plain) > 0, "the page is drawn");
 
             let mut ctx = internal(LINK);
             ctx.set_rasterizer(Box::new(Solid), RasterStrategy::ParallelCached);
-            ctx.rebuild_render_list_if_needed();
+            draw(&mut ctx);
             assert!(ctx.local_fallback, "fell back");
             assert_eq!(ctx.render_list().items.len(), drawn);
             assert_eq!(blits(&ctx), blits(&plain));
 
             // a `:hover` change goes to the renderer, which fails again
             ctx.update_hover(10.0, 10.0);
+            ctx.wait_page();
             let attempts = ctx.remote_epoch();
-            ctx.rebuild_render_list_if_needed();
+            draw(&mut ctx);
             assert!(ctx.remote_epoch() > attempts, "the renderer was tried again");
             assert!(ctx.local_fallback, "fell back again");
             assert_eq!(ctx.render_list().items.len(), drawn, "after the hover");
@@ -5020,12 +5067,12 @@ mod tests {
         #[test]
         fn a_whole_page_landing_while_falling_back_is_shown() {
             let mut ctx = internal(LINK);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(ctx.local_fallback);
             let shown = ctx.scene_epoch();
 
             land(&mut ctx, PassKind::Media, remote_page(1000.0));
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
             assert!(!ctx.local_fallback, "the renderer shows the page");
             assert_eq!(ctx.page_height(), 1000.0, "the renderer's page");
@@ -5038,8 +5085,8 @@ mod tests {
         /// renderer, and falling back superseded the passes before it.)
         #[test]
         fn a_whole_page_landing_after_a_resize_while_falling_back_is_laid_out_again() {
-            let mut ctx = internal(LINK);
-            ctx.rebuild_pipeline_cache_if_needed();
+            let mut ctx = internal_here(LINK);
+            ctx.render_and_wait();
             assert!(ctx.local_fallback);
             ctx.set_viewport(Viewport {
                 x: 0,
@@ -5051,7 +5098,7 @@ mod tests {
             land(&mut ctx, PassKind::Media, remote_page(1000.0));
             assert!(!ctx.local_fallback, "the renderer shows the page");
             let attempts = ctx.remote_epoch();
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
             assert!(ctx.remote_epoch() > attempts, "the full render went to the renderer");
             assert_eq!(ctx.viewport().width, 600);
@@ -5063,7 +5110,6 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn a_resize_owed_by_the_document_half_on_its_thread_is_laid_out_again() {
             let mut ctx = internal(LINK);
-            ctx.move_page_to_thread(script_thread()).unwrap();
             ctx.rebuild_pipeline_cache_if_needed();
             settle(&mut ctx).await;
             assert!(ctx.local_fallback);
@@ -5096,7 +5142,7 @@ mod tests {
         async fn a_retry_after_a_resize_asks_the_renderer_once_in_both_modes() {
             let mut attempts = Vec::new();
             for on_thread in [false, true] {
-                let mut ctx = internal(LINK);
+                let mut ctx = internal_here(LINK);
                 if on_thread {
                     ctx.move_page_to_thread(script_thread()).unwrap();
                 }
@@ -5128,7 +5174,7 @@ mod tests {
         async fn a_scroll_the_document_half_answers_late_is_drawn() {
             let mut scrolls = Vec::new();
             for on_thread in [false, true] {
-                let mut ctx = internal(LINK);
+                let mut ctx = internal_here(LINK);
                 if on_thread {
                     ctx.move_page_to_thread(script_thread()).unwrap();
                 }
@@ -5164,7 +5210,6 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn an_answer_to_a_hand_over_followed_by_another_is_dropped() {
             let mut ctx = internal(LINK);
-            ctx.move_page_to_thread(script_thread()).unwrap();
             ctx.rebuild_pipeline_cache_if_needed();
             settle(&mut ctx).await;
             assert!(ctx.local_fallback);
@@ -5189,7 +5234,6 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn a_scroll_after_the_renderer_takes_the_page_back_is_kept() {
             let mut ctx = internal(LINK);
-            ctx.move_page_to_thread(script_thread()).unwrap();
             ctx.rebuild_pipeline_cache_if_needed();
             settle(&mut ctx).await;
             assert!(ctx.local_fallback);
@@ -5208,7 +5252,6 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn a_scroll_answered_after_falling_back_again_is_dropped() {
             let mut ctx = internal(LINK);
-            ctx.move_page_to_thread(script_thread()).unwrap();
             ctx.rebuild_pipeline_cache_if_needed();
             settle(&mut ctx).await;
             assert!(ctx.local_fallback);
@@ -5230,7 +5273,6 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn a_scroll_away_and_back_after_the_renderer_takes_the_page_back_is_kept() {
             let mut ctx = internal(LINK);
-            ctx.move_page_to_thread(script_thread()).unwrap();
             ctx.rebuild_pipeline_cache_if_needed();
             settle(&mut ctx).await;
             ctx.set_viewport(Viewport {
@@ -5257,14 +5299,15 @@ mod tests {
         /// lands is still owed: the renderer paints it.
         #[test]
         fn a_hover_not_painted_when_a_whole_page_lands_while_falling_back_is_owed() {
-            let mut ctx = internal(LINK);
-            ctx.rebuild_pipeline_cache_if_needed();
+            // the tab half takes the damage the document half owes at the hand-over: here at once
+            let mut ctx = internal_here(LINK);
+            ctx.render_and_wait();
             assert!(ctx.local_fallback);
             // as under a resident renderer, which repaints a hover instead of rendering again
-            ctx.page_mut().hover_rerenders = false;
+            ctx.run_on_page(move |page| page.hover_rerenders = false);
             let (dirty, _, _) = ctx.update_hover(10.0, 10.0);
             assert!(dirty, "the link has a :hover rule");
-            assert_eq!(ctx.page().damage.level(), DamageLevel::Paint);
+            assert_eq!(ctx.peek(move |page| page.damage.level()), DamageLevel::Paint);
 
             land(&mut ctx, PassKind::Media, remote_page(1000.0));
 
@@ -5289,7 +5332,7 @@ mod tests {
             ];
             for what in kinds {
                 let mut ctx = internal(LINK);
-                ctx.rebuild_pipeline_cache_if_needed();
+                ctx.render_and_wait();
                 assert!(ctx.local_fallback);
 
                 land(&mut ctx, what, remote_page(1000.0));
@@ -5299,7 +5342,7 @@ mod tests {
                     what.event_kind()
                 );
                 let attempts = ctx.remote_epoch();
-                ctx.rebuild_pipeline_cache_if_needed();
+                ctx.render_and_wait();
                 assert!(
                     ctx.remote_epoch() > attempts,
                     "{}: the full render went to the renderer",
@@ -5337,7 +5380,7 @@ mod tests {
                 PassKind::Hover,
             ];
             for (what, resized) in kinds.into_iter().flat_map(|what| [(what, false), (what, true)]) {
-                let mut ctx = internal(LINK);
+                let mut ctx = internal_here(LINK);
                 // a pool whose renderers cannot be started: every render fails
                 let fork_server = Arc::new(parking_lot::Mutex::new(ForkServer::stopped_for_test()));
                 ctx.remote_renderer = Some(RemoteRenderer::Resident {
@@ -5405,11 +5448,11 @@ mod tests {
                 height: 480,
             });
             ctx.invalidate_render();
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
             assert!(ctx.local_fallback);
             assert_eq!((ctx.viewport().width, ctx.viewport().height), (640, 480));
-            assert_eq!(ctx.page().viewport().width, 640, "the document half's own");
+            assert_eq!(ctx.peek(|page| page.viewport().width), 640, "the document half's own");
             assert!(ctx.page_width() <= 640.0, "laid out at 640: {}", ctx.page_width());
         }
 
@@ -5418,7 +5461,7 @@ mod tests {
         #[test]
         fn a_failed_pass_while_falling_back_holds_back_the_scroll_fast_path() {
             let mut ctx = internal(LINK);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(ctx.local_fallback);
             ctx.set_scroll(0.0, 10.0);
 
@@ -5438,7 +5481,7 @@ mod tests {
 
             assert!(ctx.take_scroll_handle().is_none(), "no scroll-only frame");
             let attempts = ctx.remote_epoch();
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(ctx.remote_epoch() > attempts, "the full render went to the renderer");
         }
 
@@ -5448,7 +5491,7 @@ mod tests {
         #[test]
         fn the_frame_and_what_it_owed_go_when_the_renderer_takes_the_page_back() {
             let mut ctx = internal(LINK);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(ctx.local_fallback);
             assert!(ctx.frame.is_some());
             ctx.set_scroll(0.0, 2400.0);
@@ -5494,10 +5537,28 @@ mod tests {
             });
             ctx.damage = Damage::none();
 
-            ctx.page_mut().deferred_fonts.land_for_test();
-            assert!(ctx.poll_deferred_fonts(), "applies at 900px");
-            assert_eq!(*registered.lock(), ["Wide"]);
+            ctx.run_on_page(move |page| page.deferred_fonts.land_for_test());
+            ctx.poll_deferred_fonts();
+            ctx.wait_page();
+            assert_eq!(*registered.lock(), ["Wide"], "applies at 900px");
             assert!(!ctx.damage.is_none(), "the page shown is laid out again");
+        }
+
+        /// Move the pointer as [`BrowsingContext::update_hover`] does and wait for the document
+        /// half: whether the page needs a repaint, and the link under the pointer.
+        fn hover(ctx: &mut BrowsingContext<DefaultRenderConfig>, x: f64, y: f64) -> (bool, Option<String>) {
+            ctx.take_page_notes();
+            let (_, _, link) = ctx.update_hover(x, y);
+            ctx.wait_page();
+            (ctx.take_page_notes().dirty, link)
+        }
+
+        /// Build the render list as the tab worker's frame does, waiting for the render the
+        /// document half on its thread makes for it.
+        fn draw(ctx: &mut BrowsingContext<DefaultRenderConfig>) {
+            ctx.rebuild_render_list_if_needed();
+            ctx.wait_page();
+            ctx.rebuild_render_list_if_needed();
         }
 
         fn link(ctx: &BrowsingContext<DefaultRenderConfig>) -> Option<String> {
@@ -5530,7 +5591,8 @@ mod tests {
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             doc.url = Some(Url::parse("about:blank").unwrap());
             ctx.set_document(Arc::new(doc), Some(Arc::from(html)));
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             assert!(ctx.take_remote_failure().is_none(), "an internal page falls back");
             assert!(ctx.page_height() > 0.0, "rendered in-process");
             ctx
@@ -5556,7 +5618,7 @@ mod tests {
                 rx,
             });
             assert!(ctx.poll_remote_passes());
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
             assert!(ctx.remote_epoch() > attempts, "the full render went to the renderer");
         }
@@ -5570,9 +5632,11 @@ mod tests {
             );
             let attempts = ctx.remote_epoch();
 
-            let (dirty, _, _) = ctx.update_hover(10.0, 10.0);
-            assert!(dirty, "the hover rule matched");
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.take_page_notes();
+            ctx.update_hover(10.0, 10.0);
+            ctx.wait_page();
+            assert!(ctx.take_page_notes().dirty, "the hover rule matched");
+            ctx.render_and_wait();
 
             assert!(ctx.remote_epoch() > attempts, "the full render went to the renderer");
         }
@@ -5704,6 +5768,7 @@ mod tests {
             let mut ctx = answered(RemotePass::Media, 0.0, page);
             let doc = gosub_html5::html_compile::<DefaultRenderConfig>("<p>the next page</p>");
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
             ctx.poll_remote_passes();
             assert_ne!(
                 ctx.active_page_height(),
@@ -6025,7 +6090,8 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             ctx
         }
 
@@ -6052,6 +6118,7 @@ mod tests {
                     Some(options),
                 );
                 ctx.set_document(Arc::new(doc), None);
+                ctx.move_page_to_test_thread();
                 assert_eq!(ctx.media_environment().scripting, scripting);
             }
         }
@@ -6100,11 +6167,11 @@ mod tests {
         #[test]
         fn a_remote_page_resolves_fragments_from_the_renderers_targets() {
             let mut ctx = context_with_targets();
-            let targets = {
-                let layer_list = ctx.page().active_layer_list().expect("laid out");
-                let doc = ctx.page().document.as_ref().expect("document");
+            let targets = ctx.peek(|page| {
+                let layer_list = page.active_layer_list().expect("laid out");
+                let doc = page.document.as_ref().expect("document");
                 crate::html::collect_fragment_targets(layer_list, doc)
-            };
+            });
             // the same page, now one a renderer parses
             let url = Url::parse("https://example.test/").expect("url");
             ctx.set_document_source(url, Arc::from(""));
@@ -6252,7 +6319,8 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(&html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
 
             let last = format!("t{}", count - 1);
             let y = ctx.fragment_target_y(&last).expect("the last target resolves");
@@ -6293,7 +6361,8 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
 
             // Empty div: arrow.
             ctx.update_hover(10.0, 50.0);
@@ -6329,7 +6398,8 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             let base = Url::parse("https://example.com/dir/page.html").unwrap();
 
             // Empty area.
@@ -6367,8 +6437,9 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
-            let regions = ctx.page().hit_regions().expect("regions");
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
+            let regions = ctx.peek(DocumentState::hit_regions).expect("regions");
 
             let words: Vec<&Arc<str>> = regions
                 .list
@@ -6396,8 +6467,9 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
-            let regions = ctx.page().hit_regions().expect("regions");
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
+            let regions = ctx.peek(DocumentState::hit_regions).expect("regions");
 
             let links: Vec<&Arc<str>> = regions.list.iter().filter_map(|r| r.facts.link.as_ref()).collect();
             assert!(links.len() >= 2, "{links:?}");
@@ -6422,7 +6494,8 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
 
             let remote = Url::parse("https://evil.test/report.html").unwrap();
             for y in [50.0, 150.0] {
@@ -6460,12 +6533,18 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
 
             // Tab cycles a → input → button → wraps to a. The tabindex=-1 link is skipped.
             assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let a = ctx.focused_node().expect("first focusable");
-            assert_eq!(ctx.page().focused_link().map(|(href, _)| href).as_deref(), Some("/one"));
+            assert_eq!(
+                ctx.peek(move |page| page.focused_link())
+                    .map(|(href, _)| href)
+                    .as_deref(),
+                Some("/one")
+            );
             assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let input = ctx.focused_node().expect("second");
             assert!(ctx.focused_editable());
@@ -6479,7 +6558,7 @@ mod tests {
             assert_ne!(a, input);
 
             // The snapshot agrees (this is what :focus matching reads).
-            let ix = ctx.page().interaction_snapshot();
+            let ix = ctx.peek(move |page| page.interaction_snapshot());
             assert!(ix.is_focused(button));
             assert!(!ix.is_focused(a));
 
@@ -6510,18 +6589,21 @@ mod tests {
             let a = doc.node_by_named_id("a").expect("input a");
             let b = doc.node_by_named_id("b").expect("input b");
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             let red = |ctx: &BrowsingContext<DefaultRenderConfig>, id| {
-                let adapter = ctx.page().document_adapter.as_ref().expect("an adapter after a pass");
-                adapter.computed_style(id).inherited.color == Color::rgba(255, 0, 0, 255)
+                ctx.peek(move |page| {
+                    let adapter = page.document_adapter.as_ref().expect("an adapter after a pass");
+                    adapter.computed_style(id).inherited.color == Color::rgba(255, 0, 0, 255)
+                })
             };
 
             assert!(ctx.run_on_page(move |page| page.set_focus(Some(a), true)));
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(red(&ctx, a) && !red(&ctx, b));
 
             assert!(ctx.run_on_page(move |page| page.set_focus(Some(b), true)));
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(!red(&ctx, a) && red(&ctx, b));
         }
 
@@ -6545,7 +6627,8 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             assert!(ctx.page_height() > 0.0, "page laid out");
         }
 
@@ -6595,20 +6678,29 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             ctx.set_scroll(0.0, y);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert_eq!(ctx.scroll_xy(), (0.0, y), "scrolled before the relayout");
-            assert!(!ctx.take_scroll_clamped());
+            assert!(!clamped(&mut ctx));
             ctx
+        }
+
+        /// Whether the document half pulled the offset onto the page since the last call: its
+        /// answer tells the tab worker so, with the offset it took.
+        fn clamped(ctx: &mut BrowsingContext<DefaultRenderConfig>) -> bool {
+            ctx.take_page_notes().scroll_moved
         }
 
         /// Whether the pipeline holds tiles for the top of the viewport: what the next frame
         /// composites.
         fn tiles_under_view(ctx: &BrowsingContext<DefaultRenderConfig>) -> bool {
             let top = ctx.scroll_xy().1;
-            let tile_list = ctx.page().pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
-            tile_list.is_some_and(|tiles| tiles.tiled_rows().values().any(|&(lo, hi)| lo <= top && top < hi))
+            ctx.peek(move |page| {
+                let tile_list = page.pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
+                tile_list.is_some_and(|tiles| tiles.tiled_rows().values().any(|&(lo, hi)| lo <= top && top < hi))
+            })
         }
 
         /// Printing makes the page shorter than the offset: the offset moves onto the page,
@@ -6617,12 +6709,12 @@ mod tests {
         fn a_media_override_pulls_the_offset_onto_a_shorter_page() {
             let mut ctx = scrolled(&page(5000, 100, "print"), 3000.0);
             ctx.set_media_overrides(PRINT);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert_eq!(ctx.page_height(), 100.0);
             assert_eq!(ctx.scroll_xy(), (0.0, 0.0));
             assert!(tiles_under_view(&ctx), "no tiles where the viewport is");
-            assert!(ctx.take_scroll_clamped());
-            assert!(!ctx.take_scroll_clamped(), "reported once");
+            assert!(clamped(&mut ctx));
+            assert!(!clamped(&mut ctx), "reported once");
         }
 
         /// A page still taller than the viewport keeps its last screenful in view, also when the
@@ -6632,22 +6724,22 @@ mod tests {
         fn the_offset_stops_at_the_last_screenful_and_one_that_fits_is_kept() {
             let mut ctx = scrolled(&page(5000, 1000, "print"), 3000.0);
             ctx.set_media_overrides(PRINT);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert_eq!(ctx.scroll_xy(), (0.0, 400.0));
             assert!(tiles_under_view(&ctx), "no tiles where the viewport is");
 
             let mut ctx = scrolled(&page(5000, 2000, "print"), 1000.0);
             ctx.set_media_overrides(PRINT);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert_eq!(ctx.page_height(), 2000.0);
             assert_eq!(ctx.scroll_xy(), (0.0, 1000.0));
-            assert!(!ctx.take_scroll_clamped());
+            assert!(!clamped(&mut ctx));
 
             let mut ctx = scrolled(&page(2000, 5000, "print"), 1400.0);
             ctx.set_media_overrides(PRINT);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert_eq!(ctx.scroll_xy(), (0.0, 1400.0));
-            assert!(!ctx.take_scroll_clamped());
+            assert!(!clamped(&mut ctx));
             // A taller viewport on the same page moves the last screenful up.
             let mut ctx = scrolled(&page(5000, 5000, "print"), 4400.0);
             ctx.set_viewport(Viewport {
@@ -6656,7 +6748,7 @@ mod tests {
                 width: 800,
                 height: 1000,
             });
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert_eq!(ctx.scroll_xy(), (0.0, 4000.0));
             assert!(tiles_under_view(&ctx), "no tiles where the viewport is");
         }
@@ -6667,11 +6759,11 @@ mod tests {
         fn a_device_pixel_ratio_override_pulls_the_offset_onto_a_shorter_page() {
             let mut ctx = scrolled(&page(5000, 100, "(min-resolution: 3dppx)"), 3000.0);
             ctx.set_device_pixel_ratio(Some(3.0));
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert_eq!(ctx.page_height(), 100.0);
             assert_eq!(ctx.scroll_xy(), (0.0, 0.0));
             assert!(tiles_under_view(&ctx), "no tiles where the viewport is");
-            assert!(ctx.take_scroll_clamped());
+            assert!(clamped(&mut ctx));
         }
 
         /// The same for a window made narrower than a `max-width` breakpoint.
@@ -6684,11 +6776,11 @@ mod tests {
                 width: 400,
                 height: 600,
             });
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert_eq!(ctx.page_height(), 100.0);
             assert_eq!(ctx.scroll_xy(), (0.0, 0.0));
             assert!(tiles_under_view(&ctx), "no tiles where the viewport is");
-            assert!(ctx.take_scroll_clamped());
+            assert!(clamped(&mut ctx));
         }
 
         /// The GPU scene path lays the page out on its own.
@@ -6697,10 +6789,10 @@ mod tests {
             let mut ctx = scrolled(&page(5000, 100, "print"), 3000.0);
             ctx.set_media_overrides(PRINT);
             ctx.run_on_page(|page| page.pipeline_cache = None);
-            ctx.rebuild_scene_cache_if_needed();
+            ctx.render_scene_and_wait();
             assert_eq!(ctx.page_height(), 100.0);
             assert_eq!(ctx.scroll_xy(), (0.0, 0.0));
-            assert!(ctx.take_scroll_clamped());
+            assert!(clamped(&mut ctx));
         }
     }
 
@@ -6734,7 +6826,8 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(page);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             ctx
         }
 
@@ -6757,8 +6850,8 @@ mod tests {
 
             plain.set_device_pixel_ratio(Some(2.5));
             emulated.set_device_pixel_ratio(None);
-            plain.rebuild_pipeline_cache_if_needed();
-            emulated.rebuild_pipeline_cache_if_needed();
+            plain.render_and_wait();
+            emulated.render_and_wait();
             assert_eq!(plain.page_height(), 20.0);
             assert_eq!(emulated.page_height(), 0.0);
         }
@@ -6770,7 +6863,7 @@ mod tests {
                 let mut ctx = context_on(PAGE, Some(3.0));
                 ctx.set_device_pixel_ratio(Some(bad));
                 assert_eq!(ctx.dpr_override, None, "{bad}");
-                ctx.rebuild_pipeline_cache_if_needed();
+                ctx.render_and_wait();
                 assert_eq!(ctx.page_height(), 0.0, "{bad}");
                 assert_ne!(ctx.media_environment().device_pixel_ratio, 3.0, "{bad}");
             }
@@ -6781,11 +6874,11 @@ mod tests {
         fn the_same_ratio_again_restyles_nothing() {
             let mut ctx = context_on(PAGE, None);
             ctx.set_device_pixel_ratio(Some(3.0));
-            assert_eq!(ctx.page().damage.level(), DamageLevel::Style);
-            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.peek(move |page| page.damage.level()), DamageLevel::Style);
+            ctx.render_and_wait();
             assert_eq!(ctx.page_height(), 50.0);
             ctx.set_device_pixel_ratio(Some(3.0));
-            assert_eq!(ctx.page().damage.level(), DamageLevel::None);
+            assert_eq!(ctx.peek(move |page| page.damage.level()), DamageLevel::None);
         }
 
         /// The `<img>` the hit test reports, which is the one layout fetched.
@@ -6847,7 +6940,7 @@ mod tests {
                 media_type: Some(MediaType::Print),
                 ..MediaOverrides::default()
             });
-            printed.rebuild_pipeline_cache_if_needed();
+            printed.render_and_wait();
             let _other = context_on(&picture, None);
             assert_eq!(
                 printed.hit_test(10.0, 10.0, Some(&base)).image_url.as_deref(),
@@ -6946,13 +7039,14 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(PAGE);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             (ctx, scales)
         }
 
         /// Device px wide of each tile in the first row.
         fn first_row_widths(ctx: &BrowsingContext<DefaultRenderConfig>) -> Vec<u32> {
-            let cache = ctx.page().pipeline_cache.as_ref().expect("rendered");
+            let cache = ctx.peek(|page| page.pipeline_cache.clone()).expect("rendered");
             let mut row: Vec<_> = cache.tiles.iter().filter(|t| t.page_y == 0.0).collect();
             row.sort_by(|a, b| a.page_x.total_cmp(&b.page_x));
             row.iter().map(|t| t.width).collect()
@@ -6980,29 +7074,38 @@ mod tests {
             assert_eq!(first_row_widths(&two), [512, 512]);
         }
 
-        /// A new scale makes every cached tile the wrong size: none is handed out again, and the
-        /// next pass draws at the new one. The page's ratio is overridden, so no restyle drops
-        /// them instead.
-        #[test]
-        fn a_new_scale_drops_the_tiles_drawn_at_the_old_one() {
-            let (mut ctx, scales) = context_at(1.5);
-            ctx.set_device_pixel_ratio(Some(2.5));
-            ctx.rebuild_pipeline_cache_if_needed();
-            ctx.set_scroll(0.0, 10.0);
-            ctx.set_display_scale(2.25);
-            assert!(ctx.take_scroll_handle().is_none());
-            assert!(ctx.tile_cache_handle().is_none());
-            scales.lock().clear();
-            ctx.rebuild_pipeline_cache_if_needed();
-            assert!(scales.lock().iter().all(|&s| s == 2.25), "{:?}", scales.lock());
-            assert_eq!(first_row_widths(&ctx), [576, 576]);
+        /// The scale the tiles handed out are composited at.
+        fn handed_out_at(handle: Option<ExternalHandle>) -> Option<f64> {
+            match handle {
+                Some(ExternalHandle::TileCache { scale, .. }) => Some(scale),
+                _ => None,
+            }
         }
 
-        /// A tab drawn at the default before its host sent a scale drops those tiles when the
-        /// first one comes. (Other tests set the default to 1 or 2 for a moment; 3 is neither.)
+        /// A new scale makes every cached tile the wrong size: until the next pass draws at the
+        /// new one they are handed out at the scale they were drawn at, never at the new one.
         /// The page's ratio is overridden, so no restyle drops them instead.
         #[test]
-        fn the_first_scale_drops_the_tiles_drawn_at_the_default() {
+        fn a_new_scale_keeps_the_old_tiles_at_their_scale_until_the_next_pass() {
+            let (mut ctx, scales) = context_at(1.5);
+            ctx.set_device_pixel_ratio(Some(2.5));
+            ctx.render_and_wait();
+            ctx.set_scroll(0.0, 10.0);
+            ctx.set_display_scale(2.25);
+            assert_eq!(handed_out_at(ctx.take_scroll_handle()), Some(1.5));
+            assert_eq!(handed_out_at(ctx.tile_cache_handle()), Some(1.5));
+            scales.lock().clear();
+            ctx.render_and_wait();
+            assert!(scales.lock().iter().all(|&s| s == 2.25), "{:?}", scales.lock());
+            assert_eq!(first_row_widths(&ctx), [576, 576]);
+            assert_eq!(handed_out_at(ctx.tile_cache_handle()), Some(2.25));
+        }
+
+        /// A tab drawn at the default before its host sent a scale hands those tiles out at the
+        /// default until the next pass draws at the first scale, never at that scale. (Other tests set the default to 1 or 2 for a moment; 3 is neither.)
+        /// The page's ratio is overridden, so no restyle drops them instead.
+        #[test]
+        fn the_first_scale_keeps_the_default_tiles_until_the_next_pass() {
             let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
             let scales = Arc::new(parking_lot::Mutex::new(Vec::new()));
             ctx.set_rasterizer(
@@ -7021,13 +7124,15 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(PAGE);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
-            assert!(ctx.tile_cache_handle().is_some());
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
+            let default = handed_out_at(ctx.tile_cache_handle()).expect("tiles at the default");
 
             ctx.set_display_scale(3.0);
-            assert!(ctx.tile_cache_handle().is_none());
-            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(handed_out_at(ctx.tile_cache_handle()), Some(default), "not at 3");
+            ctx.render_and_wait();
             assert_eq!(first_row_widths(&ctx), [768, 768]);
+            assert_eq!(handed_out_at(ctx.tile_cache_handle()), Some(3.0));
         }
 
         #[test]
@@ -7040,7 +7145,7 @@ mod tests {
             let (mut ctx, _) = context_at(1.0);
             assert_eq!(ctx.page_height(), 600.0);
             ctx.set_display_scale(3.0);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert_eq!(ctx.page_height(), 20.0 + 600.0);
         }
 
@@ -7056,11 +7161,11 @@ mod tests {
             };
             scales.lock().clear();
             assert!(
-                !ctx.update_zoom_tiles(&view(1.5), true),
+                !ctx.update_zoom_tiles_and_wait(&view(1.5), true),
                 "the page tiles are drawn at 1.5"
             );
             assert!(scales.lock().is_empty());
-            assert!(ctx.update_zoom_tiles(&view(2.25), true), "zoom tiles at 2.25");
+            assert!(ctx.update_zoom_tiles_and_wait(&view(2.25), true), "zoom tiles at 2.25");
             let drawn = scales.lock().clone();
             assert!(!drawn.is_empty() && drawn.iter().all(|s| *s == 2.25), "{drawn:?}");
         }
@@ -7117,10 +7222,11 @@ mod tests {
                 let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
                 doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
                 ctx.set_document(Arc::new(doc), None);
-                ctx.rebuild_pipeline_cache_if_needed();
+                ctx.move_page_to_test_thread();
+                ctx.render_and_wait();
                 xs.lock().clear();
                 let _ = ctx.update_hover(50.0, 50.0);
-                ctx.rebuild_pipeline_cache_if_needed();
+                ctx.render_and_wait();
                 let mut xs = xs.lock().clone();
                 xs.sort_by(f64::total_cmp);
                 xs.dedup();
@@ -7157,7 +7263,7 @@ mod tests {
             let (mut ctx, scales) = context_at(1.5);
             ctx.set_device_pixel_ratio(Some(3.0));
             scales.lock().clear();
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert_eq!(ctx.page_height(), 20.0 + 600.0);
             assert!(
                 scales.lock().iter().all(|&s| s == 1.5),
@@ -7193,7 +7299,8 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             ctx
         }
 
@@ -7229,7 +7336,7 @@ mod tests {
                 width: 800,
                 height: 300,
             });
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(
                 (ctx.page_height() - 1000.0).abs() < 1.0,
                 "after widening: expected ~1000, got {}",
@@ -7243,7 +7350,7 @@ mod tests {
                 width: 400,
                 height: 300,
             });
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(
                 (ctx.page_height() - 100.0).abs() < 1.0,
                 "after narrowing: expected ~100, got {}",
@@ -7304,7 +7411,8 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(page);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             ctx
         }
 
@@ -7319,8 +7427,8 @@ mod tests {
 
             plain.set_media_overrides(ALL);
             emulated.set_media_overrides(MediaOverrides::default());
-            plain.rebuild_pipeline_cache_if_needed();
-            emulated.rebuild_pipeline_cache_if_needed();
+            plain.render_and_wait();
+            emulated.render_and_wait();
             assert_eq!(plain.page_height(), 310.0);
             assert_eq!(emulated.page_height(), SCREEN);
         }
@@ -7385,7 +7493,7 @@ mod tests {
             let mut ctx = context(config, light);
             assert_eq!(ctx.page_height(), SCREEN);
             ctx.set_media_overrides(MediaOverrides::default());
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert_eq!(ctx.page_height(), SCREEN + 20.0 + 40.0);
         }
 
@@ -7402,15 +7510,18 @@ mod tests {
             forced_colors: None,
         };
 
-        /// The colour `light-dark()` gave `#t`, and whether this thread draws controls dark.
+        /// The colour `light-dark()` gave `#t`, and whether the document half's thread draws
+        /// controls dark.
         fn scheme(ctx: &BrowsingContext<DefaultRenderConfig>) -> (gosub_interface::style::Color, bool) {
-            let doc = ctx.page().document.as_ref().expect("a document");
-            let t = doc.node_by_named_id("t").expect("#t");
-            let adapter = ctx.page().document_adapter.as_ref().expect("an adapter after a pass");
-            (
-                adapter.computed_style(t).inherited.color,
-                gosub_render_pipeline::common::theme::is_dark(),
-            )
+            ctx.peek(|page| {
+                let doc = page.document.as_ref().expect("a document");
+                let t = doc.node_by_named_id("t").expect("#t");
+                let adapter = page.document_adapter.as_ref().expect("an adapter after a pass");
+                (
+                    adapter.computed_style(t).inherited.color,
+                    gosub_render_pipeline::common::theme::is_dark(),
+                )
+            })
         }
 
         /// Two tabs on one thread each style and draw in their own scheme: after a full pass,
@@ -7428,28 +7539,25 @@ mod tests {
 
             // A focus change is a repaint: no layout, the focused control restyled.
             let t = |ctx: &BrowsingContext<DefaultRenderConfig>| {
-                ctx.page()
-                    .document
-                    .as_ref()
-                    .and_then(|doc| doc.node_by_named_id("t"))
+                ctx.peek(|page| page.document.as_ref().and_then(|doc| doc.node_by_named_id("t")))
                     .expect("#t")
             };
             let id = t(&light);
             assert!(light.run_on_page(move |page| page.set_focus(Some(id), true)));
-            assert_eq!(light.page().damage.level(), DamageLevel::Paint);
-            light.rebuild_pipeline_cache_if_needed();
+            assert_eq!(light.peek(move |page| page.damage.level()), DamageLevel::Paint);
+            light.render_and_wait();
             assert_eq!(scheme(&light), (light_colour, false), "a repaint of the light tab");
             let id = t(&dark);
             assert!(dark.run_on_page(move |page| page.set_focus(Some(id), true)));
-            dark.rebuild_pipeline_cache_if_needed();
+            dark.render_and_wait();
             assert_eq!(scheme(&dark), (dark_colour, true), "a repaint of the dark tab");
 
             // Swapped on the laid-out pages.
             light.set_media_overrides(DARK);
             dark.set_media_overrides(MediaOverrides::default());
-            light.rebuild_pipeline_cache_if_needed();
+            light.render_and_wait();
             assert_eq!(scheme(&light), (dark_colour, true));
-            dark.rebuild_pipeline_cache_if_needed();
+            dark.render_and_wait();
             assert_eq!(scheme(&dark), (light_colour, false));
         }
 
@@ -7515,8 +7623,9 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(SCHEME_PAGE);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
             ctx.set_display_scale(1.0);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
             // Another tab draws light on this thread meanwhile.
             let _light = context_on(settings_store::default_config(), MediaOverrides::default(), SCHEME_PAGE);
@@ -7527,7 +7636,7 @@ mod tests {
                 size: (128.0, 128.0),
                 scale: 4.0,
             };
-            assert!(ctx.update_zoom_tiles(&zoomed, true), "tiles at the zoom");
+            assert!(ctx.update_zoom_tiles_and_wait(&zoomed, true), "tiles at the zoom");
             let drawn = dark.lock().clone();
             assert!(!drawn.is_empty() && drawn.iter().all(|d| *d), "{drawn:?}");
         }
@@ -7585,14 +7694,14 @@ mod tests {
                 contrast: Some(Contrast::Less),
                 ..MediaOverrides::default()
             });
-            assert_eq!(ctx.page().damage.level(), DamageLevel::Style);
-            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.peek(move |page| page.damage.level()), DamageLevel::Style);
+            ctx.render_and_wait();
             // The same overrides again are no change.
             ctx.set_media_overrides(MediaOverrides {
                 contrast: Some(Contrast::Less),
                 ..MediaOverrides::default()
             });
-            assert_eq!(ctx.page().damage.level(), DamageLevel::None);
+            assert_eq!(ctx.peek(move |page| page.damage.level()), DamageLevel::None);
         }
     }
 
@@ -7635,7 +7744,8 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(&html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             ctx
         }
 
@@ -7649,7 +7759,7 @@ mod tests {
             let fit = 360.0 / 980.0;
             assert!((ctx.raster_scale() - 3.0 * fit).abs() < 1e-9, "{}", ctx.raster_scale());
             assert_eq!(ctx.media_environment().device_pixel_ratio, 3.0);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             let Some(ExternalHandle::TileCache { scale, .. }) = ctx.tile_cache_handle() else {
                 panic!("a tile cache handle");
             };
@@ -7691,7 +7801,8 @@ mod tests {
             );
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             let first_width = |ctx: &BrowsingContext<DefaultRenderConfig>| {
                 let Some(ExternalHandle::TileCache { tiles, .. }) = ctx.tile_cache_handle() else {
                     panic!("a tile cache handle");
@@ -7707,8 +7818,10 @@ mod tests {
                 height: 1560,
                 ..PHONE
             });
+            // the layout viewport the document half answers with
+            ctx.wait_page();
             assert_eq!(ctx.viewport().width, 980);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             let after = first_width(&ctx);
             // 256 CSS px at 3 * 360/980, then at 6 * 360/980.
             assert_eq!((before, after), (Some(282), Some(564)));
@@ -7765,7 +7878,7 @@ mod tests {
                 width: 780,
                 height: 360,
             });
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert_eq!((ctx.viewport().width, ctx.viewport().height), (980, 452));
             assert!((ctx.page_scale().scale - 780.0 / 980.0).abs() < 1e-9);
             // The screen is 780 wide now, so the `device-width` rule no longer holds.
@@ -7792,7 +7905,7 @@ mod tests {
                 width: 720,
                 height: 1560,
             });
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert_eq!((ctx.viewport().width, ctx.viewport().height), (980, 2123));
             assert!(
                 (ctx.page_height() - 10.0).abs() < 1.0,
@@ -7825,9 +7938,10 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             assert!(
-                ctx.page().damage.is_none(),
+                ctx.peek(move |page| page.damage.is_none()),
                 "the initial build should consume its damage"
             );
             ctx
@@ -7853,7 +7967,7 @@ mod tests {
             let mut ctx = built_context(PLAIN);
             resize(&mut ctx, 900);
             assert_eq!(
-                ctx.page().damage.level(),
+                ctx.peek(move |page| page.damage.level()),
                 DamageLevel::Geometry,
                 "no @media condition flipped and no sheet reads the viewport, so neither the \
                  styles nor the layout tree need rebuilding - only the geometry"
@@ -7873,15 +7987,19 @@ mod tests {
             // 800 -> 820 stays on the same side of the 850px breakpoint.
             resize(&mut ctx, 820);
             assert_eq!(
-                ctx.page().damage.level(),
+                ctx.peek(move |page| page.damage.level()),
                 DamageLevel::Geometry,
                 "same side of the breakpoint: styles and the layout tree both still hold"
             );
 
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             // 820 -> 900 crosses it.
             resize(&mut ctx, 900);
-            assert_eq!(ctx.page().damage.level(), DamageLevel::Style, "the breakpoint flipped");
+            assert_eq!(
+                ctx.peek(move |page| page.damage.level()),
+                DamageLevel::Style,
+                "the breakpoint flipped"
+            );
         }
 
         /// A sheet using `vw`/`vh` resolves those at style-computation time, so every resize
@@ -7894,7 +8012,7 @@ mod tests {
             let mut ctx = built_context(html);
             resize(&mut ctx, 900);
             assert_eq!(
-                ctx.page().damage.level(),
+                ctx.peek(move |page| page.damage.level()),
                 DamageLevel::Style,
                 "viewport units make any resize a restyle"
             );
@@ -7913,7 +8031,7 @@ mod tests {
             resize(&mut ctx, 900); // crosses the breakpoint -> Style
             resize(&mut ctx, 810); // back over it; on its own this would be Layout
             assert_eq!(
-                ctx.page().damage.level(),
+                ctx.peek(move |page| page.damage.level()),
                 DamageLevel::Style,
                 "the restyle the first resize needed must not be lost"
             );
@@ -7936,26 +8054,26 @@ mod tests {
             assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let first = ctx.focused_node().expect("a focusable link");
             assert_eq!(
-                ctx.page().damage.level(),
+                ctx.peek(move |page| page.damage.level()),
                 DamageLevel::Paint,
                 "focus must not escalate to a rebuild"
             );
             assert_eq!(
-                ctx.page().damage.nodes(),
+                ctx.peek(|page| page.damage.nodes().to_vec()),
                 &[first],
                 "only the newly focused element is stale"
             );
             assert!(
-                ctx.page().damage.bounding_rect().is_some(),
+                ctx.peek(move |page| page.damage.bounding_rect()).is_some(),
                 "the focused element's box should bound the repaint"
             );
 
             // Moving on records both the element losing focus and the one gaining it.
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let second = ctx.focused_node().expect("a second focusable link");
-            assert_eq!(ctx.page().damage.level(), DamageLevel::Paint);
-            assert_eq!(ctx.page().damage.nodes(), &[first, second]);
+            assert_eq!(ctx.peek(move |page| page.damage.level()), DamageLevel::Paint);
+            assert_eq!(ctx.peek(|page| page.damage.nodes().to_vec()), &[first, second]);
         }
 
         /// An image finishing its decode can move boxes but cannot change what any selector
@@ -7963,11 +8081,11 @@ mod tests {
         #[test]
         fn decoded_media_needs_layout_but_not_restyle() {
             let mut ctx = built_context(PLAIN);
-            ctx.page_mut().damage.escalate(DamageLevel::Layout);
+            ctx.run_on_page(move |page| page.damage.escalate(DamageLevel::Layout));
             // The tree must be rebuilt (the new intrinsic size is baked into it) but the
             // computed styles behind it are untouched.
-            assert!(ctx.page().damage.level().needs_layout_tree());
-            assert!(!ctx.page().damage.level().needs_restyle());
+            assert!(ctx.peek(move |page| page.damage.level()).needs_layout_tree());
+            assert!(!ctx.peek(move |page| page.damage.level()).needs_restyle());
         }
 
         /// The point of the whole exercise: a focus change must rasterize far fewer tiles than
@@ -8003,7 +8121,7 @@ mod tests {
 
             /// Tile identity: position plus layer, the key the repaint path carries tiles by.
             fn tile_keys(ctx: &BrowsingContext<DefaultRenderConfig>) -> Vec<(u64, u64, u64)> {
-                let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
+                let Some(cache) = ctx.peek(|page| page.pipeline_cache.clone()) else {
                     unreachable!("a build must leave a pipeline cache");
                 };
                 let mut keys: Vec<(u64, u64, u64)> = cache
@@ -8043,16 +8161,17 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
 
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             let full_rebuild_calls = calls.swap(0, Ordering::Relaxed);
             let full_keys = tile_keys(&ctx);
             assert!(full_rebuild_calls > 4, "the page should span several tiles");
 
             // Focus the first link and repaint.
             assert!(ctx.run_on_page(|page| page.focus_step(false)));
-            assert_eq!(ctx.page().damage.level(), DamageLevel::Paint);
-            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.peek(move |page| page.damage.level()), DamageLevel::Paint);
+            ctx.render_and_wait();
             let repaint_calls = calls.swap(0, Ordering::Relaxed);
 
             // Measured 2 of 8 here. The bound is deliberately loose - what it has to catch is
@@ -8109,7 +8228,8 @@ mod tests {
             );
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
 
             ctx.config_store
                 .set("renderer.tile.size", gosub_config::settings::Setting::UInt(512))
@@ -8175,13 +8295,14 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
             ctx.set_display_scale(1.0);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             scales.lock().clear();
 
             let unzoomed = CompositeView::unzoomed((512, 1024), (0.0, 0.0), 1.0);
             assert!(
-                !ctx.update_zoom_tiles(&unzoomed, true),
+                !ctx.update_zoom_tiles_and_wait(&unzoomed, true),
                 "unzoomed, the page's own tiles are sharp"
             );
             let base = ctx.placed_gpu_tiles(&unzoomed);
@@ -8195,12 +8316,12 @@ mod tests {
                 scale: 4.0,
             };
             assert!(
-                !ctx.update_zoom_tiles(&zoomed, false),
+                !ctx.update_zoom_tiles_and_wait(&zoomed, false),
                 "nothing is rasterized mid-pinch"
             );
             assert!(scales.lock().is_empty());
 
-            assert!(ctx.update_zoom_tiles(&zoomed, true));
+            assert!(ctx.update_zoom_tiles_and_wait(&zoomed, true));
             assert!(!scales.lock().is_empty() && scales.lock().iter().all(|&s| s == 4.0));
             let sharp = ctx.placed_gpu_tiles(&zoomed);
             assert!(
@@ -8209,9 +8330,12 @@ mod tests {
             );
             assert_covered(&sharp, &zoomed);
 
-            // Holding still costs nothing more.
+            // At a scale that holds the document half on its thread fills around the view too,
+            // once, so the tab half can pan before the answer comes. Then holding still costs
+            // nothing more.
+            ctx.update_zoom_tiles_and_wait(&zoomed, true);
             scales.lock().clear();
-            assert!(!ctx.update_zoom_tiles(&zoomed, true));
+            assert!(!ctx.update_zoom_tiles_and_wait(&zoomed, true));
             assert!(scales.lock().is_empty());
 
             // A pan fills in what comes into view.
@@ -8219,7 +8343,7 @@ mod tests {
                 origin: (100.0, 600.0),
                 ..zoomed
             };
-            assert!(ctx.update_zoom_tiles(&panned, true));
+            assert!(ctx.update_zoom_tiles_and_wait(&panned, true));
             assert!(!scales.lock().is_empty());
             let sharp = ctx.placed_gpu_tiles(&panned);
             assert!(sharp.iter().all(|t| t.width == 128.0));
@@ -8227,12 +8351,10 @@ mod tests {
 
             // A repaint somewhere else on the page leaves them be.
             scales.lock().clear();
-            ctx.page_mut().damage.escalate(DamageLevel::Paint);
-            ctx.page_mut()
-                .damage
-                .add_rect(PipelineRect::new(0.0, 2500.0, 512.0, 100.0));
-            ctx.rebuild_pipeline_cache_if_needed();
-            assert!(!ctx.update_zoom_tiles(&panned, true));
+            ctx.run_on_page(move |page| page.damage.escalate(DamageLevel::Paint));
+            ctx.run_on_page(move |page| page.damage.add_rect(PipelineRect::new(0.0, 2500.0, 512.0, 100.0)));
+            ctx.render_and_wait();
+            assert!(!ctx.update_zoom_tiles_and_wait(&panned, true));
             assert!(
                 !scales.lock().contains(&4.0),
                 "only the page's own tiles were painted again"
@@ -8241,22 +8363,20 @@ mod tests {
             // The next pinch shows those tiles, stretched, until it holds.
             scales.lock().clear();
             let further = CompositeView { scale: 6.0, ..panned };
-            assert!(!ctx.update_zoom_tiles(&further, false));
+            assert!(!ctx.update_zoom_tiles_and_wait(&further, false));
             assert!(scales.lock().is_empty());
             assert!(ctx.placed_gpu_tiles(&further).iter().all(|t| t.width == 128.0));
 
             // A repaint under them, mid-pinch: they show what was there, so the page's own tiles
             // take over until the zoom holds again.
-            ctx.page_mut().damage.escalate(DamageLevel::Paint);
-            ctx.page_mut()
-                .damage
-                .add_rect(PipelineRect::new(0.0, 0.0, 1024.0, 4000.0));
-            ctx.rebuild_pipeline_cache_if_needed();
-            assert!(!ctx.update_zoom_tiles(&further, false));
+            ctx.run_on_page(move |page| page.damage.escalate(DamageLevel::Paint));
+            ctx.run_on_page(move |page| page.damage.add_rect(PipelineRect::new(0.0, 0.0, 1024.0, 4000.0)));
+            ctx.render_and_wait();
+            assert!(!ctx.update_zoom_tiles_and_wait(&further, false));
             let soft = ctx.placed_gpu_tiles(&further);
             assert!(soft.iter().all(|t| t.width != 128.0));
             assert_covered(&soft, &further);
-            assert!(ctx.update_zoom_tiles(&further, true));
+            assert!(ctx.update_zoom_tiles_and_wait(&further, true));
             let sharp = ctx.placed_gpu_tiles(&further);
             assert!(sharp.iter().all(|t| (t.width - 512.0 / 6.0).abs() < 1e-3));
             assert_covered(&sharp, &further);
@@ -8316,8 +8436,9 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
             ctx.set_display_scale(1.0);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
             let zoomed = CompositeView {
                 scroll: (0.0, 0.0),
@@ -8325,7 +8446,7 @@ mod tests {
                 size: (128.0, 256.0),
                 scale: 4.0,
             };
-            ctx.update_zoom_tiles(&zoomed, true);
+            ctx.update_zoom_tiles_and_wait(&zoomed, true);
             let soft = ctx.placed_gpu_tiles(&zoomed);
             assert!(
                 soft.iter().all(|t| t.width != 128.0),
@@ -8334,7 +8455,10 @@ mod tests {
             assert_covered(&soft, &zoomed);
 
             zoom_works.store(true, Ordering::Relaxed);
-            assert!(ctx.update_zoom_tiles(&zoomed, true), "the failed tiles are tried again");
+            assert!(
+                ctx.update_zoom_tiles_and_wait(&zoomed, true),
+                "the failed tiles are tried again"
+            );
             let sharp = ctx.placed_gpu_tiles(&zoomed);
             assert!(!sharp.is_empty() && sharp.iter().all(|t| t.width == 128.0));
             assert_covered(&sharp, &zoomed);
@@ -8396,10 +8520,11 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
             ctx.set_display_scale(1.0);
             // The window is 110..710, so the grid ends at 768, above the red box.
             ctx.set_scroll(0.0, 310.0);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
             // At 1.05 a zoom tile is 512 / 1.05 = 487.6 px: the one over 490 reaches to 975, and
             // stays on screen when the page scrolls to 600. So does the fixed header's.
@@ -8410,7 +8535,7 @@ mod tests {
                 size: (100.0, 20.0),
                 scale: 1.05,
             };
-            assert!(ctx.update_zoom_tiles(&view(310.0), true));
+            assert!(ctx.update_zoom_tiles_and_wait(&view(310.0), true));
             let Some(&(_, before)) = zoomed.lock().iter().find(|(y, _)| *y == top) else {
                 unreachable!("the zoom tile on screen is rasterized");
             };
@@ -8418,13 +8543,18 @@ mod tests {
                 zoomed.lock().iter().any(|(y, _)| *y == 0.0),
                 "the fixed header has a zoom tile"
             );
+            // and the fill around the view that a scale that holds gets on the thread
+            ctx.update_zoom_tiles_and_wait(&view(310.0), true);
 
             // The window moves to 400..1000, over the red box.
             zoomed.lock().clear();
             ctx.set_scroll(0.0, 600.0);
-            assert!(ctx.page().raster_dirty, "scrolling past the slack must raster");
-            ctx.rebuild_pipeline_cache_if_needed();
-            assert!(ctx.update_zoom_tiles(&view(600.0), true));
+            assert!(
+                ctx.peek(move |page| page.raster_dirty),
+                "scrolling past the slack must raster"
+            );
+            ctx.render_and_wait();
+            assert!(ctx.update_zoom_tiles_and_wait(&view(600.0), true));
             let Some(&(_, after)) = zoomed.lock().iter().find(|(y, _)| *y == top) else {
                 unreachable!("the zoom tile that reached past the old window is painted again");
             };
@@ -8467,7 +8597,8 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>("<p>next</p>");
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
 
             assert!(
                 ctx.scene_epoch() > presented,
@@ -8489,6 +8620,7 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(r#"<div style="height: 4000px"></div>"#);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
 
             assert_eq!((ctx.viewport().width, ctx.viewport().height), (640, 480));
             assert_eq!(ctx.scroll_xy(), (0.0, 120.0));
@@ -8504,6 +8636,7 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>("<p>next</p>");
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
 
             assert_eq!(ctx.pointer(), Some((10.0, 10.0)));
         }
@@ -8519,21 +8652,23 @@ mod tests {
         fn resize_reuses_the_layout_tree() {
             let mut ctx = built_context(PLAIN);
             let before = ctx
-                .page()
-                .retained_layout
-                .as_ref()
-                .map(|r| Arc::as_ptr(&r.layout_tree))
+                .peek(|page| {
+                    page.retained_layout
+                        .as_ref()
+                        .map(|r| Arc::as_ptr(&r.layout_tree) as usize)
+                })
                 .expect("the first build retains a layout tree");
 
             resize(&mut ctx, 900);
-            assert_eq!(ctx.page().damage.level(), DamageLevel::Geometry);
-            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.peek(move |page| page.damage.level()), DamageLevel::Geometry);
+            ctx.render_and_wait();
 
             let after = ctx
-                .page()
-                .retained_layout
-                .as_ref()
-                .map(|r| Arc::as_ptr(&r.layout_tree))
+                .peek(|page| {
+                    page.retained_layout
+                        .as_ref()
+                        .map(|r| Arc::as_ptr(&r.layout_tree) as usize)
+                })
                 .expect("still retained after the resize");
             assert_eq!(
                 before, after,
@@ -8541,7 +8676,7 @@ mod tests {
             );
 
             // And the geometry really was recomputed against the new width.
-            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.peek(|page| page.pipeline_cache.clone()) else {
                 unreachable!("a resize must leave a pipeline cache");
             };
             assert!(cache.page_height > 0.0);
@@ -8554,20 +8689,22 @@ mod tests {
         fn stronger_damage_rebuilds_the_layout_tree() {
             let mut ctx = built_context(PLAIN);
             let before = ctx
-                .page()
-                .retained_layout
-                .as_ref()
-                .map(|r| Arc::as_ptr(&r.layout_tree))
+                .peek(|page| {
+                    page.retained_layout
+                        .as_ref()
+                        .map(|r| Arc::as_ptr(&r.layout_tree) as usize)
+                })
                 .expect("the first build retains a layout tree");
 
-            ctx.page_mut().damage.escalate(DamageLevel::Layout);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.run_on_page(move |page| page.damage.escalate(DamageLevel::Layout));
+            ctx.render_and_wait();
 
             let after = ctx
-                .page()
-                .retained_layout
-                .as_ref()
-                .map(|r| Arc::as_ptr(&r.layout_tree))
+                .peek(|page| {
+                    page.retained_layout
+                        .as_ref()
+                        .map(|r| Arc::as_ptr(&r.layout_tree) as usize)
+                })
                 .expect("a new tree is retained");
             assert_ne!(
                 before, after,
@@ -8582,20 +8719,21 @@ mod tests {
         fn navigation_rebuilds_and_drops_the_style_cache() {
             let mut ctx = built_context(PLAIN);
             assert!(
-                ctx.page().document_adapter.is_some(),
+                ctx.peek(move |page| page.document_adapter.is_some()),
                 "the first build creates an adapter"
             );
 
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(PLAIN);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
 
-            assert_eq!(ctx.page().damage.level(), DamageLevel::Rebuild);
+            assert_eq!(ctx.peek(move |page| page.damage.level()), DamageLevel::Rebuild);
             assert!(
-                ctx.page().document_adapter.is_none(),
+                ctx.peek(move |page| page.document_adapter.is_none()),
                 "the previous adapter must not be reused"
             );
-            assert!(ctx.page().style_fingerprint.is_none());
+            assert!(ctx.peek(move |page| page.style_fingerprint.is_none()));
         }
     }
 
@@ -8679,10 +8817,11 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(&html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
 
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
-            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.peek(|page| page.pipeline_cache.clone()) else {
                 unreachable!("pipeline cache must exist after rebuild");
             };
             let Some(layer_list) = cache.layer_list.as_ref() else {
@@ -8721,6 +8860,14 @@ mod tests {
         }
 
         fn page_context(budget_mb: usize, html: &str) -> (BrowsingContext<DefaultRenderConfig>, Arc<AtomicUsize>) {
+            let (mut ctx, calls) = page_context_here(budget_mb, html);
+            ctx.move_page_to_test_thread();
+            (ctx, calls)
+        }
+
+        /// [`page_context`] with the document half left on the tab, as a commit without a
+        /// thread of its own leaves it.
+        fn page_context_here(budget_mb: usize, html: &str) -> (BrowsingContext<DefaultRenderConfig>, Arc<AtomicUsize>) {
             let config = settings_store::default_config();
             assert!(config
                 .set(
@@ -8755,10 +8902,10 @@ mod tests {
         fn first_render_rasterizes_only_the_window_of_a_tall_page() {
             let (mut ctx, raster_calls) = tall_page_context(128);
 
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
             let calls = raster_calls.swap(0, Ordering::Relaxed);
-            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.peek(|page| page.pipeline_cache.clone()) else {
                 unreachable!("pipeline cache must exist after rebuild");
             };
             assert!(cache.page_height >= 10_000.0, "page must lay out tall");
@@ -8768,9 +8915,9 @@ mod tests {
                 (1..=12).contains(&calls),
                 "first paint rastered {calls} tiles, expected only the window"
             );
-            assert!(has_tile_near(cache, 0.0, 0.5), "the viewport itself must be baked");
+            assert!(has_tile_near(&cache, 0.0, 0.5), "the viewport itself must be baked");
             assert!(
-                !has_tile_near(cache, 5000.0, 256.0),
+                !has_tile_near(&cache, 5000.0, 256.0),
                 "content far below the viewport must stay deferred"
             );
             assert_eq!(cache.cached_tiles.len(), cache.tiles.len());
@@ -8793,19 +8940,25 @@ mod tests {
         #[test]
         fn scrolling_extends_the_window_without_relaying_out() {
             let (mut ctx, raster_calls) = tall_page_context(128);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             let first_pass = raster_calls.swap(0, Ordering::Relaxed);
             let page_height = ctx.page_height();
 
             // Inside the slack: composite-only.
             ctx.set_scroll(0.0, 50.0);
-            assert!(!ctx.page().raster_dirty, "small scroll must not schedule rasterization");
+            assert!(
+                !ctx.peek(move |page| page.raster_dirty),
+                "small scroll must not schedule rasterization"
+            );
 
             // Past it: an extension, not a full re-render.
             ctx.set_scroll(0.0, 5000.0);
-            assert!(ctx.page().raster_dirty, "scrolling to unbaked content must raster");
             assert!(
-                !ctx.page().damage.level().needs_geometry(),
+                ctx.peek(move |page| page.raster_dirty),
+                "scrolling to unbaked content must raster"
+            );
+            assert!(
+                !ctx.peek(move |page| page.damage.level()).needs_geometry(),
                 "extending the raster window must not force a re-layout"
             );
             assert!(
@@ -8813,19 +8966,22 @@ mod tests {
                 "the composite-only path must not serve a frame with unbaked tiles"
             );
 
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
             let extend_pass = raster_calls.swap(0, Ordering::Relaxed);
-            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.peek(|page| page.pipeline_cache.clone()) else {
                 unreachable!("pipeline cache must exist after extend");
             };
-            assert!(has_tile_near(cache, 5000.0, 256.0), "the new viewport must be baked");
+            assert!(has_tile_near(&cache, 5000.0, 256.0), "the new viewport must be baked");
             assert!(
                 extend_pass <= first_pass * 3,
                 "extending rastered {extend_pass} tiles, expected a window"
             );
             assert_eq!(ctx.page_height(), page_height, "extending must reuse the cached layout");
-            assert!(!ctx.page().raster_dirty, "the extension must satisfy the scroll");
+            assert!(
+                !ctx.peek(move |page| page.raster_dirty),
+                "the extension must satisfy the scroll"
+            );
         }
 
         /// A scroll inside the window is composited from the frame the document half handed
@@ -8833,10 +8989,10 @@ mod tests {
         #[test]
         fn a_scroll_is_composited_from_the_frame() {
             let (mut ctx, _) = tall_page_context(128);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             let page_height = ctx.page_height();
             assert!(page_height > 0.0);
-            ctx.page_mut().pipeline_cache = None;
+            ctx.run_on_page(move |page| page.pipeline_cache = None);
 
             ctx.set_scroll(0.0, 50.0);
             let Some(ExternalHandle::TileCache {
@@ -8863,7 +9019,7 @@ mod tests {
         fn the_render_list_is_composited_from_the_frame() {
             let (mut ctx, _) = tall_page_context(128);
             ctx.rebuild_render_list_if_needed();
-            ctx.page_mut().pipeline_cache = None;
+            ctx.run_on_page(move |page| page.pipeline_cache = None);
 
             ctx.set_scroll(0.0, 50.0);
             ctx.rebuild_render_list_if_needed();
@@ -8885,31 +9041,36 @@ mod tests {
         #[test]
         fn the_gpu_scene_is_the_frames() {
             let (mut ctx, _) = tall_page_context(128);
-            ctx.rebuild_scene_cache_if_needed();
+            ctx.render_scene_and_wait();
             let epoch = ctx.scene_epoch();
-            ctx.page_mut().scene_cache = None;
+            ctx.run_on_page(move |page| page.scene_cache = None);
 
             assert!(RenderContext::paint_scene(&ctx).is_some_and(|scene| scene.is::<PaintScene>()));
-            ctx.rebuild_scene_cache_if_needed();
+            ctx.render_scene_and_wait();
             assert_eq!(ctx.scene_epoch(), epoch, "nothing changed");
             ctx.set_scroll(0.0, 1.0);
-            ctx.rebuild_scene_cache_if_needed();
+            ctx.render_scene_and_wait();
             assert_ne!(ctx.scene_epoch(), epoch, "a scroll is a new scene");
             assert!(RenderContext::paint_scene(&ctx).is_some());
         }
 
-        /// A DPR change drops the frame before the scroll path could hand its tiles out at the
-        /// new ratio, as a new screen size does before the page is laid out for it.
+        /// A DPR change drops the frame of a document half on the tab before the scroll path
+        /// could hand its tiles out at the new ratio, as a new screen size does before the page
+        /// is laid out for it. On its thread the frame stays until the next lands
+        /// (`thread_mode::a_dpr_change_on_the_thread_keeps_the_frame_until_the_next_one_lands`).
         #[test]
         fn a_dpr_or_screen_change_drops_the_frame() {
-            let (mut ctx, _) = tall_page_context(128);
+            let (mut ctx, _) = page_context_here(
+                128,
+                r#"<html><body style="margin:0"><div style="height:10000px;background:#ddd"></div></body></html>"#,
+            );
             ctx.set_display_scale(1.0);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             ctx.set_scroll(0.0, 50.0);
             ctx.set_display_scale(2.0);
             assert!(ctx.take_scroll_handle().is_none(), "tiles of the old ratio handed out");
             assert_eq!(ctx.page_height(), 0.0);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(ctx.tile_cache_handle().is_some());
 
             let screen = *ctx.viewport();
@@ -8926,6 +9087,7 @@ mod tests {
         #[test]
         fn a_new_document_starts_without_a_frame() {
             let (mut ctx, _) = tall_page_context(128);
+            ctx.render_and_wait();
             ctx.rebuild_render_list_if_needed();
             assert!(ctx.tile_stats().0 > 0);
             let blits = |ctx: &BrowsingContext<DefaultRenderConfig>| {
@@ -8940,6 +9102,7 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>("<p>short</p>");
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
             assert_eq!(ctx.page_height(), 0.0);
             assert_eq!(ctx.page_width(), 0.0);
             assert_eq!(ctx.tile_stats(), (0, 0));
@@ -8951,10 +9114,10 @@ mod tests {
         #[test]
         fn a_scroll_after_an_extension_is_composited_from_the_frame() {
             let (mut ctx, _) = tall_page_context(128);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             ctx.set_scroll(0.0, 5000.0);
             assert!(ctx.take_scroll_handle().is_none());
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
             ctx.set_scroll(0.0, 5050.0);
             assert!(
@@ -8971,15 +9134,13 @@ mod tests {
                 128,
                 r#"<html><body style="margin:0"><div style="width:20000px;height:256px;background:#ddd"></div></body></html>"#,
             );
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             let first_pass = raster_calls.swap(0, Ordering::Relaxed);
             assert!(ctx.page_width() >= 20_000.0, "page must lay out wide");
             // Three viewports of 512 px are 6 tile columns; the whole row would be ~80.
             assert!((1..=8).contains(&first_pass), "first paint rastered {first_pass} tiles");
             let has_column = |ctx: &BrowsingContext<DefaultRenderConfig>, x: f64| {
-                ctx.page()
-                    .pipeline_cache
-                    .as_ref()
+                ctx.peek(|page| page.pipeline_cache.clone())
                     .is_some_and(|c| c.tiles.iter().any(|t| (t.page_x - x).abs() <= 256.0))
             };
             assert!(
@@ -8988,32 +9149,38 @@ mod tests {
             );
 
             ctx.set_scroll(100.0, 0.0);
-            assert!(!ctx.page().raster_dirty, "small scroll must not schedule rasterization");
+            assert!(
+                !ctx.peek(move |page| page.raster_dirty),
+                "small scroll must not schedule rasterization"
+            );
 
             ctx.set_scroll(10_000.0, 0.0);
             assert!(
-                ctx.page().raster_dirty,
+                ctx.peek(move |page| page.raster_dirty),
                 "scrolling sideways to unbaked content must raster"
             );
             assert!(
-                !ctx.page().damage.level().needs_geometry(),
+                !ctx.peek(move |page| page.damage.level()).needs_geometry(),
                 "extending must not re-lay out"
             );
 
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             let extend_pass = raster_calls.swap(0, Ordering::Relaxed);
             assert!(has_column(&ctx, 10_000.0), "the new viewport must be baked");
             assert!(
                 extend_pass <= 8,
                 "extending rastered {extend_pass} tiles, expected a window"
             );
-            assert!(!ctx.page().raster_dirty, "the extension must satisfy the scroll");
+            assert!(
+                !ctx.peek(move |page| page.raster_dirty),
+                "the extension must satisfy the scroll"
+            );
         }
 
         /// Every tile by layer and page position, with its id: a tile rebuilt in place gets a
         /// new id from the running counter, so this shows both a moved and a rebuilt grid.
         fn grid(ctx: &BrowsingContext<DefaultRenderConfig>) -> std::collections::BTreeMap<(u64, u64, u64), String> {
-            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.peek(|page| page.pipeline_cache.clone()) else {
                 unreachable!("pipeline cache must exist");
             };
             let Some(tile_list) = cache.tile_list.as_ref() else {
@@ -9037,14 +9204,17 @@ mod tests {
         #[test]
         fn extending_the_window_moves_the_tile_grid() {
             let (mut ctx, _calls) = tall_page_context(128);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             let before = grid(&ctx);
             assert!(!before.is_empty(), "a 10 000 px page must produce tiles");
 
             // Past the slack, but still overlapping the first window.
             ctx.set_scroll(0.0, VP_H as f64 * 1.5);
-            assert!(ctx.page().raster_dirty, "scrolling past the slack must raster");
-            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(
+                ctx.peek(move |page| page.raster_dirty),
+                "scrolling past the slack must raster"
+            );
+            ctx.render_and_wait();
             let after = grid(&ctx);
 
             let kept: Vec<_> = after.iter().filter(|(pos, _)| before.contains_key(*pos)).collect();
@@ -9057,12 +9227,12 @@ mod tests {
             // However far the page is scrolled, the grid stays a window's worth of tiles, and only
             // what the last pass painted holds paint commands: after the jump, one new row a step.
             ctx.set_scroll(0.0, 5000.0);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             let mut y = 5000.0 + VP_H as f64;
             while y < 10_000.0 {
                 ctx.set_scroll(0.0, y);
-                ctx.rebuild_pipeline_cache_if_needed();
-                let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
+                ctx.render_and_wait();
+                let Some(cache) = ctx.peek(|page| page.pipeline_cache.clone()) else {
                     unreachable!("pipeline cache must exist while scrolling");
                 };
                 let Some(tile_list) = cache.tile_list.as_ref() else {
@@ -9086,7 +9256,7 @@ mod tests {
                 );
                 // Against the window last rastered: near the end of the page a step can stay
                 // inside it and run no pass.
-                let Some((lo, hi)) = ctx.page().tile_budget.rastered_band() else {
+                let Some((lo, hi)) = ctx.peek(move |page| page.tile_budget.rastered_band()) else {
                     unreachable!("a pass notes the window it rastered");
                 };
                 assert!(
@@ -9105,36 +9275,36 @@ mod tests {
         #[test]
         fn scrolling_back_reuses_what_was_baked_outside_the_grid() {
             let (mut ctx, raster_calls) = tall_page_context(128);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(raster_calls.swap(0, Ordering::Relaxed) > 0);
 
             ctx.set_scroll(0.0, 5000.0);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             assert!(
                 raster_calls.swap(0, Ordering::Relaxed) > 0,
                 "the new window must be rastered"
             );
-            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.peek(|page| page.pipeline_cache.clone()) else {
                 unreachable!("pipeline cache must exist after extend");
             };
             assert!(
-                has_tile_near(cache, 0.0, 0.5),
+                has_tile_near(&cache, 0.0, 0.5),
                 "the top of the page must still be baked"
             );
 
             ctx.set_scroll(0.0, 0.0);
-            if ctx.page().raster_dirty {
-                ctx.rebuild_pipeline_cache_if_needed();
+            if ctx.peek(move |page| page.raster_dirty) {
+                ctx.render_and_wait();
             }
             assert_eq!(
                 raster_calls.swap(0, Ordering::Relaxed),
                 0,
                 "scrolling back to baked rows must not raster them again"
             );
-            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.peek(|page| page.pipeline_cache.clone()) else {
                 unreachable!("pipeline cache must exist");
             };
-            assert!(has_tile_near(cache, 0.0, 0.5), "the viewport must be baked");
+            assert!(has_tile_near(&cache, 0.0, 0.5), "the viewport must be baked");
         }
 
         /// Paints every tile at twice its size, as a rasterizer does at a device pixel ratio of 2.
@@ -9161,24 +9331,20 @@ mod tests {
             let (mut ctx, _calls) = tall_page_context(128);
             ctx.set_rasterizer(Box::new(DoubleDensityRasterizer), RasterStrategy::ParallelCached);
             ctx.set_display_scale(2.0);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
             ctx.set_scroll(0.0, 5000.0);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
             let baked_at = |ctx: &BrowsingContext<DefaultRenderConfig>, x: f64, y: f64| {
-                ctx.page()
-                    .pipeline_cache
-                    .as_ref()
+                ctx.peek(|page| page.pipeline_cache.clone())
                     .is_some_and(|c| c.tiles.iter().any(|t| t.page_x == x && t.page_y == y))
             };
             assert!(baked_at(&ctx, 0.0, 0.0) && baked_at(&ctx, 256.0, 256.0));
 
             // Inside the tile at (256, 256) alone, far outside the grid around the viewport.
-            ctx.page_mut().damage.escalate(DamageLevel::Paint);
-            ctx.page_mut()
-                .damage
-                .add_rect(PipelineRect::new(300.0, 300.0, 10.0, 10.0));
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.run_on_page(move |page| page.damage.escalate(DamageLevel::Paint));
+            ctx.run_on_page(move |page| page.damage.add_rect(PipelineRect::new(300.0, 300.0, 10.0, 10.0)));
+            ctx.render_and_wait();
 
             assert!(!baked_at(&ctx, 256.0, 256.0), "the damaged tile is stale and must go");
             for (x, y) in [(0.0, 0.0), (256.0, 0.0), (0.0, 256.0)] {
@@ -9192,23 +9358,26 @@ mod tests {
             const BUDGET_BYTES: usize = BUDGET_MB * 1024 * 1024;
 
             let (mut ctx, _calls) = tall_page_context(BUDGET_MB);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
             // Doom-scroll the whole page in viewport-sized steps.
             let mut y = 0.0;
             while y < 10_000.0 {
                 ctx.set_scroll(0.0, y);
-                ctx.rebuild_pipeline_cache_if_needed();
+                ctx.render_and_wait();
 
-                let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
+                let Some(cache) = ctx.peek(|page| page.pipeline_cache.clone()) else {
                     unreachable!("pipeline cache must exist while scrolling");
                 };
                 assert!(
-                    resident_bytes(cache) <= BUDGET_BYTES,
+                    resident_bytes(&cache) <= BUDGET_BYTES,
                     "cache must stay within budget at scroll {y}: {} > {BUDGET_BYTES}",
-                    resident_bytes(cache)
+                    resident_bytes(&cache)
                 );
-                assert!(has_tile_near(cache, y, VP_H as f64), "viewport not baked at scroll {y}");
+                assert!(
+                    has_tile_near(&cache, y, VP_H as f64),
+                    "viewport not baked at scroll {y}"
+                );
                 y += VP_H as f64;
             }
         }
@@ -9241,10 +9410,11 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
 
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
-            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.peek(|page| page.pipeline_cache.clone()) else {
                 unreachable!("pipeline cache must exist after rebuild");
             };
             let present: std::collections::HashSet<(i64, i64)> =
@@ -9279,7 +9449,7 @@ mod tests {
         #[test]
         fn viewport_change_keeps_every_visible_tile_baked() {
             fn missing_cells(ctx: &BrowsingContext<DefaultRenderConfig>, vw: u32, vh: u32) -> Vec<(i64, i64)> {
-                let cache = ctx.page().pipeline_cache.as_ref().expect("pipeline cache");
+                let cache = ctx.peek(|page| page.pipeline_cache.clone()).expect("pipeline cache");
                 let present: std::collections::HashSet<(i64, i64)> =
                     cache.tiles.iter().map(|t| (t.page_x as i64, t.page_y as i64)).collect();
                 let mut missing = Vec::new();
@@ -9319,7 +9489,8 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.move_page_to_test_thread();
+            ctx.render_and_wait();
             assert!(
                 missing_cells(&ctx, 1280, 800).is_empty(),
                 "holes already at the fallback size: {:?}",
@@ -9333,7 +9504,7 @@ mod tests {
                 width: 1000,
                 height: 700,
             });
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
             let missing = missing_cells(&ctx, 1000, 700);
             assert!(missing.is_empty(), "white tiles after the viewport change: {missing:?}");
@@ -9359,6 +9530,7 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
             ctx
         }
 
@@ -9380,16 +9552,16 @@ mod tests {
         #[test]
         fn hover_repaint_does_not_drop_visible_tiles() {
             let mut ctx = hover_context();
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
-            let before = baked_cells(ctx.page());
+            let before = ctx.peek(baked_cells);
             assert!(!before.is_empty(), "nothing baked on the first pass");
 
             // Hover the link in the top-left, then repaint. Tiles far from the pointer must be
             // carried forward untouched, not dropped.
             let _ = ctx.update_hover(50.0, 50.0);
-            ctx.rebuild_pipeline_cache_if_needed();
-            let after = baked_cells(ctx.page());
+            ctx.render_and_wait();
+            let after = ctx.peek(baked_cells);
 
             let lost: Vec<_> = before.difference(&after).copied().collect();
             assert!(
@@ -9462,10 +9634,11 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_test_thread();
 
-            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.render_and_wait();
 
-            let Some(cache) = ctx.page().pipeline_cache.as_ref() else {
+            let Some(cache) = ctx.peek(|page| page.pipeline_cache.clone()) else {
                 unreachable!("pipeline cache must exist after rebuild");
             };
             assert!(
@@ -10064,7 +10237,7 @@ mod tests {
             assert!(!ctx.page_replies_due(), "asked once");
 
             let next = context("<p>clean</p>");
-            ctx.set_document(Arc::clone(next.page().document().expect("parsed")), None);
+            ctx.set_document(next.peek(|page| Arc::clone(page.document().expect("parsed"))), None);
             ctx.move_page_to_thread(script_thread()).unwrap();
             assert_eq!(ctx.page_diagnostics(), None, "not the last document's");
             assert!(ctx.page_replies_due(), "asked again");
