@@ -179,6 +179,8 @@ fn main() {
         "engine-security" => engine_security(),
         "oversized" => oversized(),
         "resolve" => resolve(),
+        #[cfg(target_os = "linux")]
+        "quiet-start" => quiet_start(),
         "nameservers" => nameservers(),
         "dns-live" => dns_live(),
         "doh" => doh(),
@@ -405,6 +407,46 @@ fn resolve() -> i32 {
         }
         other => {
             eprintln!("the network process did not survive: {other:?}");
+            1
+        }
+    }
+}
+
+/// The network process starts and serves without asking a nameserver anything: a UDP socket
+/// would end it.
+#[cfg(target_os = "linux")]
+fn quiet_start() -> i32 {
+    use gosub_engine::net::process::client::{NetProcess, Outbound};
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    gosub_sandbox::selftest::kill_on_udp_socket();
+    let Ok((port, _server)) = serve_once() else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let out = Outbound {
+        reach: AddressSpace::Loopback,
+        ..Outbound::get(format!("http://127.0.0.1:{port}/"))
+    };
+    let outcome = runtime.block_on(net.fetch(out, &cancel, None)).outcome;
+    net.shutdown();
+    match outcome {
+        FetchOutcome::Ok { status: 200, .. } => 0,
+        other => {
+            eprintln!("the network process did not serve: {other:?}");
             1
         }
     }

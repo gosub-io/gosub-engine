@@ -47,16 +47,19 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     gosub_sandbox::capture_process_title_region();
     gosub_sandbox::set_process_title("gosub-net", "gosub: network process");
 
-    // Force glibc to load its NSS resolver modules *now*, while this process
-    // may still map executable pages. `getaddrinfo` `dlopen`s `libnss_dns.so`
-    // on first use, and the sandbox denies `mmap(PROT_EXEC)` - so a name
-    // resolved after the lockdown kills the process on a syscall that looks
-    // nothing like DNS. The name deliberately does not resolve: what matters
-    // is the module load, not the answer. Same shape as the font warm-up in
-    // the renderer: do the thing that needs the privilege before dropping it.
+    // Load glibc's NSS resolver modules *now*, while this process may still open
+    // and map libraries. `getaddrinfo` `dlopen`s them on first use, which the
+    // sandbox denies: names would resolve without them, or not at all. Same
+    // shape as the font warm-up in the renderer: do the thing that needs the
+    // privilege before dropping it.
+    gosub_sandbox::preload_resolver();
+    // Off Linux the warm-up is a lookup of a name that does not resolve. It sends
+    // a query to the nameserver, also in DoH or DoT mode. Whether the sandbox
+    // there needs it is not known.
+    #[cfg(not(target_os = "linux"))]
     {
         use std::net::ToSocketAddrs;
-        #[allow(clippy::disallowed_methods)] // the warm-up: loads the NSS modules before the sandbox, the answer unused
+        #[allow(clippy::disallowed_methods)] // the warm-up, the answer unused
         let _ = "gosub-resolver-warmup.invalid:80".to_socket_addrs();
     }
 

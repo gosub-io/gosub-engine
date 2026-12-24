@@ -596,6 +596,63 @@ pub fn preload_lazy_libraries() {
     let _ = unsafe { libc::dlopen(c"libharfbuzz.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
 }
 
+/// `getaddrinfo` `dlopen`s one NSS module for each service on the `hosts` line of
+/// `/etc/nsswitch.conf`, on first use. After the net lockdown it cannot: Landlock
+/// refuses the file, and glibc goes on without that service. Loaded here, glibc
+/// finds them by name. By `dlopen` and not by a lookup, which would send a query
+/// to the nameserver. A module that is not installed is skipped, as glibc does.
+#[cfg(feature = "multi-process")]
+pub fn preload_resolver() {
+    let conf = std::fs::read("/etc/nsswitch.conf").unwrap_or_default();
+    for module in resolver_modules(&String::from_utf8_lossy(&conf)) {
+        // SAFETY: NUL-terminated; the handle is never closed, so the module
+        // stays mapped for the life of the process.
+        let _ = unsafe { libc::dlopen(module.as_ptr(), libc::RTLD_NOW) };
+    }
+}
+
+/// The modules to load for an `nsswitch.conf`. Not `myhostname`: without netlink,
+/// which the net role does not have, it calls `access`, and that is a SIGSYS.
+/// Left out, glibc goes on with the next service. As the last service it makes a
+/// name that does not exist fail with EBUSY.
+#[cfg(feature = "multi-process")]
+fn resolver_modules(conf: &str) -> Vec<std::ffi::CString> {
+    host_services(conf)
+        .iter()
+        .filter(|service| *service != "myhostname")
+        .filter_map(|service| std::ffi::CString::new(format!("libnss_{service}.so.2")).ok())
+        .collect()
+}
+
+/// The services on the `hosts` line of an `nsswitch.conf`, without the actions
+/// in brackets between them; those of glibc's default when there is no such line.
+#[cfg(feature = "multi-process")]
+fn host_services(conf: &str) -> Vec<String> {
+    // As glibc reads it: the name ends at a space or a colon, the last line wins,
+    // and a `#` further on starts no comment.
+    let ends_name = |c: char| c.is_ascii_whitespace() || c == ':';
+    let line = conf.lines().rev().find_map(|line| {
+        let services = line.trim_start().strip_prefix("hosts")?;
+        services
+            .starts_with(ends_name)
+            .then(|| services.trim_start_matches(ends_name))
+    });
+    let mut services = String::new();
+    let mut in_action = false;
+    for c in line.unwrap_or("files dns").chars() {
+        match c {
+            '[' => in_action = true,
+            ']' => {
+                in_action = false;
+                services.push(' ');
+            }
+            c if !in_action => services.push(c),
+            _ => {}
+        }
+    }
+    services.split_whitespace().map(str::to_string).collect()
+}
+
 #[cfg(feature = "multi-process")]
 static PROCESS_TITLE_REGION: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
 
@@ -2916,5 +2973,55 @@ mod preload_tests {
             );
             eprintln!("skipping: no libharfbuzz.so.0 on this host");
         }
+    }
+
+    /// Every module to load for this host that can be loaded is resident
+    /// after the preload.
+    #[test]
+    fn resolver_modules_are_resident_after_the_preload() {
+        let conf = std::fs::read_to_string("/etc/nsswitch.conf").unwrap_or_default();
+        super::preload_resolver();
+        for name in super::resolver_modules(&conf) {
+            // SAFETY: NUL-terminated; RTLD_NOLOAD only looks up what is loaded.
+            let resident = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD) };
+            if resident.is_null() {
+                // SAFETY: as above, without NOLOAD.
+                let loadable = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW) };
+                assert!(
+                    loadable.is_null(),
+                    "{name:?} is loadable but the preload did not load it"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn myhostname_is_not_loaded() {
+        assert_eq!(
+            super::resolver_modules("hosts: files myhostname resolve [!UNAVAIL=return] dns\n"),
+            [c"libnss_files.so.2", c"libnss_resolve.so.2", c"libnss_dns.so.2"]
+        );
+    }
+
+    #[test]
+    fn host_services_reads_the_hosts_line() {
+        let services = |conf: &str| super::host_services(conf).join(" ");
+        assert_eq!(
+            services("passwd: files systemd\nhosts:\t\tfiles mdns4_minimal [NOTFOUND=return] dns mymachines\n"),
+            "files mdns4_minimal dns mymachines"
+        );
+        assert_eq!(
+            services("hosts: mymachines resolve [ !UNAVAIL = return ] files[SUCCESS=return]dns\n"),
+            "mymachines resolve files dns"
+        );
+        assert_eq!(services("  hosts : files\n"), "files");
+        assert_eq!(services("hosts files mdns4_minimal\n"), "files mdns4_minimal");
+        assert_eq!(
+            services("hosts: mdns4_minimal\nhosts: mdns6_minimal\n"),
+            "mdns6_minimal"
+        );
+        assert_eq!(services("hosts: files # nis\n"), "files # nis");
+        assert_eq!(services("# hosts: nis\nhostsfile: nis\n"), "files dns");
+        assert_eq!(services(""), "files dns");
     }
 }

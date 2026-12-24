@@ -504,6 +504,44 @@ fn run_windows_probe(probe: &str) {
     }
 }
 
+/// From here on a UDP socket opened by this process, or by one it spawns, ends
+/// it. A test that must see that nothing is sent to a nameserver runs under
+/// this: glibc asks over UDP. A service that asks another way, as `resolve` does
+/// over a Unix socket, is not seen.
+#[cfg(all(feature = "multi-process", target_os = "linux"))]
+pub fn kill_on_udp_socket() {
+    use seccompiler::{SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule};
+
+    #[cfg(target_arch = "x86_64")]
+    let arch = seccompiler::TargetArch::x86_64;
+    #[cfg(target_arch = "aarch64")]
+    let arch = seccompiler::TargetArch::aarch64;
+
+    let family = |family: libc::c_int| {
+        SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, family as u64).expect("family")
+    };
+    // The type shares its argument with SOCK_CLOEXEC and SOCK_NONBLOCK.
+    let datagram = SeccompCondition::new(
+        1,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::MaskedEq(0xf),
+        libc::SOCK_DGRAM as u64,
+    )
+    .expect("type");
+    let rules = [libc::AF_INET, libc::AF_INET6]
+        .map(|af| SeccompRule::new(vec![family(af), datagram.clone()]).expect("rule"))
+        .to_vec();
+    let filter = SeccompFilter::new(
+        [(libc::SYS_socket, rules)].into(),
+        SeccompAction::Allow,
+        SeccompAction::KillProcess,
+        arch,
+    )
+    .expect("filter");
+    let program: seccompiler::BpfProgram = filter.try_into().expect("program");
+    seccompiler::apply_filter_all_threads(&program).expect("install");
+}
+
 /// Entry point for the `selftest <probe>` role.
 pub fn run(probe: &str) {
     if probe == "list" {
