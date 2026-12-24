@@ -120,15 +120,8 @@ fn unrendered_page_at(url: &str, body_html: &str) -> Ctx {
     let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(&html);
     doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
     doc.url = Some(url::Url::parse(url).unwrap_or_else(|_| unreachable!()));
-    ctx.set_document(Arc::new(doc), None);
-    on_its_thread(&mut ctx);
+    ctx.set_test_document(Arc::new(doc), None);
     ctx
-}
-
-/// Move the document half onto a thread of its own, as the tab worker does at commit.
-fn on_its_thread(ctx: &mut Ctx) {
-    ctx.move_page_to_thread(super::tests::script_thread())
-        .unwrap_or_else(|_| unreachable!("a new thread takes the document half"));
 }
 
 /// Like [`page`], without the doctype, so the document is in quirks mode.
@@ -145,8 +138,7 @@ fn quirks_page(body_html: &str) -> Ctx {
     let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(&html);
     doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
     doc.url = Some(url::Url::parse("http://test.local/page.html").unwrap_or_else(|_| unreachable!()));
-    ctx.set_document(Arc::new(doc), None);
-    on_its_thread(&mut ctx);
+    ctx.set_test_document(Arc::new(doc), None);
     render(&mut ctx);
     ctx
 }
@@ -1535,7 +1527,7 @@ fn cursor_kind_follows_whats_under_the_pointer() {
 /// answer: whether focus moved.
 fn autofocused(ctx: &mut Ctx) -> bool {
     ctx.take_page_notes();
-    assert!(!ctx.flush_autofocus(), "answered with the reply");
+    ctx.flush_autofocus();
     ctx.wait_page();
     ctx.take_page_notes().focus_moved
 }
@@ -2796,7 +2788,7 @@ fn navigations(effects: &[Effect]) -> Vec<(String, bool)> {
 
 /// A press on a checkbox toggles it where the document is, and says the focus moved.
 #[test]
-fn a_press_toggles_here_and_reports_the_focus() {
+fn a_press_toggles_the_control_and_reports_the_focus() {
     let mut ctx = page(r#"<input type="checkbox" id="c" style="width:40px;height:40px">"#);
     let (taken, effects) = press(&mut ctx, "c");
     assert_eq!(taken, Some(InputTaken::Posted));
@@ -3595,7 +3587,7 @@ mod on_thread {
         assert_eq!(navigations(&effects), [("http://test.local/sent".to_owned(), true)]);
     }
 
-    /// `a_press_toggles_here_and_reports_the_focus`, step by step: the effects and the facts
+    /// `a_press_toggles_the_control_and_reports_the_focus`, step by step: the effects and the facts
     /// come with the reply, not before.
     #[tokio::test(flavor = "current_thread")]
     async fn a_press_toggles_there_and_reports_the_focus_with_the_reply() {
@@ -3670,9 +3662,9 @@ mod on_thread {
     }
 
     /// A pointer move that resizes a textarea lays the page out again: the reply asks for the
-    /// render at the next tick, not now, as the tab worker paces one answered here, and its frame
-    /// is drawn at the tick too. The release changes nothing there (as with a closed picker): it
-    /// notes nothing, and the tab worker marks it dirty at the call, as here.
+    /// render at the next tick, not now, so the tick paces the draws, and its frame is drawn at
+    /// the tick too. The release changes nothing there (as with a closed picker): it notes
+    /// nothing, and the tab worker marks it dirty at the call.
     #[tokio::test(flavor = "current_thread")]
     async fn a_resize_on_the_thread_is_paced_by_the_tick() {
         let mut ctx = page(r#"<textarea id="ta" rows="3" cols="20">x</textarea>"#);
@@ -3738,12 +3730,12 @@ mod on_thread {
         let mut ctx = page(r#"<input id="a" autofocus>"#);
         let node = by_id(&ctx, "a");
 
-        assert!(!ctx.flush_autofocus(), "not yet");
+        ctx.flush_autofocus();
         settle(&mut ctx).await;
         assert!(ctx.take_page_notes().focus_moved);
         assert_eq!(ctx.focused_node(), Some(node));
 
-        assert!(!ctx.flush_autofocus());
+        ctx.flush_autofocus();
         assert!(!ctx.page_replies_due(), "nothing left to flush: not posted");
     }
 
@@ -3752,9 +3744,9 @@ mod on_thread {
     async fn autofocus_on_the_thread_is_flushed_once_at_a_time() {
         let mut ctx = page(r#"<input id="a" autofocus>"#);
 
-        assert!(!ctx.flush_autofocus());
+        ctx.flush_autofocus();
         let posts = ctx.page_seq();
-        assert!(!ctx.flush_autofocus());
+        ctx.flush_autofocus();
         assert_eq!(ctx.page_seq(), posts, "one out");
         settle(&mut ctx).await;
         assert!(ctx.take_page_notes().focus_moved);
@@ -3765,16 +3757,17 @@ mod on_thread {
     #[tokio::test(flavor = "current_thread")]
     async fn autofocus_of_the_next_document_is_flushed_while_the_last_ones_is_out() {
         let mut ctx = page(r#"<input id="a" autofocus>"#);
-        assert!(!ctx.flush_autofocus());
+        ctx.flush_autofocus();
         assert!(ctx.page_replies_due(), "out, not answered");
 
         let next = page(r#"<input id="b" autofocus>"#);
         let node = by_id(&next, "b");
-        ctx.set_document(doc(&next), None);
-        on_its_thread(&mut ctx);
+        ctx.set_test_document(doc(&next), None);
+        // its facts, which say candidates wait, come with the answer to its set-up
+        settle(&mut ctx).await;
         ctx.rebuild_pipeline_cache_if_needed();
         let before = ctx.page_seq();
-        assert!(!ctx.flush_autofocus());
+        ctx.flush_autofocus();
         assert_eq!(ctx.page_seq(), before + 1, "posted");
         settle(&mut ctx).await;
         assert!(ctx.take_page_notes().focus_moved);
@@ -3809,7 +3802,7 @@ mod on_thread {
     }
 
     /// An image that lands for the document half on its thread: the tab half takes the store's
-    /// flag and wakes the frame loop at once, as here, and the layout it owes is noted there.
+    /// flag and wakes the frame loop at once, and the layout it owes is noted there.
     #[tokio::test(flavor = "current_thread")]
     async fn an_image_landing_for_the_document_half_on_its_thread_wakes_at_once() {
         let mut ctx = unrendered_page_at(
@@ -3848,7 +3841,7 @@ mod on_thread {
         settle(&mut ctx).await;
 
         let doc = gosub_html5::html_compile::<DefaultRenderConfig>("<!DOCTYPE html><p>next</p>");
-        ctx.set_document(Arc::new(doc), None);
+        ctx.set_test_document(Arc::new(doc), None);
         assert_eq!(ctx.take_page_notes(), PageNotes::default());
     }
 }

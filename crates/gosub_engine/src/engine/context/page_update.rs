@@ -1,6 +1,5 @@
 //! What the document half answers a task with, as data: the tab half applies it in
-//! [`BrowsingContext::apply_update`], at once for a document half here and when the reply is
-//! taken for one on its thread.
+//! [`BrowsingContext::apply_update`] when the reply is taken.
 
 use super::zoom_tiles::ZoomTiles;
 use super::{BrowsingContext, Frame, FrameContent, InputProvenance, PageWheel};
@@ -14,6 +13,8 @@ use crate::html::RenderConfiguration;
 pub(super) enum PageUpdate {
     /// Nothing to apply: the facts and frame that come with every answer are all.
     Nothing,
+    /// The document half was set up: the facts that come with it are its first.
+    SetUp,
     /// The page changed and has something new to render.
     Changed(Repaint),
     /// What input asked of the tab (focus, cursor, a navigation, ...), with what produced it,
@@ -73,6 +74,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let scroll_current = self.acked >= self.scroll_from;
         match update {
             PageUpdate::Nothing => {}
+            // the layout viewport a viewport `<meta>` asks for: the tab resolved it before it had
+            // the document half's facts
+            PageUpdate::SetUp => self.resolve_layout_viewport(),
             PageUpdate::Changed(repaint) => self.repaint(repaint),
             PageUpdate::Effects {
                 provenance,

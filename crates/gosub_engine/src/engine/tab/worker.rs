@@ -1060,20 +1060,17 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.script_page += 1;
                 match (doc, source) {
                     (Some(doc), source) => {
-                        // the thread the document was parsed on, which its scripts run on
-                        self.script = adopt_pending(&mut self.pending_script, nav_id);
+                        // The thread the document was parsed on, which its scripts run on, or
+                        // a new one when it was not parsed for this navigation's commit. The
+                        // document half lives there, with the DOM its scripts change.
+                        let thread =
+                            adopt_pending(&mut self.pending_script, nav_id).unwrap_or_else(|| self.new_script_thread());
+                        self.script = Some(Arc::clone(&thread));
                         self.document_in_renderer = false;
-                        self.context.set_document(Arc::clone(&doc), source);
+                        self.context.set_document(Arc::clone(&doc), source, thread);
                         self.context.set_document_referrer_policy(referrer_policy);
                         self.context.set_document_navigation(nav_id);
                         self.context.set_deferred_fonts(deferred_fonts);
-                        // From here on the document half lives on that thread, with the DOM
-                        // its scripts change.
-                        if let Some(thread) = self.script.clone() {
-                            if let Err(e) = self.context.move_page_to_thread(thread) {
-                                log::warn!("Tab {:?}: the document stays on the tab: {e:?}", self.tab_id);
-                            }
-                        }
                         if let Some(cancel) = &nav_cancel {
                             if let Some(icon) = crate::html::favicon_url::<C>(&doc, &final_url) {
                                 self.fetch_favicon(icon, cancel);
@@ -1307,10 +1304,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     InputTaken::Renderer => self.runtime.dirty = true,
                     // what it changed is noted with the reply
                     InputTaken::Posted => {}
-                    InputTaken::Document { changed } => {
-                        self.runtime.dirty |= changed;
-                        self.runtime.render_now |= changed;
-                    }
                 }
                 return ControlFlow::Continue;
             }
@@ -2037,15 +2030,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     precise,
                 };
                 if let Some((px, py)) = self.context.pointer() {
-                    match self.context.page_wheel(px, py, wheel) {
-                        // taken or not, it comes back with the reply
-                        Some(InputTaken::Posted) => return ControlFlow::Continue,
-                        Some(_) => {
-                            self.runtime.dirty = true;
-                            self.runtime.render_now = true;
-                            return ControlFlow::Continue;
-                        }
-                        None => {}
+                    // taken or not, it comes back with the reply
+                    if self.context.page_wheel(px, py, wheel).is_some() {
+                        return ControlFlow::Continue;
                     }
                 }
                 let from = (self.scroll_x, self.scroll_y);
@@ -2078,14 +2065,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     Some(Some(InputTaken::Renderer)) => self.runtime.dirty = true,
                     // the move and the hover's repaint are noted with their replies
                     Some(Some(InputTaken::Posted)) => {}
-                    Some(Some(InputTaken::Document { changed })) => {
-                        if visual_dirty || changed {
-                            self.runtime.dirty = true;
-                            // A resize re-layouts the page; let the frame tick pace it so a burst
-                            // of pointer events collapses into one render instead of one each.
-                            self.runtime.render_now = !self.context.is_resizing();
-                        }
-                    }
                     _ => {
                         let cursor = self.context.cursor_at(x as f64, y as f64);
                         self.report_cursor(cursor);
@@ -2108,7 +2087,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         y: y as f64,
                         button,
                     }) {
-                        Some(taken) => self.runtime.render_now |= taken == InputTaken::Document { changed: true },
+                        // what it changed comes with its pass or its reply
+                        Some(_) => {}
                         // No document anywhere to focus; a renderer that keeps nothing between
                         // renders gave the hover its link.
                         None => {
@@ -2126,20 +2106,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
             TabCommand::KeyDown { key, modifiers, .. } => self.handle_key_down(&key, modifiers),
             TabCommand::TextInput { text } => {
-                if let Some(taken) = self.forward_input(InputEvent::Text { text }) {
-                    self.runtime.render_now |= taken == InputTaken::Document { changed: true };
-                }
+                self.forward_input(InputEvent::Text { text });
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
             TabCommand::PickerChanged { value } => {
-                match self.forward_input(InputEvent::PickerChanged { value }) {
-                    Some(InputTaken::Renderer) => self.runtime.dirty = true,
-                    Some(InputTaken::Document { changed: true }) => {
-                        self.runtime.dirty = true;
-                        self.runtime.render_now = true;
-                    }
-                    _ => {}
+                if self.forward_input(InputEvent::PickerChanged { value }) == Some(InputTaken::Renderer) {
+                    self.runtime.dirty = true;
                 }
                 ControlFlow::Continue
             }
@@ -2174,12 +2147,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
             // for the page's `keyup` listeners, which may change it; a resident renderer runs
             // no scripts, so it is not sent there
             TabCommand::KeyUp { key, modifiers, .. } if !self.remote_input_available() => {
-                if let Some(taken) = self.forward_input(InputEvent::KeyUp {
+                self.forward_input(InputEvent::KeyUp {
                     key,
                     modifiers: modifiers.bits(),
-                }) {
-                    self.runtime.render_now |= taken == InputTaken::Document { changed: true };
-                }
+                });
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
@@ -2617,7 +2588,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
     }
 
     /// Apply what the document half on its thread answered, and act on what that asked of the
-    /// tab, as the same answers are acted on at once when it is here.
+    /// tab.
     fn act_on_page_replies(&mut self) {
         loop {
             let due = self.context.page_replies_due();
@@ -4093,10 +4064,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
         // Update the rendering flushes the autofocus candidates of a document that has laid
         // out (HTML); the first that can take focus does.
-        if self.context.flush_autofocus() {
-            self.emit_focus_changed();
-            self.runtime.dirty = true;
-        }
+        self.context.flush_autofocus();
 
         // What the document half on its thread answered meanwhile. This tick renders what it
         // asks for: a render now is not owed after it. Before the smooth scroll steps, so a
@@ -4136,10 +4104,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
             self.runtime.dirty = true;
         }
         // Likewise a web font kept back under an `@media` condition that holds by the time its
-        // fetch lands: the page is laid out again in it.
-        if self.context.poll_deferred_fonts() {
-            self.runtime.dirty = true;
-        }
+        // fetch lands: the page is laid out again in it, and the reply notes it.
+        self.context.poll_deferred_fonts();
 
         // Out-of-process work landing - an image the renderer went without, a
         // scroll or hover pass, a renderer that died - must wake the loop too.
