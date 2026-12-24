@@ -439,6 +439,14 @@ fn the_network_process_survives_hostname_resolution() {
     );
 }
 
+/// Starting the network process sends no DNS query: it loads the resolver's modules without
+/// a lookup, which would go out unencrypted also when the user chose DoH or DoT.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_network_process_starts_without_a_dns_query() {
+    expect_ok(&["quiet-start"]);
+}
+
 /// The sandboxed network process asks a nameserver itself, over UDP.
 #[test]
 fn the_network_process_asks_a_nameserver_over_udp() {
