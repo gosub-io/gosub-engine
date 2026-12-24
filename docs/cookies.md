@@ -248,7 +248,9 @@ flowchart TD
     -   `json`: one human‑readable file for all zones; the whole file is
         rewritten per snapshot and writes are not atomic — fine for
         development, not for crash safety.
-    -   `sqlite`: transactional durability (DELETE+INSERT per zone snapshot);
+    -   `sqlite`: transactional durability (DELETE+INSERT per zone snapshot; a
+        zone that could not be loaded is not saved for the rest of the session,
+        and a row that does not read as a cookie is kept);
         concurrent access via a connection pool; expired cookies are purged on
         load.
 -   Trait methods on stores take `&self`; impls must guard internal state.
