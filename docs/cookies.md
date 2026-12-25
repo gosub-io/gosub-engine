@@ -82,7 +82,7 @@ every filter are sent:
     removed via `purge_expired()`, which stores also run on load).
 -   **Domain match** — a cookie with a `Domain` attribute matches that host and
     its subdomains; a host-only cookie (no `Domain`) matches only the exact
-    origin that set it.
+    host that set it, on any scheme and port (RFC 6265bis §5.8.3).
 -   **Path match** — RFC 6265 §5.1.4 prefix rules.
 -   **`Secure`** — secure cookies are only sent over HTTPS.
 -   **`SameSite`** — enforced against the request's `SameSiteContext` (next
@@ -99,6 +99,12 @@ One more protection lives in the network layer rather than the jar: on a
 cross-domain redirect, the fetcher (the external `gosub-sonar` crate) strips
 the `Cookie` header from the follow-up request so cookies never leak to a
 different host.
+
+Cookies are bucketed by the origin that set them, but a cookie is unique by
+name, domain, host-only and path over the whole jar (§5.7): `b.example.com`
+replaces or deletes the `Domain=example.com` cookie that `a.example.com` set. As
+a host's cookies are shared between http and https, a response over http cannot
+replace, delete or shadow a `Secure` one.
 
 ### 3. Persistence
 
