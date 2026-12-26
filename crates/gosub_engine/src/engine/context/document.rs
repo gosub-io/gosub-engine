@@ -173,10 +173,13 @@ impl Frame {
 }
 
 /// What the pointer is over, as the tab half hit it in a frame's regions.
-pub(super) struct Hover {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Hover {
     pub leaf: Option<NodeId>,
+    #[serde(with = "super::page_command::layout_element")]
     pub element: Option<LayoutElementId>,
     pub link: Option<String>,
+    #[serde(with = "super::page_command::referrer_policy")]
     pub link_policy: Option<gosub_sonar::ReferrerPolicy>,
     pub cursor: CursorShape,
 }

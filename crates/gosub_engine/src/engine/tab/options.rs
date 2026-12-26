@@ -97,7 +97,7 @@ pub enum TabStorageScope {
 /// in different colour schemes. Each field left `None` follows the user's setting.
 ///
 /// Set with [`TabCommand::SetMediaOverrides`](crate::events::TabCommand::SetMediaOverrides).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MediaOverrides {
     /// `screen` or `print`. Only what `@media` matches: the page is not laid out in pages.
     pub media_type: Option<MediaType>,
