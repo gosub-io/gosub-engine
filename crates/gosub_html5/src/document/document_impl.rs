@@ -20,7 +20,7 @@ use crate::node::node_impl::{NodeDataTypeInternal, NodeImpl};
 use crate::node::HTML_NAMESPACE;
 use gosub_interface::config::HasDocument;
 use gosub_interface::node::{is_valid_shadow_host_name, NodeType, QuirksMode, ShadowRootInit};
-use gosub_shared::byte_stream::Location;
+use gosub_shared::byte_stream::{Encoding, Location};
 use gosub_shared::node::NodeId;
 use gosub_shared::types::ParseError;
 
@@ -44,6 +44,8 @@ pub struct DocumentImpl<C: HasDocument> {
     selectedness: Selectedness,
     pub doctype: DocumentType,
     pub quirks_mode: QuirksMode,
+    /// The encoding of the source this was parsed from.
+    encoding: Encoding,
     /// The parser's scripting flag determines whether `noscript` text is serialized literally.
     scripting_enabled: bool,
     pub stylesheets: Vec<<C::CssSystem as CssSystem>::Stylesheet>,
@@ -81,6 +83,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
             selectedness: Selectedness::default(),
             doctype: document_type,
             quirks_mode: QuirksMode::NoQuirks,
+            encoding: Encoding::UTF8,
             scripting_enabled: true,
             stylesheets: Vec::new(),
             pending_stylesheets: Vec::new(),
@@ -449,6 +452,14 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
 
     fn set_quirks_mode(&mut self, mode: QuirksMode) {
         self.quirks_mode = mode;
+    }
+
+    fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    fn set_encoding(&mut self, encoding: Encoding) {
+        self.encoding = encoding;
     }
 
     /// Report the parser's retained scripting setting used for `noscript` serialization.
