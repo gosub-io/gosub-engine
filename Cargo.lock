@@ -3494,6 +3494,7 @@ dependencies = [
  "bytes",
  "gosub_shared",
  "parking_lot",
+ "serde",
  "url",
 ]
 
@@ -3725,6 +3726,7 @@ dependencies = [
  "parking_lot",
  "rand 0.10.4",
  "roxmltree 0.21.2",
+ "serde",
  "thiserror 2.0.21",
  "uuid",
  "wasm-bindgen-futures",

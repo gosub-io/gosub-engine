@@ -1,14 +1,16 @@
 //! The document half on the document's own thread: the script thread its scripts run on
-//! (`ScriptThread::run_task`). The tab half posts work to it, each post numbered (its `seq`),
+//! (`ScriptThread::run_task`). The tab half sends it commands, each numbered (its `seq`),
 //! and gets each answer back on a channel, with what the document half says of itself after
 //! it ([`PageFacts`]), the frame of a render it made and the number of the last post it took
 //! (`acked`).
 
 use super::document::{DocumentState, Frame, PageFacts};
+use super::page_command::{PageCommand, PageLocal};
 use super::page_update::PageUpdate;
 use crate::engine::script::{Lender, ScriptThread, Scripts};
 use crate::html::RenderConfiguration;
 use gosub_interface::script::{Lent, ScriptError};
+use std::any::Any;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -66,6 +68,14 @@ pub(crate) fn lender<C: RenderConfiguration>() -> Lender {
             ),
         },
     })
+}
+
+/// The document half the set-up numbered `setup` put in the thread's slot, if that is what the
+/// slot holds.
+fn resident<C: RenderConfiguration>(slot: &mut Option<Box<dyn Any>>, setup: u64) -> Option<&mut Resident<C>> {
+    slot.as_mut()
+        .and_then(|kept| kept.downcast_mut::<Resident<C>>())
+        .filter(|resident| resident.setup == setup)
 }
 
 /// The tab half's end of a document half that lives on its script thread.
@@ -156,18 +166,31 @@ impl<C: RenderConfiguration> PageThread<C> {
         }
     }
 
-    /// Run `call` on the document half, in turn with the page's scripts. The update it answers
-    /// goes back with the reply, for the tab half to apply once it is taken. Returns the post's
-    /// number.
+    /// Have the document half run `command`, in turn with the page's scripts. The update it
+    /// answers goes back with the reply, for the tab half to apply once it is taken. Returns the
+    /// command's number.
+    pub fn send(&mut self, command: PageCommand) -> Result<u64, ScriptError> {
+        self.post_task(move |page, scripts| page.run(command, scripts))
+    }
+
+    /// [`Self::send`] for what only this process can hand over; answered with nothing.
+    pub fn send_local(&mut self, local: PageLocal) -> Result<u64, ScriptError> {
+        self.post_task(move |page, _| {
+            page.take_local(local);
+            PageUpdate::Nothing
+        })
+    }
+
+    /// Run `call` on the document half, as a command: a test reaches what no command does.
+    #[cfg(test)]
     pub fn post(
         &mut self,
         call: impl FnOnce(&mut DocumentState<C>) -> PageUpdate + Send + 'static,
     ) -> Result<u64, ScriptError> {
-        self.post_with_scripts(move |page, _| call(page))
+        self.post_task(move |page, _| call(page))
     }
 
-    /// [`Self::post`] for a call that also reaches the page's scripts.
-    pub fn post_with_scripts(
+    fn post_task(
         &mut self,
         call: impl FnOnce(&mut DocumentState<C>, &mut Scripts<'_>) -> PageUpdate + Send + 'static,
     ) -> Result<u64, ScriptError> {
@@ -178,11 +201,7 @@ impl<C: RenderConfiguration> PageThread<C> {
             // Without this handle's document half in the slot its set-up was refused, and its channel
             // is closed: the handle finds the thread gone. The half another set-up put there is
             // not this handle's to call or answer for.
-            let Some(resident) = slot
-                .as_mut()
-                .and_then(|kept| kept.downcast_mut::<Resident<C>>())
-                .filter(|resident| resident.setup == setup)
-            else {
+            let Some(resident) = resident::<C>(slot, setup) else {
                 return;
             };
             // The thread still ends with a panic of the call or of the reply (the frame, the
@@ -224,11 +243,7 @@ impl<C: RenderConfiguration> PageThread<C> {
         let setup = self.setup;
         self.thread
             .run_task(Box::new(move |slot| {
-                let resident = slot
-                    .as_mut()
-                    .and_then(|kept| kept.downcast_mut::<Resident<C>>())
-                    .filter(|resident| resident.setup == setup);
-                if let Some(resident) = resident {
+                if let Some(resident) = resident::<C>(slot, setup) {
                     let _ = answer.send(call(&resident.page));
                 }
             }))
@@ -312,6 +327,7 @@ impl<C: RenderConfiguration> PageThread<C> {
 #[cfg(test)]
 #[allow(clippy::unreachable)]
 mod tests {
+    use super::super::page_command::RenderKind;
     use super::*;
     use crate::engine::context::BrowsingContext;
     use crate::engine::settings_store;
@@ -727,6 +743,198 @@ mod tests {
         };
         assert!(replies.is_empty());
         assert_eq!(why, "a document that fails");
+    }
+
+    /// `command` after a trip through its wire form.
+    fn over_the_wire(command: &PageCommand) -> PageCommand {
+        let wire = serde_json::to_string(command).unwrap_or_else(|_| unreachable!());
+        serde_json::from_str(&wire).unwrap_or_else(|_| unreachable!())
+    }
+
+    /// Each command, with values other than the defaults.
+    fn every_command() -> Vec<PageCommand> {
+        let screen = Viewport {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+        };
+        let node = |id: usize| gosub_shared::node::NodeId::from(id);
+        let hover = super::super::document::Hover {
+            leaf: Some(node(7)),
+            element: Some(gosub_render_pipeline::layouter::LayoutElementId::new(9)),
+            link: Some("http://test.local/a".to_owned()),
+            link_policy: Some(gosub_sonar::ReferrerPolicy::Origin),
+            cursor: crate::engine::events::CursorShape::Pointer,
+        };
+        let commands = vec![
+            PageCommand::Viewport(screen),
+            PageCommand::Scale(1.5),
+            PageCommand::Media(crate::tab::MediaOverrides {
+                color_scheme: Some(gosub_css3::media_query::ColorScheme::Dark),
+                ..Default::default()
+            }),
+            PageCommand::DevicePixelRatio(Some(2.0)),
+            PageCommand::Scroll { x: 3.0, y: 40.5 },
+            PageCommand::ScrollScale(2.0),
+            PageCommand::ResetScroll,
+            PageCommand::TimingScope(Some(gosub_shared::timing::ScopeId(uuid::Uuid::from_u128(5)))),
+            PageCommand::InvalidateRender,
+            PageCommand::MediaLanded,
+            PageCommand::FontsLanded { shown: false, screen },
+            PageCommand::Input(crate::fork_server::protocol::InputEvent::KeyDown {
+                key: "a".to_owned(),
+                modifiers: 1,
+            }),
+            PageCommand::Wheel {
+                x: 1.0,
+                y: 2.0,
+                wheel: super::super::PageWheel {
+                    delta_x: 0.0,
+                    delta_y: -120.0,
+                    precise: true,
+                },
+            },
+            PageCommand::EndDrag,
+            PageCommand::Pointer(hover.clone()),
+            PageCommand::Render(RenderKind::List),
+            PageCommand::Render(RenderKind::Scene),
+            PageCommand::ZoomFill {
+                view: gosub_render_pipeline::render::backend::CompositeView {
+                    scroll: (0.0, 10.0),
+                    origin: (1.0, 2.0),
+                    size: (320.0, 240.0),
+                    scale: 3.0,
+                },
+                settled: true,
+            },
+            PageCommand::SubmitForm {
+                form: node(3),
+                submitter: Some(node(4)),
+            },
+            PageCommand::SameDocument {
+                old_url: "http://test.local/#a".to_owned(),
+                new_url: "http://test.local/#b".to_owned(),
+                state: Some(2),
+            },
+            PageCommand::FlushAutofocus,
+            PageCommand::Diagnostics,
+            PageCommand::ShareHover(hover),
+        ];
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        let commands = [
+            commands,
+            vec![
+                PageCommand::TakeOver {
+                    hover_rerenders: true,
+                    screen,
+                    scroll: (0.0, 12.0),
+                },
+                PageCommand::HandBack {
+                    handover: 2,
+                    renders_at: 3,
+                },
+            ],
+        ]
+        .concat();
+        commands
+    }
+
+    /// The variant of `command`, by a match the compiler checks: a new variant is added here, and
+    /// to [`every_command`].
+    fn variant(command: &PageCommand) -> usize {
+        match command {
+            PageCommand::Viewport(_) => 0,
+            PageCommand::Scale(_) => 1,
+            PageCommand::Media(_) => 2,
+            PageCommand::DevicePixelRatio(_) => 3,
+            PageCommand::Scroll { .. } => 4,
+            PageCommand::ScrollScale(_) => 5,
+            PageCommand::ResetScroll => 6,
+            PageCommand::TimingScope(_) => 7,
+            PageCommand::InvalidateRender => 8,
+            PageCommand::MediaLanded => 9,
+            PageCommand::FontsLanded { .. } => 10,
+            PageCommand::Input(_) => 11,
+            PageCommand::Wheel { .. } => 12,
+            PageCommand::EndDrag => 13,
+            PageCommand::Pointer(_) => 14,
+            PageCommand::Render(_) => 15,
+            PageCommand::ZoomFill { .. } => 16,
+            PageCommand::SubmitForm { .. } => 17,
+            PageCommand::SameDocument { .. } => 18,
+            PageCommand::FlushAutofocus => 19,
+            PageCommand::Diagnostics => 20,
+            PageCommand::ShareHover(_) => 21,
+            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+            PageCommand::TakeOver { .. } => 22,
+            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+            PageCommand::HandBack { .. } => 23,
+        }
+    }
+
+    /// What a renderer process will be sent comes back from its serde form as it went. JSON,
+    /// which checks the shape and not the wire codec (postcard): it has no non-finite floats,
+    /// which postcard keeps.
+    #[test]
+    fn a_command_comes_back_from_its_wire_form_as_it_went() {
+        let commands = every_command();
+        let mut seen: Vec<_> = commands.iter().map(variant).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        let variants = if cfg!(all(feature = "process-isolation", target_os = "linux")) {
+            24
+        } else {
+            22
+        };
+        assert_eq!(seen, (0..variants).collect::<Vec<_>>(), "each variant");
+        for command in commands {
+            assert_eq!(format!("{:?}", over_the_wire(&command)), format!("{command:?}"));
+        }
+    }
+
+    /// A command that went through its wire form is run on the document half as sent: a render,
+    /// then a scroll past the end of the page, which comes back clamped.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_command_from_its_wire_form_runs_on_the_document_half() {
+        let f = fixture();
+        let (_ctx, page) = context_and_page("<div style='height: 2000px'>x</div>");
+        let mut handle = set_up(&f.thread, page).await;
+
+        handle
+            .send(over_the_wire(&PageCommand::Render(RenderKind::List)))
+            .unwrap_or_else(|_| unreachable!());
+        handle
+            .send(over_the_wire(&PageCommand::Scroll { x: 0.0, y: 5000.0 }))
+            .unwrap_or_else(|_| unreachable!());
+        let replies = within(handle.settle()).await.unwrap_or_else(|_| unreachable!());
+
+        assert_eq!(replies.len(), 2);
+        assert!(matches!(&replies[0].frame, Some((_, Some(_)))), "the render's frame");
+        let PageUpdate::Clamped((_, y)) = replies[1].update else {
+            unreachable!()
+        };
+        assert!(y > 0.0 && y < 5000.0, "clamped to the page: {y}");
+    }
+
+    /// What only this process can hand over reaches the document half on the same queue.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_rasterizer_handed_over_in_process_is_held_by_the_document_half() {
+        let f = fixture();
+        let (_ctx, page) = context_and_page("<p>x</p>");
+        let mut handle = set_up(&f.thread, page).await;
+        assert!(!handle.peek(|page| page.rasterizer.is_some()), "none to start with");
+
+        let marker = Arc::downgrade(&f.marker);
+        let held = f.marker as Arc<dyn Rasterable + Send + Sync>;
+        let seq = handle
+            .send_local(PageLocal::Rasterizer(held, RasterStrategy::ParallelCached))
+            .unwrap_or_else(|_| unreachable!());
+        let replies = within(handle.settle()).await.unwrap_or_else(|_| unreachable!());
+
+        assert!(matches!(replies[..], [PageReply { acked, update: PageUpdate::Nothing, .. }] if acked == seq));
+        assert!(handle.peek(|page| page.rasterizer.is_some()));
+        assert!(marker.upgrade().is_some(), "held on the thread");
     }
 
     /// A second document half for a thread that has one is refused: the first goes on, the

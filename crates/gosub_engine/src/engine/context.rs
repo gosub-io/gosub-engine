@@ -62,6 +62,7 @@ mod document;
 #[allow(clippy::unreachable)]
 mod forms_tests;
 mod mouse;
+mod page_command;
 mod page_thread;
 mod page_update;
 pub(crate) use page_thread::lender as page_lender;
@@ -73,8 +74,10 @@ mod webfont_tests;
 mod zoom_tiles;
 
 use document::{DocumentSetup, DocumentState, FallbackFontSystem, Frame, FrameContent, PageFacts};
+use page_command::{PageCommand, PageLocal, RenderKind};
 use page_thread::PageThread;
-use page_update::{PageUpdate, Repaint};
+#[cfg(test)]
+use page_update::PageUpdate;
 
 /// GPU-scene cache: the layer list (for hit-testing) plus the whole-page paint command list
 /// (for the backend to render). The GPU equivalent of [`PipelineCache`] - it skips tiling,
@@ -201,8 +204,8 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// A frame came back from the document half on its thread after the render list was built
     /// from the one before: the list is behind it.
     list_behind: bool,
-    /// The number of the last command to the document half (its `seq`): moved on by each
-    /// `page_task`, input posted to it, and a new document.
+    /// The number of the last command to the document half (its `seq`): moved on by each one
+    /// sent (`send_page`) and by a new document.
     seq: u64,
     /// The `seq` of the last command the document half had taken in the answer applied last.
     acked: u64,
@@ -704,7 +707,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     pub fn set_rasterizer(&mut self, rasterizer: Box<dyn Rasterable + Send + Sync>, strategy: RasterStrategy) {
         let rasterizer: Arc<dyn Rasterable + Send + Sync> = Arc::from(rasterizer);
         let shared = Arc::clone(&rasterizer);
-        self.page_do(move |page| page.set_rasterizer(shared, strategy));
+        self.send_page_local(PageLocal::Rasterizer(shared, strategy));
         self.rasterizer = Some(rasterizer);
         self.raster_strategy = strategy;
     }
@@ -762,7 +765,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// and [`Self::poll_deferred_fonts`] the ones that land after.
     pub fn set_deferred_fonts(&mut self, fonts: crate::engine::resource_pipeline::webfonts::DeferredFonts) {
         let landed = fonts.landed_flag();
-        if self.page_do(move |page| page.set_deferred_fonts(fonts)) {
+        if self.send_page_local(PageLocal::DeferredFonts(fonts)) {
             self.fonts_landed = Some(landed);
         }
     }
@@ -778,18 +781,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             .as_ref()
             .is_some_and(|flag| flag.swap(false, std::sync::atomic::Ordering::Relaxed));
         if landed {
-            self.page_task(move |page| {
-                // A document half a renderer stands in for does not follow the screen; a face's
-                // media condition is decided against the screen of now.
-                if !shown {
-                    page.set_viewport(screen);
-                }
-                if page.register_landed_fonts() {
-                    PageUpdate::FontsLanded { shown }
-                } else {
-                    PageUpdate::Nothing
-                }
-            });
+            // A document half a renderer stands in for does not follow the screen.
+            self.send_page(PageCommand::FontsLanded { shown, screen });
         }
     }
 
@@ -836,7 +829,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     pub fn page_diagnostics(&mut self) -> Option<crate::engine::diagnostics::PageDiagnostics> {
         if self.page.is_some() {
             if self.diagnostics_asked <= self.document_seq {
-                self.page_task(|page| PageUpdate::Diagnostics(page.page_diagnostics()));
+                self.send_page(PageCommand::Diagnostics);
                 // a thread that refused it is gone: it is not asked again
                 self.diagnostics_asked = self.seq.max(self.document_seq + 1);
             }
@@ -972,26 +965,51 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.page.is_some()
     }
 
-    /// Run `call` on the document half, whether or not it shows the page, as a task on its
-    /// thread. Whether there is a document half.
-    fn page_do<R: Send + 'static>(&mut self, call: impl FnOnce(&mut DocumentState<C>) -> R + Send + 'static) -> bool {
-        self.page_task(move |page| {
-            call(page);
-            PageUpdate::Nothing
-        })
-    }
-
-    /// [`Self::page_do`] for a call that answers with an update for this half, applied when the
-    /// reply is ([`Self::apply_page_replies_through`]).
-    fn page_task(&mut self, call: impl FnOnce(&mut DocumentState<C>) -> PageUpdate + Send + 'static) -> bool {
+    /// Send `command` to the document half, whether or not it shows the page. Whether there is
+    /// a document half. Its answer is applied when the reply is
+    /// ([`Self::apply_page_replies_through`]).
+    fn send_page(&mut self, command: PageCommand) -> bool {
         let Some(thread) = self.page.as_mut() else {
             return false;
         };
         // a thread that is gone says so when the replies are taken
+        if let Ok(seq) = thread.send(command) {
+            self.seq = seq;
+        }
+        true
+    }
+
+    /// [`Self::send_page`] for what only this process can hand over.
+    fn send_page_local(&mut self, local: PageLocal) -> bool {
+        let Some(thread) = self.page.as_mut() else {
+            return false;
+        };
+        if let Ok(seq) = thread.send_local(local) {
+            self.seq = seq;
+        }
+        true
+    }
+
+    /// Run `call` on the document half as a command of its own, for what no command reaches.
+    /// Whether there is a document half.
+    #[cfg(test)]
+    fn page_call(&mut self, call: impl FnOnce(&mut DocumentState<C>) -> PageUpdate + Send + 'static) -> bool {
+        let Some(thread) = self.page.as_mut() else {
+            return false;
+        };
         if let Ok(seq) = thread.post(call) {
             self.seq = seq;
         }
         true
+    }
+
+    /// [`Self::page_call`] for a call that answers nothing.
+    #[cfg(test)]
+    fn page_do<R: Send + 'static>(&mut self, call: impl FnOnce(&mut DocumentState<C>) -> R + Send + 'static) -> bool {
+        self.page_call(move |page| {
+            call(page);
+            PageUpdate::Nothing
+        })
     }
 
     /// Apply what the document half on its thread has answered so far, in the order posted.
@@ -1103,7 +1121,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let answer = Arc::new(parking_lot::Mutex::new(None));
         let put = Arc::clone(&answer);
         assert!(
-            self.page_task(move |page| {
+            self.page_call(move |page| {
                 *put.lock() = Some(call(page));
                 PageUpdate::Nothing
             }),
@@ -1243,10 +1261,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // nothing was posted for (`render_page`).
         let told = self.display_scale == Some(scale);
         if !told {
-            self.page_task(move |page| {
-                page.set_display_scale(scale);
-                PageUpdate::Resized
-            });
+            self.send_page(PageCommand::Scale(scale));
         }
         if self.display_scale == Some(scale) {
             return;
@@ -1346,10 +1361,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let told = (self.device_viewport.width, self.device_viewport.height) == (screen.width, screen.height)
             && self.resolve_page_scale() == self.page_scale;
         if page_shown && !told {
-            self.page_task(move |page| {
-                page.set_viewport(screen);
-                PageUpdate::Resized
-            });
+            self.send_page(PageCommand::Viewport(screen));
         }
         self.device_viewport.width = screen.width;
         self.device_viewport.height = screen.height;
@@ -1383,7 +1395,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         }
         self.media_overrides = overrides;
         // The document half keeps its own, shown or not, and styles a page it shows again.
-        self.page_do(move |page| page.set_media_overrides(overrides));
+        self.send_page(PageCommand::Media(overrides));
         self.restyle_for_media();
     }
 
@@ -1396,7 +1408,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             return;
         }
         self.dpr_override = dpr;
-        self.page_do(move |page| page.set_device_pixel_ratio(dpr));
+        self.send_page(PageCommand::DevicePixelRatio(dpr));
         self.restyle_for_media();
     }
 
@@ -1484,10 +1496,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // its thread it may hold a shorter page than the frame here (a render posted before
         // this): it clamps to that, and the tab takes where it put the page.
         if self.page_shown() {
-            self.page_task(move |page| {
-                page.set_scroll(x, y);
-                PageUpdate::Clamped(page.scroll_xy())
-            });
+            self.send_page(PageCommand::Scroll { x, y });
         }
     }
 
@@ -1542,14 +1551,14 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// How many device pixels a CSS pixel of the page is drawn over, when that is more than the
     /// raster scale: a zoomed-in page shows a scroll the raster scale would round away.
     pub fn set_scroll_scale(&mut self, scale: f64) {
-        self.page_do(move |page| page.set_scroll_scale(scale));
+        self.send_page(PageCommand::ScrollScale(scale));
         self.scroll_scale = if scale.is_finite() { scale } else { 1.0 };
     }
 
     /// Reset scroll to the top (called on navigation).
     pub fn reset_scroll(&mut self) {
         self.scroll_from = self.seq + 1;
-        self.page_do(DocumentState::reset_scroll);
+        self.send_page(PageCommand::ResetScroll);
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
     }
@@ -1580,7 +1589,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     #[inline]
     /// Attribute this context's pipeline timings to `scope` (one navigation).
     pub(crate) fn set_timing_scope(&mut self, scope: Option<gosub_shared::timing::ScopeId>) {
-        self.page_do(move |page| page.timing_scope = scope);
+        self.send_page(PageCommand::TimingScope(scope));
         self.timing_scope = scope;
     }
 
@@ -1592,7 +1601,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// engine's knowledge changed; internal callers should record the narrowest [`Damage`] they
     /// can instead.
     pub fn invalidate_render(&mut self) {
-        self.page_do(DocumentState::invalidate_render);
+        self.send_page(PageCommand::InvalidateRender);
         self.damage.rebuild();
     }
 
@@ -1606,7 +1615,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         if self.page_shown() {
             let landed = self.media_store.take_completed();
             if landed {
-                self.page_do(DocumentState::media_landed);
+                self.send_page(PageCommand::MediaLanded);
             }
             return landed;
         }
@@ -1695,11 +1704,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let (screen, scroll) = (self.device_viewport, (self.scroll_x, self.scroll_y));
         // the page is where the tab has it now, whatever a scroll posted before answers
         self.scroll_from = self.seq + 1;
-        let shown = self.page_do(move |page| {
-            page.hover_rerenders = hover_rerenders;
-            page.set_viewport(screen);
-            (page.scroll_x, page.scroll_y) = scroll;
-            page.invalidate_render();
+        let shown = self.send_page(PageCommand::TakeOver {
+            hover_rerenders,
+            screen,
+            scroll,
         });
         if shown {
             self.local_fallback = true;
@@ -1723,15 +1731,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let renders_at = self.remote_epoch();
         self.handovers += 1;
         let handover = self.handovers;
-        let asked = self.page_task(move |page| {
-            page.drop_render();
-            PageUpdate::HandedBack {
-                handover,
-                renders_at,
-                scroll: page.scroll_xy(),
-                owed: page.damage.level(),
-            }
-        });
+        let asked = self.send_page(PageCommand::HandBack { handover, renders_at });
         if !asked {
             return;
         }
@@ -2526,30 +2526,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 .then_some(InputTaken::Renderer);
         }
         // A document parsed here takes its input whether or not a renderer shows it (see
-        // `show_document_half`).
-        let provenance = InputProvenance::of(&event);
-        // A pointer move that resizes a textarea lays the page out again: the frame tick paces
-        // those, as the tab worker does for one answered here.
-        let paced = matches!(event, crate::fork_server::protocol::InputEvent::PointerMove { .. });
-        // The page's scripts see the mouse first (see `mouse`)
-        let thread = self.page.as_mut()?;
-        let take = move |page: &mut DocumentState<C>, scripts: &mut crate::engine::script::Scripts<'_>| {
-            // What this event changed, not what was pending before it: a half a renderer stands
-            // in for keeps the damage it was made with.
-            let before = page.damage.reports();
-            let effects = page.input_with_scripts(event, scripts);
-            let changed = page.damage.reports() != before;
-            PageUpdate::Effects {
-                provenance,
-                effects,
-                changed: changed.then_some(if paced { Repaint::Paced } else { Repaint::Now }),
-            }
-        };
-        // a thread that is gone says so when the replies are taken
-        if let Ok(seq) = thread.post_with_scripts(take) {
-            self.seq = seq;
-        }
-        Some(InputTaken::Posted)
+        // `show_document_half`). The page's scripts see the mouse first (see `mouse`).
+        self.send_page(PageCommand::Input(event)).then_some(InputTaken::Posted)
     }
 
     /// A form a page's script submitted (a submit button's `click()`, its `submit` event not
@@ -2560,30 +2538,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         form: gosub_shared::node::NodeId,
         submitter: Option<gosub_shared::node::NodeId>,
     ) {
-        let request = move |page: &mut DocumentState<C>| {
-            let doc = page.document()?.clone();
-            let base = doc.url()?;
-            crate::engine::form::submission(&doc, &page.interaction_snapshot(), form, submitter, &base)
-        };
-        // asked for by no input the user made
-        let provenance = InputProvenance {
-            pointer: false,
-            chord: ClipboardChord::None,
-            scroll_key: None,
-        };
-        self.page_task(move |page| PageUpdate::Effects {
-            provenance,
-            effects: request(page)
-                .map(|submission| crate::fork_server::protocol::Effect::Navigate {
-                    url: submission.url.to_string(),
-                    post: submission.post,
-                    body: submission.body,
-                    referrer_policy: submission.referrer_policy.map(Into::into),
-                })
-                .into_iter()
-                .collect(),
-            changed: None,
-        });
+        self.send_page(PageCommand::SubmitForm { form, submitter });
     }
 
     /// The document moved from `old_url` to another entry of its own, at `new_url`, without a
@@ -2592,36 +2547,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// when the fragment changed (HTML 7.4.6.2, "update document for history step
     /// application"), and `location` says the new URL.
     pub(crate) fn same_document_navigated(&mut self, old_url: String, new_url: String, state: Option<u64>) {
-        use crate::engine::input::EventHost as _;
-        use gosub_interface::script::{DomEvent, EventDetail, EventTarget};
-        let fragment = |url: &str| url.split_once('#').map(|(_, fragment)| fragment.to_owned());
-        let hashchange = fragment(&old_url) != fragment(&new_url);
-        let fire = move |page: &mut DocumentState<C>| {
-            let before = page.damage.reports();
-            let url = new_url.clone();
-            page.fire(DomEvent::new(
-                EventTarget::Window,
-                "popstate",
-                false,
-                false,
-                EventDetail::PopState { url, state },
-            ));
-            if hashchange {
-                page.fire(DomEvent::new(
-                    EventTarget::Window,
-                    "hashchange",
-                    false,
-                    false,
-                    EventDetail::HashChange { old_url, new_url },
-                ));
-            }
-            if page.damage.reports() != before {
-                PageUpdate::Changed(Repaint::Now)
-            } else {
-                PageUpdate::Nothing
-            }
-        };
-        self.page_task(fire);
+        self.send_page(PageCommand::SameDocument {
+            old_url,
+            new_url,
+            state,
+        });
     }
 
     /// What the answers of the document half on its thread asked of the tab worker since the
@@ -2758,15 +2688,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             }
             // an internal page whose renderer just failed: the document half renders it
         }
-        self.render_page(DocumentState::rebuild_pipeline_cache_if_needed);
+        self.render_page(RenderKind::List);
         self.composited_scroll();
     }
 
-    /// Have the document half that shows the page render with `render`, posted to its thread:
+    /// Have the document half that shows the page make a render of `kind`, posted to its thread:
     /// the frame is taken when the reply is applied, and the one held is composited until then.
     /// Not posted again behind one with nothing posted between them. A relayout that left the
     /// page shorter than the scroll offset comes back with it, and the tab follows the offset.
-    fn render_page(&mut self, render: fn(&mut DocumentState<C>)) {
+    fn render_page(&mut self, kind: RenderKind) {
         // Nothing posted since the last render: it covers what there is to render, unless its
         // answer says it left some.
         if let Some(last) = self.render_post {
@@ -2775,11 +2705,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 return;
             }
         }
-        self.page_task(move |page| {
-            render(page);
-            page.take_scroll_clamped()
-                .map_or(PageUpdate::Nothing, PageUpdate::Clamped)
-        });
+        self.send_page(PageCommand::Render(kind));
         self.render_post = Some(RenderPost {
             seq: self.seq,
             covers: self.seq,
@@ -2824,7 +2750,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 return;
             }
             if needs_render {
-                self.render_page(DocumentState::rebuild_pipeline_cache_if_needed);
+                self.render_page(RenderKind::List);
             }
             self.raster_dirty = false;
         }
@@ -2883,7 +2809,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// renderer (the tab worker starts none for them), so only the epoch moves.
     pub fn rebuild_scene_cache_if_needed(&mut self) {
         if self.page_shown() {
-            self.render_page(DocumentState::rebuild_scene_cache_if_needed);
+            self.render_page(RenderKind::Scene);
             self.composited_scroll();
             return;
         }
@@ -3059,10 +2985,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// Post a zoom tile fill for `view` to the document half on its thread.
     fn post_zoom_fill(&mut self, view: CompositeView, settled: bool) {
         let before = self.seq;
-        self.page_task(move |page| {
-            let changed = page.update_zoom_tiles(&view, settled, true);
-            PageUpdate::ZoomTiles(changed.then(|| (page.content_generation, page.zoom_tiles.clone())))
-        });
+        self.send_page(PageCommand::ZoomFill { view, settled });
         if self.seq == before {
             return;
         }
@@ -3150,13 +3073,13 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         if self.acked < self.autofocus_asked || !self.facts.is_some_and(|facts| facts.autofocus_pending) {
             return;
         }
-        self.page_task(|page| PageUpdate::Autofocused(page.flush_autofocus()));
+        self.send_page(PageCommand::FlushAutofocus);
         // a thread that refused it is gone: it is not posted again
         self.autofocus_asked = self.seq.max(self.acked + 1);
     }
 
     pub fn end_drag(&mut self) {
-        self.page_do(DocumentState::end_drag);
+        self.send_page(PageCommand::EndDrag);
     }
 
     pub fn is_resizing(&self) -> bool {
@@ -3191,16 +3114,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         if !self.wheel_may_go_to_page(vp_x, vp_y) {
             return None;
         }
-        let delta_y = f64::from(wheel.delta_y);
-        let turn = move |page: &mut DocumentState<C>| {
-            page.popup_scroll(vp_x, vp_y, delta_y) || page.area_scroll(vp_x, vp_y, delta_y)
-        };
-        self.page_task(move |page| {
-            if turn(page) {
-                PageUpdate::Changed(Repaint::Now)
-            } else {
-                PageUpdate::WheelNotTaken(wheel)
-            }
+        self.send_page(PageCommand::Wheel {
+            x: vp_x,
+            y: vp_y,
+            wheel,
         })
         .then_some(InputTaken::Posted)
     }
@@ -3303,13 +3220,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.hover_cursor = hover.cursor;
         let link = hover.link.clone();
         // a repaint it asks for comes with the reply
-        self.page_task(move |page| {
-            if page.hover(hover) {
-                PageUpdate::Changed(Repaint::Paced)
-            } else {
-                PageUpdate::Nothing
-            }
-        });
+        self.send_page(PageCommand::Pointer(hover));
         (false, url_changed, link)
     }
 
@@ -3317,19 +3228,13 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// regions gave: its input layer reads the link under the pointer (`cursor_at`), and it
     /// holds the hover when it renders the page itself (`show_document_half`).
     fn share_hover(&mut self) {
-        let (leaf, link, policy, cursor) = (
-            self.hover_leaf,
-            self.hover_link_url.clone(),
-            self.hover_link_policy,
-            self.hover_cursor,
-        );
-        self.page_do(move |page| {
-            page.hover_leaf = leaf;
-            page.hover_layout_element = None;
-            page.hover_link_url = link;
-            page.hover_link_policy = policy;
-            page.hover_cursor = cursor;
-        });
+        self.send_page(PageCommand::ShareHover(document::Hover {
+            leaf: self.hover_leaf,
+            element: None,
+            link: self.hover_link_url.clone(),
+            link_policy: self.hover_link_policy,
+            cursor: self.hover_cursor,
+        }));
     }
 
     /// `update_hover` for a page this tab does not lay out.
@@ -3991,7 +3896,7 @@ pub(crate) struct PageNotes {
 
 /// A wheel turn offered to the page ([`BrowsingContext::page_wheel`]), in page pixels, as the
 /// page scrolls by it when nothing under the pointer takes it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PageWheel {
     pub delta_x: f32,
     pub delta_y: f32,
@@ -4554,7 +4459,7 @@ mod tests {
     ) -> R {
         let answer = std::sync::Arc::new(parking_lot::Mutex::new(None));
         let put = std::sync::Arc::clone(&answer);
-        ctx.page_task(move |page| {
+        ctx.page_call(move |page| {
             *put.lock() = Some(call(page));
             super::PageUpdate::Nothing
         });

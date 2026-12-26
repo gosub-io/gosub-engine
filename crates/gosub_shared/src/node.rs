@@ -1,7 +1,9 @@
 use derive_more::Display;
 
 /// A `NodeID` is a unique identifier for a node in a node tree.
-#[derive(Clone, Copy, Debug, Default, Display, Eq, Hash, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Default, Display, Eq, Hash, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub struct NodeId(usize);
 
 impl From<NodeId> for usize {

@@ -48,7 +48,7 @@ pub struct DevicePixelRatio(pub f64);
 ///
 /// A [`Viewport`] describes the rectangular region of a page that should be
 /// rendered, defined by its top-left corner `(x, y)` and pixel `width`/`height`.
-#[derive(Clone, Eq, PartialEq, Copy)]
+#[derive(Clone, Eq, PartialEq, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Viewport {
     pub x: i32,
     pub y: i32,
