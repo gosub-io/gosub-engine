@@ -31,7 +31,11 @@ naming, because the code defends them everywhere:
 - **Page content never renders in the broker.** Once renderer isolation is on, a
   failed out-of-process render leaves the tab blank and tells the embedder
   (`EngineEvent::RendererCrashed`) rather than quietly running the page in the
-  trusted process. Only the engine's own `gosub:`/`about:` pages are exempt.
+  trusted process. The engine's own pages, as its page registry serves them for
+  a `gosub:`/`about:` navigation, are not page content: they are always parsed
+  and rendered in the broker and never go to a renderer. HTML an embedder hands
+  over with `LoadHtml` is page content whatever its base URL, `about:` included,
+  and goes to a renderer like any other page.
 
 ## The process model
 
@@ -238,8 +242,10 @@ the tiers and why they exist.
    rasterizer the renderer tier is not started at all (warning, in-process
    rendering) rather than producing geometry without pixels.
    Tip from the test embedder (`examples/mini-browser`): use the *null* backend
-   for the embedder's own rendering, so that if the isolated path ever broke and
-   fell back, tabs would go blank rather than quietly rendering unisolated.
+   for the embedder's own rendering, so that if the isolated path ever broke,
+   tabs would go blank rather than quietly rendering unisolated. The engine's
+   own pages, rendered in the broker, are then rasterized with the same forked
+   rasterizer and arrive as tiles like every other page.
 5. **Listen for `EngineEvent::RendererCrashed { zone_id, site, tabs, error }`.**
    A dead renderer is replaced transparently on its tabs' next render — most
    pages recover on their own — but the embedder may want to show something

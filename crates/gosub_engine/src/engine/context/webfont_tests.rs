@@ -31,7 +31,7 @@ fn page_at(width: u32, ready: bool) -> (Ctx, Arc<Mutex<Vec<String>>>) {
     let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
     doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
     doc.url = Some(Url::parse("http://test.local/page.html").unwrap_or_else(|_| unreachable!()));
-    ctx.set_test_document(Arc::new(doc), None);
+    ctx.set_test_document(Arc::new(doc));
 
     let registered = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&registered);

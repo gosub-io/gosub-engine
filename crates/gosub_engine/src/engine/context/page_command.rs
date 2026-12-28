@@ -41,12 +41,8 @@ pub(crate) enum PageCommand {
     InvalidateRender,
     /// A media fetch the document half shares the store of has landed.
     MediaLanded,
-    /// Kept-back web fonts landed: register the ones that apply now. A document half that does
-    /// not show the page is laid out for `screen` first, since it does not follow the screen.
-    FontsLanded {
-        shown: bool,
-        screen: Viewport,
-    },
+    /// Kept-back web fonts landed: register the ones that apply now.
+    FontsLanded,
     Input(InputEvent),
     /// A wheel turn at a viewport point, for an open dropdown or a scrolling textarea under it.
     Wheel {
@@ -76,23 +72,6 @@ pub(crate) enum PageCommand {
     },
     FlushAutofocus,
     Diagnostics,
-    /// The renderer process failed to show the page: the document half shows it, at the
-    /// screen and scroll the tab has.
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    TakeOver {
-        hover_rerenders: bool,
-        screen: Viewport,
-        scroll: (f64, f64),
-    },
-    /// The renderer shows the page again; `handover` and `renders_at` come back with the answer.
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    HandBack {
-        handover: u64,
-        renders_at: u64,
-    },
-    /// The hover the renderer's regions gave, for the document half's input layer. Its layout
-    /// element is not shared: the renderer's layout is not this half's.
-    ShareHover(Hover),
 }
 
 /// What a render builds.
@@ -117,11 +96,11 @@ impl<C: RenderConfiguration> DocumentState<C> {
         match command {
             PageCommand::Viewport(screen) => {
                 self.set_viewport(screen);
-                PageUpdate::Resized
+                PageUpdate::Nothing
             }
             PageCommand::Scale(scale) => {
                 self.set_display_scale(scale);
-                PageUpdate::Resized
+                PageUpdate::Nothing
             }
             PageCommand::Media(overrides) => {
                 self.set_media_overrides(overrides);
@@ -155,13 +134,9 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 self.media_landed();
                 PageUpdate::Nothing
             }
-            PageCommand::FontsLanded { shown, screen } => {
-                // a face's media condition is decided against the screen of now
-                if !shown {
-                    self.set_viewport(screen);
-                }
+            PageCommand::FontsLanded => {
                 if self.register_landed_fonts() {
-                    PageUpdate::FontsLanded { shown }
+                    PageUpdate::Changed(Repaint::Later)
                 } else {
                     PageUpdate::Nothing
                 }
@@ -171,8 +146,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 // A pointer move that resizes a textarea lays the page out again: the frame tick
                 // paces those.
                 let paced = matches!(event, InputEvent::PointerMove { .. });
-                // What this event changed, not what was pending before it: a half a renderer
-                // stands in for keeps the damage it was made with.
+                // What this event changed, not what was pending before it.
                 let before = self.damage.reports();
                 let effects = self.input_with_scripts(event, scripts);
                 let changed = self.damage.reports() != before;
@@ -230,36 +204,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
             } => self.same_document(old_url, new_url, state),
             PageCommand::FlushAutofocus => PageUpdate::Autofocused(self.flush_autofocus()),
             PageCommand::Diagnostics => PageUpdate::Diagnostics(self.page_diagnostics()),
-            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-            PageCommand::TakeOver {
-                hover_rerenders,
-                screen,
-                scroll,
-            } => {
-                self.hover_rerenders = hover_rerenders;
-                self.set_viewport(screen);
-                (self.scroll_x, self.scroll_y) = scroll;
-                self.invalidate_render();
-                PageUpdate::Nothing
-            }
-            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-            PageCommand::HandBack { handover, renders_at } => {
-                self.drop_render();
-                PageUpdate::HandedBack {
-                    handover,
-                    renders_at,
-                    scroll: self.scroll_xy(),
-                    owed: self.damage.level(),
-                }
-            }
-            PageCommand::ShareHover(hover) => {
-                self.hover_leaf = hover.leaf;
-                self.hover_layout_element = None;
-                self.hover_link_url = hover.link;
-                self.hover_link_policy = hover.link_policy;
-                self.hover_cursor = hover.cursor;
-                PageUpdate::Nothing
-            }
         }
     }
 
