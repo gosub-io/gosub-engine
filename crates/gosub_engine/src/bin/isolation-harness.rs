@@ -965,6 +965,9 @@ fn engine_proxy() -> i32 {
             if private.load(Ordering::SeqCst) != 0 {
                 return Err("a public page got to a server on localhost".to_string());
             }
+            if asked.lock().iter().any(|host| host == "localhost") {
+                return Err("a public page's request for localhost went to the proxy".to_string());
+            }
             Ok(())
         };
         let result = async {

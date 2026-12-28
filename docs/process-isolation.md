@@ -486,6 +486,10 @@ navigation that produced it), never from anything the requester sent.
   used for that document's loads once the tab commits it - never by resolving
   its host again. A response that came through a proxy, or from no connection,
   places only an IP-literal host; a named one is public.
+  Behind a proxy that resolves the names, the engine never sees the address a
+  name stands for, so there this holds only for IP literals, `localhost` and
+  the proxy's own name: any other name that leads into the proxy's network
+  gets through, unless the proxy refuses it.
 - **Opaque-response blocking** (`net::orb`). A cross-origin response body only
   reaches a renderer when it is something a page may embed: images, media,
   CSS, scripts, fonts. HTML, JSON and XML - by declared type, or by what the
