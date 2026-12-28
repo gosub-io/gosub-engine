@@ -487,6 +487,108 @@ async fn a_query_looks_the_proxys_name_up_once() {
     assert_eq!(own.asked(), ["proxy.test"]);
 }
 
+/// Answers until `error` is set.
+#[derive(Default)]
+struct Until {
+    error: Mutex<Option<ResolveError>>,
+    asked: Mutex<usize>,
+}
+
+impl Resolver for Until {
+    fn resolve(&self, _name: &Name, _purpose: Purpose) -> Resolving {
+        *self.asked.lock() += 1;
+        let result = match self.error.lock().clone() {
+            Some(error) => Err(error),
+            None => Ok(crate::fixed(vec![ANSWER], crate::Source::System)),
+        };
+        Box::pin(async move { result })
+    }
+
+    fn flush(&self) {}
+}
+
+/// The DNS server can no longer be reached but through the proxy: the lookup of the proxy's
+/// name gets no answer, and its last addresses are used on. Not when the answer is that the
+/// name is gone, and not for a proxy never found.
+#[tokio::test]
+async fn a_proxy_found_before_is_used_on_when_its_name_gets_no_answer() {
+    let away = SocketAddr::new(AWAY_IP, 53);
+    for (error, kept) in [
+        (ResolveError::Timeout, true),
+        (ResolveError::Upstream("unreachable".into()), true),
+        (ResolveError::FallbackPending, true),
+        (ResolveError::NotFound, false),
+        (ResolveError::NoAddresses, false),
+        (ResolveError::Blocked, false),
+    ] {
+        for mode in ["nameservers", "doh", "dot"] {
+            let own = Arc::new(Until::default());
+            let (route, resolver, asked) = behind_a_proxy(mode, own.clone()).await;
+            *own.error.lock() = Some(error.clone());
+            assert!(route.proxies_resolve(&[away]).await.is_err(), "{error:?}: never found");
+            *own.error.lock() = None;
+            assert!(lookup(&*resolver, "a.test", Purpose::Page).await.is_ok(), "{mode}");
+
+            *own.error.lock() = Some(error.clone());
+            let before = *own.asked.lock();
+            for name in ["b.test", "c.test"] {
+                let page = lookup(&*resolver, name, Purpose::Page).await;
+                assert_eq!(page.is_ok(), kept, "{mode}, {error:?}: {page:?}");
+            }
+            // The second query does not wait for the lookup to fail again.
+            let lookups = *own.asked.lock() - before;
+            assert_eq!(lookups, if kept { 1 } else { 2 }, "{mode}, {error:?}");
+            assert_eq!(names(&asked).len(), if kept { 3 } else { 1 }, "{mode}, {error:?}");
+
+            // Once the answer was that the name is gone, no later failure brings it back.
+            *own.error.lock() = Some(ResolveError::Timeout);
+            let later = lookup(&*resolver, "d.test", Purpose::Page).await;
+            assert_eq!(later.is_ok(), kept, "{mode}, {error:?}: {later:?}");
+        }
+    }
+}
+
+/// A resolver of `mode` behind the proxy `proxy.test`, whose name `own` looks up; its route,
+/// and the names its server is asked.
+async fn behind_a_proxy(mode: &str, own: Arc<dyn Resolver>) -> (Arc<Route>, Arc<dyn Resolver>, Asked) {
+    if mode == "nameservers" {
+        let (server, asked) = nameserver(false).await;
+        let proxies = covering(&proxy("proxy.test", server, Behaviour::Connect)).unwrap();
+        let route = Arc::new(Route::new(proxies, own, None, false));
+        let remote = config(&[("dns.mode", "nameservers"), ("dns.remote.nameservers", AWAY)]).remote;
+        let resolver = Hickory::new(&remote, Some(Arc::clone(&route))).unwrap();
+        return (route, Arc::new(resolver), asked);
+    }
+    let doh = mode == "doh";
+    let (server, ca, asked) = secure_server(doh).await;
+    let proxies = covering(&proxy("proxy.test", server, Behaviour::Connect)).unwrap();
+    let route = Arc::new(Route::new(proxies, own, Some("dns.test".into()), doh));
+    let in_use = ProxyUse {
+        in_use: true,
+        route: Some(Arc::clone(&route)),
+    };
+    let remote = secure_config(doh, AWAY, "off", 4443, ca).remote;
+    let resolver = Secure::new(&remote, doh, None, in_use, Fake::new(ANSWER)).unwrap();
+    (route, Arc::new(resolver), asked)
+}
+
+/// The last addresses are used on for a while only: then the name is looked up again, and a
+/// new address is taken.
+#[tokio::test]
+async fn a_proxy_that_is_used_on_is_looked_up_again_later() {
+    let proxy = proxy("proxy.test", SocketAddr::from(([127, 0, 0, 1], 1)), Behaviour::Hang);
+    let own = Arc::new(Until::default());
+    let mut route = Route::new(covering(&proxy).unwrap(), own.clone(), None, false);
+    route.lookup_again = Duration::ZERO;
+    let away = SocketAddr::new(AWAY_IP, 53);
+    for (error, lookups) in [(None, 1), (Some(ResolveError::Timeout), 2), (None, 3)] {
+        *own.error.lock() = error.clone();
+        assert_eq!(route.proxies_resolve(&[away]).await, Ok(()));
+        assert_eq!(*own.asked.lock(), lookups);
+        assert_eq!(route.found.lock().as_ref().unwrap().again.is_some(), error.is_some());
+    }
+}
+
 /// The proxy of each server is named after it; the lookup of one name waits for the user.
 struct Each;
 

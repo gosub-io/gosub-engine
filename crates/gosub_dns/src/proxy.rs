@@ -14,11 +14,15 @@ use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// How long a tunnel may take when hickory gives no limit; its own for a direct connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the last addresses of a proxy are used after a lookup of its name got no answer,
+/// before the next one.
+const LOOKUP_AGAIN: Duration = Duration::from_secs(30);
 
 /// A DNS server that is about to be connected to.
 #[derive(Debug, Clone, Copy)]
@@ -74,7 +78,16 @@ pub(crate) struct Route {
     pub(crate) https: bool,
     /// The proxy whose name was looked up before the last query, and its addresses: the
     /// connection does not ask again, on the time the DNS server has to answer.
-    found: Mutex<Option<(String, Vec<SocketAddr>)>>,
+    found: Mutex<Option<Found>>,
+    /// [`LOOKUP_AGAIN`].
+    lookup_again: Duration,
+}
+
+struct Found {
+    host: String,
+    addrs: Vec<SocketAddr>,
+    /// Not looked up again before this: the last lookup got no answer.
+    again: Option<Instant>,
 }
 
 impl Route {
@@ -85,6 +98,7 @@ impl Route {
             name,
             https,
             found: Mutex::default(),
+            lookup_again: LOOKUP_AGAIN,
         }
     }
 
@@ -106,6 +120,9 @@ impl Route {
     /// them do not resolve. Asked before a query: found out while connecting, it would look as
     /// if the DNS server could not be reached, and the names of pages could go to the system's
     /// resolver for it.
+    ///
+    /// A name that resolved before and now gets no answer keeps its addresses: the DNS server
+    /// may be out of reach but for the proxy.
     pub(crate) async fn proxies_resolve(&self, servers: &[SocketAddr]) -> Result<(), ResolveError> {
         let mut hosts: Vec<String> = Vec::new();
         for server in servers {
@@ -119,11 +136,20 @@ impl Route {
         }
         let mut failed = None;
         for host in hosts {
+            let waits = |found: &Found| found.host == host && found.again.is_some_and(|again| Instant::now() < again);
+            if self.found.lock().as_ref().is_some_and(waits) {
+                return Ok(());
+            }
             match lookup(&*self.own, &host, Purpose::Proxy).await {
                 Ok(answer) => {
-                    *self.found.lock() = Some((host, answer.addrs));
+                    *self.found.lock() = Some(Found {
+                        host,
+                        addrs: answer.addrs,
+                        again: None,
+                    });
                     return Ok(());
                 }
+                Err(e) if self.keeps(&host, &e) => return Ok(()),
                 // The user is asked about the proxy's name; the page waits for that answer.
                 Err(ResolveError::FallbackPending) => failed = Some(ResolveError::FallbackPending),
                 Err(e) => {
@@ -136,11 +162,34 @@ impl Route {
         failed.map_or(Ok(()), Err)
     }
 
+    /// Whether the last addresses of `host` are used on after its lookup failed with `error`.
+    /// Not when the answer was that there are none: then they are forgotten.
+    fn keeps(&self, host: &str, error: &ResolveError) -> bool {
+        let mut found = self.found.lock();
+        let Some(last) = found.as_mut().filter(|found| found.host == host) else {
+            return false;
+        };
+        let unanswered = matches!(
+            error,
+            ResolveError::Timeout | ResolveError::Upstream(_) | ResolveError::FallbackPending
+        );
+        if unanswered {
+            last.again = Some(Instant::now() + self.lookup_again);
+        } else {
+            *found = None;
+        }
+        unanswered
+    }
+
     async fn tunnel(&self, proxy: &dyn Proxy, server: SocketAddr) -> Result<Tunnel, Error> {
         let host = proxy.host();
-        let found = self.found.lock().clone().filter(|(name, _)| name == host);
+        let found = self
+            .found
+            .lock()
+            .as_ref()
+            .and_then(|found| (found.host == host).then(|| found.addrs.clone()));
         let addrs = match found {
-            Some((_, addrs)) => addrs,
+            Some(addrs) => addrs,
             None => {
                 lookup(&*self.own, host, Purpose::Proxy)
                     .await
