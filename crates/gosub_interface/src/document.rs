@@ -2,7 +2,7 @@ use crate::config::HasCssSystem;
 use crate::css3::CssSystem;
 use crate::node::{NodeType, QuirksMode, ShadowRootInit};
 use gosub_shared::attributes::Attributes;
-use gosub_shared::byte_stream::Location;
+use gosub_shared::byte_stream::{Encoding, Location};
 use gosub_shared::node::NodeId;
 use std::fmt::{Debug, Display};
 use url::Url;
@@ -196,6 +196,11 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
 
     fn quirks_mode(&self) -> QuirksMode;
     fn set_quirks_mode(&mut self, mode: QuirksMode);
+
+    /// The encoding the document's source was in: what a stylesheet it refers to is read in,
+    /// when nothing else says how that one is encoded.
+    fn encoding(&self) -> Encoding;
+    fn set_encoding(&mut self, encoding: Encoding);
 
     fn doctype(&self) -> DocumentType;
     fn set_doctype(&mut self, doctype: DocumentType);

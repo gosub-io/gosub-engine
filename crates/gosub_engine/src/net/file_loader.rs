@@ -214,13 +214,14 @@ async fn open_regular(path: &Path) -> std::io::Result<(tokio::fs::File, std::fs:
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// `Content-Type` by file extension. `application/octet-stream` for anything unknown,
-/// which routes into the download offer like a server would trigger it.
+/// which routes into the download offer like a server would trigger it. A stylesheet gets no
+/// `charset`: that would be a guess, and it would go before the `@charset` in the file.
 fn content_type_for(path: &Path) -> &'static str {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let ext = ext.cow_to_ascii_lowercase();
     match ext.as_ref() {
         "html" | "htm" | "xhtml" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
+        "css" => "text/css",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "json" => "application/json",
         "txt" | "text" | "log" | "md" | "rs" | "toml" | "yaml" | "yml" | "ini" | "csv" => "text/plain; charset=utf-8",
@@ -525,7 +526,7 @@ mod tests {
             .build();
         match serve(&req, true, observer()).await {
             FetchResult::Buffered { meta, .. } => {
-                assert_eq!(meta.content_type.as_deref(), Some("text/css; charset=utf-8"));
+                assert_eq!(meta.content_type.as_deref(), Some("text/css"));
             }
             other => panic!("expected buffered response, got {other:?}"),
         }

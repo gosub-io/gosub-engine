@@ -232,7 +232,7 @@ mod script_tests {
     use super::*;
     use crate::document::builder::DocumentBuilderImpl;
     use crate::document::document_impl::DocumentImpl;
-    use crate::parser::{Html5ParserOptions, StylesheetSource};
+    use crate::parser::{FetchedStylesheet, Html5ParserOptions, StylesheetSource};
     use gosub_css3::system::Css3System;
     use gosub_interface::config::HasCssSystem;
     use gosub_interface::script::ScriptHost;
@@ -660,7 +660,7 @@ mod script_tests {
     struct Sheets(Arc<Mutex<Vec<Call>>>);
 
     impl StylesheetSource for Sheets {
-        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>> {
+        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<FetchedStylesheet>> {
             self.0.lock().push(Call::Sheets(urls.to_vec()));
             vec![None; urls.len()]
         }

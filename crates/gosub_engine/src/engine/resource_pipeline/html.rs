@@ -11,6 +11,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
+use gosub_html5::parser::FetchedStylesheet;
 use gosub_shared::timing_guard;
 use gosub_sonar::ReferrerPolicy;
 use http::Method;
@@ -29,6 +30,21 @@ type ScriptBodies = Arc<Mutex<HashMap<String, std::collections::VecDeque<tokio::
 
 /// A fetched stylesheet, or script or web font. `None` when it could not be had.
 pub(crate) type SheetBody = Option<Fetched>;
+
+/// What a fetch brought, when it is something to use: a response with an ok status (Fetch: any
+/// 2xx) and a body.
+pub(crate) fn usable(result: FetchResult) -> SheetBody {
+    match result {
+        FetchResult::Buffered { meta, body } if (200..300).contains(&meta.status) && !body.is_empty() => {
+            Some(Fetched {
+                url: meta.final_url.to_string(),
+                content_type: meta.content_type.clone(),
+                bytes: body.to_vec(),
+            })
+        }
+        _ => None,
+    }
+}
 
 /// Hand a fetched stylesheet to the parse waiting for it, or tell the global hand-off what
 /// became of a resource somebody else may be waiting on. Exactly one of the two applies,
@@ -390,20 +406,11 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
                     Ok((child_handle, rx)) => {
                         child_handles.lock().push(child_handle);
 
-                        let delivered = match rx.await {
-                            Ok(FetchResult::Buffered { meta, body }) if meta.status == 200 && !body.is_empty() => {
-                                Some(Fetched {
-                                    url: meta.final_url.to_string(),
-                                    content_type: meta.content_type.clone(),
-                                    bytes: body.to_vec(),
-                                })
-                            }
-                            // Anything else -- a non-200, an empty body, a stream we did not
-                            // ask for, a cancellation -- leaves nothing to hand on. Say so
-                            // rather than staying silent, or a consumer waits out the timeout
-                            // for bytes that are never coming.
-                            _ => None,
-                        };
+                        // Anything not usable -- an error status, an empty body, a stream we
+                        // did not ask for, a cancellation -- leaves nothing to hand on. Say so
+                        // rather than staying silent, or a consumer waits out the timeout for
+                        // bytes that are never coming.
+                        let delivered = rx.await.ok().and_then(usable);
                         deliver(sheet_tx, nav_scope, &sub_url, delivered);
                     }
                     Err(e) => {
@@ -604,7 +611,7 @@ impl ParseSheetGate {
 }
 
 impl gosub_html5::parser::StylesheetSource for ParseSheetGate {
-    fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>> {
+    fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<FetchedStylesheet>> {
         // `block_on` from inside a `spawn_blocking` thread, which is allowed precisely
         // because it is not a runtime worker: this thread is meant to sit still. The same
         // call from a worker would deadlock the runtime it is waiting on.
@@ -615,7 +622,7 @@ impl gosub_html5::parser::StylesheetSource for ParseSheetGate {
                 let body = self
                     .body(waiting, url, crate::net::types::ResourceKind::Stylesheet)
                     .await;
-                out.push(body.map(|fetched| (fetched.url, fetched.bytes)));
+                out.push(body.map(stylesheet));
             }
             out
         })
@@ -633,6 +640,15 @@ impl gosub_html5::parser::ScriptSource for ParseSheetGate {
         ))?;
 
         Some(script_text(&fetched.bytes))
+    }
+}
+
+/// A fetched subresource as the stylesheet it was asked for as.
+fn stylesheet(fetched: Fetched) -> FetchedStylesheet {
+    FetchedStylesheet {
+        url: fetched.url,
+        content_type: fetched.content_type,
+        bytes: fetched.bytes,
     }
 }
 
@@ -781,27 +797,14 @@ fn insert_fetched_sheet<C: RenderConfiguration>(
     use gosub_interface::css3::{CssOrigin, CssSystem};
     use gosub_interface::document::Document as _;
 
-    let Some(Fetched {
-        url,
-        content_type,
-        bytes,
-    }) = body
-    else {
+    let Some(fetched) = body.map(stylesheet) else {
         log::warn!("Could not load external stylesheet from {url}");
         return false;
     };
-    let url = url.as_str();
-    match content_type {
-        Some(ref ct) if !ct.starts_with("text/css") => {
-            log::warn!("External stylesheet has unexpected content type: {ct}");
-        }
-        None => log::warn!("External stylesheet has no content type: {url}"),
-        _ => {}
-    }
-    let Ok(css) = String::from_utf8(bytes) else {
-        log::warn!("External stylesheet from {url} is not valid UTF-8");
+    let Some(css) = fetched.text_for::<C>(doc) else {
         return false;
     };
+    let url = fetched.url.as_str();
 
     let config = gosub_shared::config::ParserConfig {
         source: Some(url.to_string()),
@@ -879,14 +882,7 @@ pub(crate) async fn fetch_subresource_at(
         Err(_) => None,
     };
     crate::telemetry::net_load(url, Some(fetch.tab_id), started, result.as_ref());
-    match result {
-        Some(FetchResult::Buffered { meta, body }) if meta.status == 200 && !body.is_empty() => Some(Fetched {
-            url: meta.final_url.to_string(),
-            content_type: meta.content_type.clone(),
-            bytes: body.to_vec(),
-        }),
-        _ => None,
-    }
+    result.and_then(usable)
 }
 
 #[cfg(test)]
@@ -1114,6 +1110,142 @@ mod tests {
                     .map(|sheet| sheet.url.to_string())
                     .collect();
                 assert_eq!(urls, ["https://cdn.example.com/assets/style.css"], "{html}");
+            }
+        }
+    }
+
+    /// A page at `https://example.com/` that loads `sheet`, by each way a sheet gets into a
+    /// document: a link filled in after the parse, one a script waits for, and an `@import`.
+    fn pages_loading(sheet: &str) -> [String; 3] {
+        [
+            format!(r#"<link rel="stylesheet" href="{sheet}"><p>x</p>"#),
+            format!(r#"<link rel="stylesheet" href="{sheet}"><script>1</script><p>x</p>"#),
+            format!(r#"<style>@import "{sheet}";</style><p>x</p>"#),
+        ]
+    }
+
+    /// The author rules of `page` in debug form, when every fetch it makes is answered with
+    /// `status`, `content_type` and `css`.
+    async fn author_rules(page: &[u8], status: u16, content_type: Option<&str>, css: &[u8]) -> String {
+        use gosub_interface::css3::CssOrigin;
+        use gosub_interface::document::Document as _;
+
+        let (io_tx, mut rx) = mpsc::unbounded_channel::<IoCommand>();
+        let (content_type, css) = (content_type.map(str::to_string), Bytes::copy_from_slice(css));
+        tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                if let IoCommand::Fetch { req, reply_tx, .. } = cmd {
+                    let mut meta = test_meta(req.url.as_str());
+                    meta.status = status;
+                    meta.content_type.clone_from(&content_type);
+                    let body = css.clone();
+                    let _ = reply_tx.send(FetchResult::Buffered { meta, body });
+                }
+            }
+        });
+        let mut pipeline = HtmlPipelineImpl::<DefaultRenderConfig>::new(
+            ZoneId::new(),
+            TabId::new(),
+            io_tx,
+            None,
+            10 * 1024 * 1024,
+            Arc::new(Mutex::new(Default::default())),
+            false,
+        );
+        let (req, handle) = test_request("https://example.com/page.html");
+        let meta = test_meta("https://example.com/page.html");
+        let (doc, _, _) = HtmlPipeline::<DefaultRenderConfig>::parse_bytes(&mut pipeline, req, handle, meta, page)
+            .await
+            .expect("parses")
+            .into_parts();
+        let doc = doc.expect("parsed in-process");
+        let author = doc.stylesheets().iter().filter(|s| s.origin == CssOrigin::Author);
+        author.map(|s| format!("{:?}", s.rules)).collect()
+    }
+
+    /// HTML, "Link type stylesheet": a sheet that is not `text/css` does not apply, but for a
+    /// same-origin one in a quirks-mode document. One without a type does: `text/css` is the
+    /// default type of the link type.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stylesheet_applies_by_its_content_type() {
+        const SAME: &str = "/s.css";
+        const CROSS: &str = "https://cdn.test/s.css";
+        const STANDARDS: &str = "<!DOCTYPE html>";
+        for (doctype, sheet, content_type, applies) in [
+            (STANDARDS, SAME, Some("text/css"), true),
+            (STANDARDS, SAME, Some("Text/CSS ; charset=utf-8"), true),
+            (STANDARDS, CROSS, Some("text/css"), true),
+            (STANDARDS, SAME, None, true),
+            (STANDARDS, SAME, Some("text/plain"), false),
+            (STANDARDS, SAME, Some("text/css-like"), false),
+            (STANDARDS, CROSS, Some("text/plain"), false),
+            ("", SAME, Some("text/plain"), true),
+            ("", CROSS, Some("text/plain"), false),
+        ] {
+            for page in pages_loading(sheet) {
+                let page = format!("{doctype}{page}");
+                let rules = author_rules(page.as_bytes(), 200, content_type, b".marker { color: red }").await;
+                assert_eq!(
+                    rules.contains("marker"),
+                    applies,
+                    "{content_type:?} for {page}: {rules}"
+                );
+            }
+        }
+    }
+
+    /// Fetch's "ok status" is any 2xx.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stylesheet_applies_on_any_ok_status() {
+        for (status, applies) in [
+            (200, true),
+            (203, true),
+            (206, true),
+            (299, true),
+            (300, false),
+            (404, false),
+        ] {
+            for page in pages_loading("/s.css") {
+                let page = format!("<!DOCTYPE html>{page}");
+                let rules = author_rules(page.as_bytes(), status, Some("text/css"), b".marker { color: red }").await;
+                assert_eq!(rules.contains("marker"), applies, "{status} for {page}: {rules}");
+            }
+        }
+    }
+
+    /// css-syntax-3 3.2: a sheet is decoded by its byte order mark, its `Content-Type`, its
+    /// `@charset` or its document's encoding, and never thrown away for a byte that does not
+    /// decode.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stylesheet_is_decoded_by_what_names_its_encoding() {
+        let utf16: Vec<u8> = "\u{feff}.caf\u{e9} { color: red }"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let latin1 = b".caf\xe9 { color: red }".as_slice();
+        let latin1_page = "<!DOCTYPE html><meta charset=iso-8859-1>";
+        for (head, content_type, css, class) in [
+            ("<!DOCTYPE html>", "text/css; charset=windows-1252", latin1, "caf\u{e9}"),
+            ("<!DOCTYPE html>", "text/css", utf16.as_slice(), "caf\u{e9}"),
+            (
+                "<!DOCTYPE html>",
+                "text/css",
+                b"@charset \"windows-1252\";.caf\xe9 { color: red }",
+                "caf\u{e9}",
+            ),
+            (latin1_page, "text/css", latin1, "caf\u{e9}"),
+            ("<!DOCTYPE html>", "text/css", latin1, "caf\u{fffd}"),
+            (
+                "<!DOCTYPE html>",
+                "text/css",
+                ".caf\u{e9} { color: red }".as_bytes(),
+                "caf\u{e9}",
+            ),
+        ] {
+            for page in pages_loading("/s.css") {
+                let page = format!("{head}{page}");
+                let rules = author_rules(page.as_bytes(), 200, Some(content_type), css).await;
+                assert!(rules.contains(class), "{class} by {content_type} for {page}: {rules}");
             }
         }
     }

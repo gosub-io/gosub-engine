@@ -101,7 +101,7 @@ use formatting::ActiveElement;
 use scope::Scope;
 pub use scripts::ScriptSource;
 use scripts::ScriptTiming;
-pub use stylesheets::StylesheetSource;
+pub use stylesheets::{FetchedStylesheet, StylesheetSource};
 
 pub struct Html5ParserOptions {
     pub scripting_enabled: bool,
@@ -439,6 +439,7 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
 
         let context = document.url().map_or_else(|| "unknown".to_string(), |u| u.to_string());
 
+        document.set_encoding(stream.encoding());
         let tokenizer = Tokenizer::new(stream, None, error_logger.clone());
         let mut parser = Html5Parser::<C>::init(tokenizer, document, error_logger, options);
 
@@ -1472,10 +1473,16 @@ mod test {
     }
 
     impl StylesheetSource for RecordingSheets {
-        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>> {
+        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<FetchedStylesheet>> {
             self.asked.lock().extend(urls.iter().cloned());
             urls.iter()
-                .map(|url| Some((url.clone(), b"p { color: red; }".to_vec())))
+                .map(|url| {
+                    Some(FetchedStylesheet {
+                        url: url.clone(),
+                        content_type: Some("text/css".into()),
+                        bytes: b"p { color: red; }".to_vec(),
+                    })
+                })
                 .collect()
         }
     }
@@ -1630,6 +1637,33 @@ mod test {
         );
         assert_eq!(stream.encoding(), Encoding::UTF8);
         assert!(tree.contains('é'), "expected utf-8 decoding, got {tree}");
+    }
+
+    /// The document's encoding is that of its own source. A fragment parsed into it (what
+    /// `innerHTML` runs on) has another, and a `<meta charset>` in one changes nothing.
+    #[test]
+    fn a_fragment_leaves_the_encoding_of_its_document_alone() {
+        for (page, encoding) in [
+            ("<meta charset=iso-8859-1>", Encoding::Latin1),
+            ("<meta charset=utf-8>", Encoding::UTF8),
+        ] {
+            for fragment in ["<p>x</p>", "<meta charset=iso-8859-1>", "<meta charset=utf-8>"] {
+                let tentative = |html: &str| {
+                    let mut stream = ByteStream::new(Encoding::UTF8, None);
+                    stream.read_from_bytes(html.as_bytes()).unwrap();
+                    stream
+                };
+                let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+                Parser::parse_document(&mut tentative(page), &mut doc, None).unwrap();
+                assert_eq!(doc.encoding(), encoding, "{page}");
+
+                let context = doc.create_element("div", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+                for mut stream in [tentative(fragment), ByteStream::from_str(fragment, Encoding::UTF8)] {
+                    Parser::parse_fragment(&mut stream, &mut doc, context, None, Location::default()).unwrap();
+                    assert_eq!(doc.encoding(), encoding, "{fragment} in {page}");
+                }
+            }
+        }
     }
 }
 
