@@ -142,7 +142,7 @@ impl<'stream> Css3<'stream> {
         // One pool for the sheet: a value written by fifty rules is allocated once. It is
         // dropped when the parse ends; what it handed out lives on in the sheet.
         let mut pool = ValuePool::default();
-        let mut nesting_budget = NestingBudget::new();
+        let mut nesting_budget = NestingBudget::new(self.tokenizer.remaining_len());
         let emitted = self.parse_stylesheet_streaming(|node| {
             convert_node_into(node, &mut sheet, &mut layers, &mut pool, &mut nesting_budget);
         });
