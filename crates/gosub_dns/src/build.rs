@@ -74,13 +74,13 @@ pub fn build_asking_with(
         server.map(|server| server.name.clone()),
         config.mode == Mode::Doh,
     ));
-    let through = build_over(config, upstream(config, ask, proxy(Some(route)), system));
+    let through = build_over(config, upstream(config, ask, proxy(Some(Arc::clone(&route))), system));
     // Above the caches: an answer that came through the proxy is not one for the proxy's name.
     let both = |through, direct| -> Arc<dyn Resolver> {
         Arc::new(ByPurpose {
             through,
             direct,
-            own: Arc::clone(&own.cached),
+            route: Arc::clone(&route),
         })
     };
     Chains {

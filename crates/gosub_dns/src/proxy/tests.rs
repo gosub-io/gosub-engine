@@ -368,10 +368,11 @@ async fn the_dns_table_answers_the_proxys_own_name() {
 #[tokio::test]
 async fn each_purpose_has_its_resolver() {
     let (through, direct) = (Fake::new(ANSWER), Fake::new(ANSWER));
+    let route = Route::new(Arc::new(Unusable), direct.clone(), None, false);
     let both = ByPurpose {
         through: through.clone(),
         direct: direct.clone(),
-        own: direct.clone(),
+        route: Arc::new(route),
     };
     lookup(&both, "page.test", Purpose::Page).await.unwrap();
     lookup(&both, "proxy.test", Purpose::Proxy).await.unwrap();
@@ -586,6 +587,40 @@ async fn a_proxy_that_is_used_on_is_looked_up_again_later() {
         assert_eq!(route.proxies_resolve(&[away]).await, Ok(()));
         assert_eq!(*own.asked.lock(), lookups);
         assert_eq!(route.found.lock().as_ref().unwrap().again.is_some(), error.is_some());
+    }
+}
+
+/// A flush forgets the proxy's addresses, also those a lookup from before it finds later.
+#[tokio::test]
+async fn a_flush_forgets_the_proxys_addresses() {
+    let proxy = proxy(
+        "proxy.test",
+        SocketAddr::from(([127, 0, 0, 1], 1)),
+        Behaviour::Unreachable,
+    );
+    let go = Arc::new(tokio::sync::Notify::new());
+    let own = Fake::waiting(ANSWER, go.clone());
+    let route = Arc::new(Route::new(covering(&proxy).unwrap(), own.clone(), None, false));
+    let away = SocketAddr::new(AWAY_IP, 53);
+    let found = || route.found.lock().as_ref().map(|found| found.addrs.clone());
+
+    for flushed in [false, true] {
+        let running = tokio::spawn({
+            let route = Arc::clone(&route);
+            async move { route.proxies_resolve(&[away]).await }
+        });
+        let before = own.asked().len();
+        while own.asked().len() == before {
+            tokio::task::yield_now().await;
+        }
+        if flushed {
+            route.flush();
+        }
+        go.notify_one();
+        assert_eq!(running.await.unwrap(), Ok(()));
+        assert_eq!(found().is_some(), !flushed);
+        route.flush();
+        assert!(found().is_none());
     }
 }
 

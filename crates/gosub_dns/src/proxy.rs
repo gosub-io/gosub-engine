@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -79,6 +80,8 @@ pub(crate) struct Route {
     /// The proxy whose name was looked up before the last query, and its addresses: the
     /// connection does not ask again, on the time the DNS server has to answer.
     found: Mutex<Option<Found>>,
+    /// Counted under the lock of `found`: a lookup from before a flush leaves nothing there.
+    flushes: AtomicUsize,
     /// [`LOOKUP_AGAIN`].
     lookup_again: Duration,
 }
@@ -98,6 +101,7 @@ impl Route {
             name,
             https,
             found: Mutex::default(),
+            flushes: AtomicUsize::new(0),
             lookup_again: LOOKUP_AGAIN,
         }
     }
@@ -140,13 +144,17 @@ impl Route {
             if self.found.lock().as_ref().is_some_and(waits) {
                 return Ok(());
             }
+            let flushes = self.flushes.load(Ordering::SeqCst);
             match lookup(&*self.own, &host, Purpose::Proxy).await {
                 Ok(answer) => {
-                    *self.found.lock() = Some(Found {
-                        host,
-                        addrs: answer.addrs,
-                        again: None,
-                    });
+                    let mut found = self.found.lock();
+                    if self.flushes.load(Ordering::SeqCst) == flushes {
+                        *found = Some(Found {
+                            host,
+                            addrs: answer.addrs,
+                            again: None,
+                        });
+                    }
                     return Ok(());
                 }
                 Err(e) if self.keeps(&host, &e) => return Ok(()),
@@ -160,6 +168,15 @@ impl Route {
             }
         }
         failed.map_or(Ok(()), Err)
+    }
+
+    /// Forgets the proxies' addresses, and what [`Route::own`] keeps.
+    pub(crate) fn flush(&self) {
+        // First: a lookup counted as one after this flush must not get an answer from before it.
+        self.own.flush();
+        let mut found = self.found.lock();
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+        *found = None;
     }
 
     /// Whether the last addresses of `host` are used on after its lookup failed with `error`.
@@ -274,8 +291,8 @@ impl RuntimeProvider for Runtime {
 pub(crate) struct ByPurpose {
     pub(crate) through: Arc<dyn Resolver>,
     pub(crate) direct: Arc<dyn Resolver>,
-    /// [`Route::own`], over the same upstream as `direct`: flushed with it.
-    pub(crate) own: Arc<dyn Resolver>,
+    /// The route of `through`. [`Route::own`] is over the same upstream as `direct`.
+    pub(crate) route: Arc<Route>,
 }
 
 impl Resolver for ByPurpose {
@@ -288,7 +305,7 @@ impl Resolver for ByPurpose {
 
     fn flush(&self) {
         // Passed on to the upstream of `direct`.
-        self.own.flush();
+        self.route.flush();
         self.through.flush();
     }
 }
