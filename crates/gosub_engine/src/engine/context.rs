@@ -847,6 +847,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             if let (Some(_), Some(RemoteRenderer::Resident { pool, tab, .. })) = (&doc, &self.remote_renderer) {
                 pool.release(*tab);
             }
+            // nor are its tiles of use here: no render of this page replaces them
+            if doc.is_some() {
+                self.remote_tile_memory.replace_with(std::iter::empty());
+            }
             self.remote_document = self.remote_document.wrapping_add(1);
             self.remote_media.clear();
             self.remote_document_meta = None;
@@ -4418,6 +4422,33 @@ mod tests {
             ctx.poll_remote_passes();
 
             assert!(ctx.remote_inflight.is_none(), "no pass for the internal page");
+        }
+
+        /// The tiles a renderer drew for a web page go when a page parsed here replaces it:
+        /// nothing renders that page remotely, so nothing would replace them.
+        #[test]
+        fn a_page_parsed_here_lets_go_of_the_last_web_page_tiles() {
+            use gosub_css3::system::Css3System;
+            let mut ctx = answered(RemotePass::Hover, 0.0, empty_page());
+            let tile = crate::fork_server::client::KeptTile {
+                page_x: 0.0,
+                page_y: 0.0,
+                layer_id: 1,
+                width: 1,
+                height: 1,
+                format: crate::fork_server::protocol::TileWireFormat::Rgba8,
+                opacity: 1.0,
+                anchor: crate::fork_server::protocol::TileWireAnchor::Scroll,
+                pixels: bytes::Bytes::from(vec![0u8; 4]),
+            };
+            ctx.remote_tile_memory.replace_with([(7, tile)]);
+
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>("<p>internal</p>");
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            doc.url = Some(Url::parse("gosub://blank").unwrap());
+            ctx.set_test_document(Arc::new(doc));
+
+            assert_eq!(ctx.remote_tile_memory.bytes(), 0, "the web page's tiles are dropped");
         }
 
         fn empty_page() -> crate::fork_server::client::RenderedPage {
