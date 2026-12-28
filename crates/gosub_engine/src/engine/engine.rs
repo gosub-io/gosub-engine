@@ -235,7 +235,9 @@ impl<C: RenderConfiguration> GosubEngine<C> {
                 net_vault_link: Arc::new(Mutex::new(None)),
                 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
                 storage_services: Arc::new(Mutex::new(std::collections::HashMap::new())),
-                dns_fallback: Arc::default(),
+                dns_fallback: Arc::new(crate::net::dns_fallback::DnsFallbackPrompt::new(
+                    &crate::net::proxy_vars::ProxyVars::from_env().dns_proxy_hosts(),
+                )),
             }),
             render_backend: backend,
             compositor,
@@ -640,8 +642,9 @@ impl<C: RenderConfiguration> GosubEngine<C> {
     /// The answer to the DNS fallback question with `token`
     /// ([`EngineEvent::DnsFallbackAsked`](crate::events::EngineEvent::DnsFallbackAsked)). An
     /// allow is in force when this returns, and starts each navigation that failed waiting for
-    /// it again; for `ThisName`, those that failed on its host. A failed form submission is
-    /// not sent again. For a question that is no longer out it does nothing.
+    /// it again; for `ThisName`, those that failed on its host, or every one when the host is
+    /// the proxy the DNS queries go through. A failed form submission is not sent again. For a
+    /// question that is no longer out it does nothing.
     pub fn answer_dns_fallback(&self, token: u64, answer: crate::net::dns_fallback::DnsFallbackAnswer) {
         self.context.dns_fallback.answer(token, answer, &self.context.event_tx);
     }

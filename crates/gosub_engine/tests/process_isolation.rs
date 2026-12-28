@@ -654,6 +654,98 @@ fn the_network_process_asks_a_doh_server() {
     assert!(asked.lock().iter().any(|name| name == "doh.test"), "{:?}", asked.lock());
 }
 
+/// [`doh_server`] over TLS instead.
+fn dot_server() -> (u16, Vec<u8>, std::sync::Arc<parking_lot::Mutex<Vec<String>>>) {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (ca, config) = gosub_dns::test_server::certificates(&["dns.test"], false);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the DoT server");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().expect("local address").port();
+    let asked: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+    let log = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+            let acceptor = tokio_rustls::TlsAcceptor::from(config);
+            while let Ok((stream, _)) = listener.accept().await {
+                let (acceptor, log) = (acceptor.clone(), Arc::clone(&log));
+                tokio::spawn(async move {
+                    let Ok(mut stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    while let Ok(len) = stream.read_u16().await {
+                        let mut query = vec![0; usize::from(len)];
+                        if stream.read_exact(&mut query).await.is_err() {
+                            return;
+                        }
+                        let Some((name, reply)) = dns_reply(&query) else {
+                            return;
+                        };
+                        log.lock().push(name);
+                        let mut framed = (reply.len() as u16).to_be_bytes().to_vec();
+                        framed.extend(reply);
+                        if stream.write_all(&framed).await.is_err() || stream.flush().await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    });
+    (port, ca, asked)
+}
+
+fn expect_dns_through_proxy(mode: &str, proxy: &str, names: &[&str]) {
+    let (port, ca, asked) = if mode == "doh" { doh_server() } else { dot_server() };
+    let ca: String = ca.iter().map(|byte| format!("{byte:02x}")).collect();
+    expect_ok(&["dns-proxy", mode, proxy, &port.to_string(), &ca]);
+    let mut asked = asked.lock().clone();
+    asked.sort();
+    asked.dedup();
+    assert_eq!(asked, names, "{mode}, {proxy}");
+}
+
+/// DoH from inside the sandbox goes through the proxy the broker names, which gets the
+/// server's address and not the names.
+#[test]
+fn the_network_process_asks_a_doh_server_through_the_proxy() {
+    expect_dns_through_proxy("doh", "socks", &["page.test"]);
+    expect_dns_through_proxy("doh", "http", &["page.test"]);
+}
+
+/// The same for DoT.
+#[test]
+fn the_network_process_asks_a_dot_server_through_the_proxy() {
+    expect_dns_through_proxy("dot", "socks", &["page.test"]);
+    expect_dns_through_proxy("dot", "http", &["page.test"]);
+}
+
+/// A proxy given by a name only the DoH server knows: the name is looked up directly, and
+/// pages load through the proxy.
+#[test]
+fn the_network_process_finds_the_proxy_by_name_over_doh() {
+    expect_dns_through_proxy("doh", "named", &["page.test", "proxy.test"]);
+}
+
+/// Plain DNS goes over TCP through the proxy, never over UDP, and still does after a settings
+/// change.
+#[test]
+fn the_network_process_asks_a_nameserver_through_the_proxy() {
+    expect_ok(&["engine-dns-proxy", "net"]);
+}
+
+/// The same in process.
+#[test]
+fn the_engine_asks_a_nameserver_through_the_proxy() {
+    expect_ok(&["engine-dns-proxy", "in-process"]);
+}
+
 fn expect_untrusted(variant: &str) {
     let (port, _, asked) = doh_server();
     expect_ok(&["untrusted", variant, &port.to_string()]);

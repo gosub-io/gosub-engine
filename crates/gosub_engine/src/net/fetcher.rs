@@ -88,6 +88,16 @@ impl FetcherSettings {
         }
     }
 
+    /// The resolver these settings make, with `ask` for its questions to the user.
+    #[cfg(feature = "process-isolation")]
+    pub(crate) fn dns_chains(
+        &self,
+        dns: &gosub_dns::DnsConfig,
+        ask: Option<std::sync::Arc<dyn gosub_dns::AskFallback>>,
+    ) -> gosub_dns::Chains {
+        gosub_dns::build_asking(dns, ask, crate::net::dns_config::dns_proxies(&self.proxy))
+    }
+
     /// The fetcher configuration these settings make, before [`reach_config`].
     pub fn fetcher_config(&self) -> FetcherConfig {
         FetcherConfig {

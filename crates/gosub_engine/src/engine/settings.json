@@ -52,15 +52,15 @@
         },
         "nameservers": {
           "label": "Name servers",
-          "description": "The servers in Name servers, asked directly over UDP, with TCP for long answers. They are taken as equals: their order does not count, two are asked at once and the first answer is used, so list only servers that give the same answers. This skips the system's name services, so mDNS .local names and a VPN's own DNS may stop working. The queries are not encrypted."
+          "description": "The servers in Name servers, asked directly over UDP, with TCP for long answers. They are taken as equals: their order does not count, two are asked at once and the first answer is used, so list only servers that give the same answers. This skips the system's name services, so mDNS .local names and a VPN's own DNS may stop working. The queries are not encrypted. Behind a proxy for all protocols (ALL_PROXY) they go through it, over TCP, but past the proxy anyone on the path still sees the names: use DNS over HTTPS or TLS for privacy. Servers on this machine, or with a link-local address, are always asked directly."
         },
         "doh": {
           "label": "DNS over HTTPS",
-          "description": "The server in DoH URL, asked over HTTPS: the network sees that a DNS server is asked, not which names. The server sees every name. This skips the system's name services, so mDNS .local names and a VPN's own DNS may stop working. The queries do not go through a proxy yet."
+          "description": "The server in DoH URL, asked over HTTPS: the network sees that a DNS server is asked, not which names. The server sees every name. This skips the system's name services, so mDNS .local names and a VPN's own DNS may stop working. Behind a proxy for https (HTTPS_PROXY, else ALL_PROXY) the queries go through it, and it sees which DNS server is asked, not the names."
         },
         "dot": {
           "label": "DNS over TLS",
-          "description": "The server in DoT server, asked over TLS on port 853: the network sees that a DNS server is asked, not which names. The server sees every name. Port 853 is blocked on some networks, where DNS over HTTPS still works. This skips the system's name services, so mDNS .local names and a VPN's own DNS may stop working. The queries do not go through a proxy yet."
+          "description": "The server in DoT server, asked over TLS on port 853: the network sees that a DNS server is asked, not which names. The server sees every name. Port 853 is blocked on some networks, where DNS over HTTPS still works. This skips the system's name services, so mDNS .local names and a VPN's own DNS may stop working. Behind a proxy for all protocols (ALL_PROXY) the queries go through it, and it sees which DNS server is asked, not the names. Many http proxies refuse port 853."
         }
       }
     },
@@ -91,7 +91,7 @@
       "label": "DNS fallback",
       "values": "off,ask,silent",
       "default": "s:off",
-      "description": "What happens while the DoH or DoT server cannot be reached (no answer, connection refused). A server that answers with an error never falls back; one whose certificate is rejected only with ask. The server is tried again every 30 seconds. ask acts as off in a browser that does not ask. doh and dot modes only.",
+      "description": "What happens while the DoH or DoT server cannot be reached (no answer, connection refused). A server that answers with an error never falls back; one whose certificate is rejected only with ask. The server is tried again every 30 seconds. ask acts as off in a browser that does not ask, and silent acts as off while a proxy is in use: the system's resolver does not go through it. doh and dot modes only.",
       "choices": {
         "off": {
           "label": "Off",
@@ -99,11 +99,11 @@
         },
         "ask": {
           "label": "Ask",
-          "description": "Lookups fail and you are asked whether the system's resolver may answer, unencrypted: for every name or this one, until the server can be reached again. Pages that failed to load waiting for the answer load again once you allow it. Also asked when the server's certificate is rejected, which may mean someone is intercepting the connection, or a captive portal."
+          "description": "Lookups fail and you are asked whether the system's resolver may answer, unencrypted: for every name or this one, until the server can be reached again. Pages that failed to load waiting for the answer load again once you allow it. Also asked when the server's certificate is rejected, which may mean someone is intercepting the connection, or a captive portal. The system's resolver does not go through a proxy."
         },
         "silent": {
           "label": "System resolver",
-          "description": "The system's resolver answers until the server can be reached again. Anyone on the path then sees the names, and anyone who can block the connection to the server can make that happen on purpose."
+          "description": "The system's resolver answers until the server can be reached again. Anyone on the path then sees the names, and anyone who can block the connection to the server can make that happen on purpose. While a proxy is in use the lookup fails instead."
         }
       }
     },
@@ -377,21 +377,21 @@
       "type": "s",
       "label": "HTTP proxy",
       "default": "s:",
-      "description": "Proxy URL for HTTP requests (e.g. http://user:pass@host:port). Empty disables."
+      "description": "Proxy URL for HTTP requests (e.g. http://user:pass@host:port). Empty disables. Give the proxy as an address, or add its name to the local DNS table, when only an internal DNS server knows the name and the DNS resolver is set to another one."
     },
     {
       "key": "proxy.https",
       "type": "s",
       "label": "HTTPS proxy",
       "default": "s:",
-      "description": "Proxy URL for HTTPS requests. Empty disables."
+      "description": "Proxy URL for HTTPS requests. Empty disables. Give the proxy as an address, or add its name to the local DNS table, when only an internal DNS server knows the name and the DNS resolver is set to another one."
     },
     {
       "key": "proxy.socks5",
       "type": "s",
       "label": "SOCKS5 proxy",
       "default": "s:",
-      "description": "SOCKS5 proxy URL (e.g. socks5://host:1080). Empty disables."
+      "description": "SOCKS5 proxy URL (e.g. socks5://host:1080). Empty disables. Give the proxy as an address, or add its name to the local DNS table, when only an internal DNS server knows the name and the DNS resolver is set to another one."
     },
     {
       "key": "proxy.no_proxy",

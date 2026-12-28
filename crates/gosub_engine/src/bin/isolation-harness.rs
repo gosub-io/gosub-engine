@@ -202,6 +202,8 @@ fn main() {
         "nameservers" => nameservers(),
         "dns-live" => dns_live(),
         "doh" => doh(),
+        "dns-proxy" => dns_proxy(),
+        "engine-dns-proxy" => engine_dns_proxy(),
         "untrusted" => untrusted(),
         "decode" => decode(),
         "decode-garbage" => decode_garbage(),
@@ -752,13 +754,29 @@ fn serve_gopher(listener: TcpListener) -> Arc<std::sync::atomic::AtomicUsize> {
     requests
 }
 
-/// A SOCKS5 and http proxy on loopback. A SOCKS connection is relayed to the port asked for on
-/// 127.0.0.1, an http request is answered with `body`. Records the hosts asked for.
-#[cfg(feature = "gopher")]
-fn serve_proxy(body: &'static str) -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>>>)> {
+/// The address the DNS servers behind a proxy are given at. Nothing answers there (RFC 5737).
+const AWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 53);
+
+/// A SOCKS5 and http proxy on loopback. A SOCKS connection or `CONNECT` is relayed to the port
+/// asked for on 127.0.0.1, or to `dns_port` when it is for [`AWAY`]; any other http request is
+/// answered with `body`. Records the hosts asked for.
+fn serve_proxy(body: &'static str, dns_port: u16) -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>>>)> {
+    fn relay(mut client: std::net::TcpStream, port: u16, connected: &[u8]) -> std::io::Result<()> {
+        let mut server = std::net::TcpStream::connect(("127.0.0.1", port))?;
+        client.write_all(connected)?;
+        let (mut from, mut to) = (client.try_clone()?, server.try_clone()?);
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut from, &mut to);
+            let _ = to.shutdown(std::net::Shutdown::Write);
+        });
+        std::io::copy(&mut server, &mut client)?;
+        client.shutdown(std::net::Shutdown::Write)
+    }
+
     fn serve(
         mut client: std::net::TcpStream,
         body: &str,
+        dns_port: u16,
         asked: &parking_lot::Mutex<Vec<String>>,
     ) -> std::io::Result<()> {
         let mut first = [0u8; 1];
@@ -775,6 +793,15 @@ fn serve_proxy(body: &'static str) -> std::io::Result<(u16, Arc<parking_lot::Mut
             }
             let head = String::from_utf8_lossy(&head).into_owned();
             let target = head.split(' ').nth(1).unwrap_or_default();
+            if let Some((host, port)) = target.rsplit_once(':').filter(|_| head.starts_with("CONNECT ")) {
+                let away = host.parse() == Ok(AWAY);
+                asked.lock().push(match host.parse::<std::net::Ipv4Addr>() {
+                    Ok(ip) => format!("the address {:?}", ip.octets()),
+                    Err(_) => host.to_string(),
+                });
+                let port = if away { dns_port } else { port.parse().unwrap_or(0) };
+                return relay(client, port, b"HTTP/1.1 200 OK\r\n\r\n");
+            }
             let host = target.trim_start_matches("http://").split([':', '/']).next();
             asked.lock().push(host.unwrap_or_default().to_string());
             let reply = format!(
@@ -789,6 +816,7 @@ fn serve_proxy(body: &'static str) -> std::io::Result<(u16, Arc<parking_lot::Mut
         client.write_all(&[5, 0])?;
         let mut head = [0u8; 4];
         client.read_exact(&mut head)?;
+        let mut away = false;
         let host = if head[3] == 3 {
             let mut len = [0u8; 1];
             client.read_exact(&mut len)?;
@@ -798,20 +826,14 @@ fn serve_proxy(body: &'static str) -> std::io::Result<(u16, Arc<parking_lot::Mut
         } else {
             let mut ip = vec![0u8; if head[3] == 1 { 4 } else { 16 }];
             client.read_exact(&mut ip)?;
+            away = ip == AWAY.octets();
             format!("the address {ip:?}")
         };
         asked.lock().push(host);
         let mut port = [0u8; 2];
         client.read_exact(&mut port)?;
-        let mut server = std::net::TcpStream::connect(("127.0.0.1", u16::from_be_bytes(port)))?;
-        client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
-        let (mut from, mut to) = (client.try_clone()?, server.try_clone()?);
-        std::thread::spawn(move || {
-            let _ = std::io::copy(&mut from, &mut to);
-            let _ = to.shutdown(std::net::Shutdown::Write);
-        });
-        std::io::copy(&mut server, &mut client)?;
-        client.shutdown(std::net::Shutdown::Write)
+        let port = if away { dns_port } else { u16::from_be_bytes(port) };
+        relay(client, port, &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
     }
 
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -822,7 +844,7 @@ fn serve_proxy(body: &'static str) -> std::io::Result<(u16, Arc<parking_lot::Mut
         for client in listener.incoming() {
             let Ok(client) = client else { return };
             let seen = Arc::clone(&seen);
-            std::thread::spawn(move || serve(client, body, &seen));
+            std::thread::spawn(move || serve(client, body, dns_port, &seen));
         }
     });
     Ok((port, asked))
@@ -863,7 +885,7 @@ fn engine_proxy() -> i32 {
             )
             .into_boxed_str(),
         );
-        Ok((http, gopher, private.1, page, serve_proxy(page)?, dns_server(false)?))
+        Ok((http, gopher, private.1, page, serve_proxy(page, 0)?, dns_server(false)?))
     })();
     let ((http_port, http), (gopher_port, gopher), private, page, (proxy, asked), (dns_port, looked_up)) = match servers
     {
@@ -1570,6 +1592,242 @@ fn doh() -> i32 {
             1
         }
     }
+}
+
+/// The network process asks its DNS server through the proxy named in the environment. The
+/// arguments: the mode (`doh`, `dot`), the proxy (`socks`, `http`, or `named` for a SOCKS proxy
+/// given by a name only the DNS server knows), and the server's port and CA as for `doh`. The
+/// server answers every A query with 127.0.0.1.
+///
+/// `page.test` is in `NO_PROXY`, so the process looks it up itself, through the proxy. With
+/// `named`, `proxy.test` is looked up directly, and `far.test` loads through the proxy.
+fn dns_proxy() -> i32 {
+    use gosub_engine::net::process::client::{NetProcess, Outbound};
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let args: Vec<String> = std::env::args().collect();
+    let (Some(mode), Some(kind), Some(dns_port), Some(ca)) = (args.get(2), args.get(3), args.get(4), args.get(5))
+    else {
+        eprintln!("usage: dns-proxy <doh|dot> <socks|http|named> <DNS server port> <CA certificate as hex DER>");
+        return 2;
+    };
+    let Ok(dns_port) = dns_port.parse::<u16>() else {
+        eprintln!("'{dns_port}' is not a port");
+        return 2;
+    };
+    let ca = (0..ca.len())
+        .step_by(2)
+        .filter_map(|i| u8::from_str_radix(ca.get(i..i + 2)?, 16).ok())
+        .collect();
+    let servers = (|| -> std::io::Result<_> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        Ok((port, serve_tagged(listener, BODY), serve_proxy(BODY, dns_port)?))
+    })();
+    let (port, _pages, (proxy, asked)) = match servers {
+        Ok(servers) => servers,
+        Err(e) => {
+            eprintln!("could not start the servers: {e}");
+            return 1;
+        }
+    };
+    let named = kind == "named";
+    let (variable, value) = match kind.as_str() {
+        "socks" => ("ALL_PROXY", format!("socks5://127.0.0.1:{proxy}")),
+        "named" => ("ALL_PROXY", format!("socks5://proxy.test:{proxy}")),
+        "http" if mode == "doh" => ("HTTPS_PROXY", format!("http://127.0.0.1:{proxy}")),
+        "http" => ("ALL_PROXY", format!("http://127.0.0.1:{proxy}")),
+        other => {
+            eprintln!("unknown proxy {other:?}; one of socks, http, named");
+            return 2;
+        }
+    };
+    std::env::set_var(variable, value);
+    std::env::set_var("NO_PROXY", "page.test");
+    // The proxy's own name has to be found directly, so the server is on this machine then.
+    let (address, url_port) = match named {
+        true => ("127.0.0.1".to_string(), dns_port),
+        false => (AWAY.to_string(), 443),
+    };
+    let mut dns = gosub_dns::DnsConfig::from_settings_and_files(
+        |key| match key {
+            "dns.mode" => mode.clone(),
+            "dns.remote.doh.url" => format!("https://dns.test:{url_port}/dns-query"),
+            "dns.remote.dot.server" => "dns.test".into(),
+            "dns.remote.bootstrap" => address.clone(),
+            "dns.remote.fallback" => "off".into(),
+            "dns.remote.timeout" => "2".into(),
+            "dns.remote.retries" => "1".into(),
+            "dns.remote.use_hosts_file" | "dns.local.enabled" => "false".into(),
+            _ => String::new(),
+        },
+        |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+    );
+    if !dns.errors().is_empty() {
+        eprintln!("the DNS settings have errors: {:?}", dns.errors());
+        return 1;
+    }
+    dns.trust_only(ca);
+    let settings = gosub_engine::net::FetcherSettings {
+        dns,
+        ..gosub_engine::net::FetcherSettings::default()
+    };
+    let net = match NetProcess::spawn(None, settings) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let hosts: &[&str] = if named {
+        &["page.test", "far.test"]
+    } else {
+        &["page.test"]
+    };
+    for host in hosts {
+        let out = Outbound {
+            reach: AddressSpace::Loopback,
+            ..Outbound::get(format!("http://{host}:{port}/"))
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        match runtime.block_on(net.fetch(out, &cancel, None)).outcome {
+            FetchOutcome::Ok { status: 200, body, .. } if body == BODY.as_bytes() => {}
+            other => {
+                eprintln!("{host} did not load: {other:?}; the proxy got {asked:?}");
+                return 1;
+            }
+        }
+    }
+    net.shutdown();
+    let mut asked = asked.lock().clone();
+    asked.sort();
+    asked.dedup();
+    let wanted: &[&str] = match named {
+        true => &["far.test", "the address [127, 0, 0, 1]"],
+        false => &["the address [192, 0, 2, 53]"],
+    };
+    if asked != wanted {
+        eprintln!("the proxy got {asked:?}, not {wanted:?}");
+        return 1;
+    }
+    println!("{mode} went through the {kind} proxy");
+    0
+}
+
+/// `nameservers` mode behind a SOCKS proxy, with the network process on (`net`) or off
+/// (`in-process`): the query goes over TCP through the proxy, also after the DNS settings
+/// changed.
+fn engine_dns_proxy() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent};
+    use std::time::Duration;
+
+    let isolated = std::env::args().nth(2).as_deref() != Some("in-process");
+    let servers = (|| -> std::io::Result<_> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let (dns_port, looked_up) = dns_server(false)?;
+        Ok((
+            port,
+            serve_tagged(listener, "page"),
+            looked_up,
+            serve_proxy("proxied", dns_port)?,
+        ))
+    })();
+    let (port, pages, looked_up, (proxy, asked)) = match servers {
+        Ok(servers) => servers,
+        Err(e) => {
+            eprintln!("could not start the servers: {e}");
+            return 1;
+        }
+    };
+    std::env::set_var("ALL_PROXY", format!("socks5://127.0.0.1:{proxy}"));
+    std::env::set_var("NO_PROXY", "dns.test");
+    let runtime = match engine_runtime() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    exit_code(runtime.block_on(async move {
+        let (mut engine, mut events) = start_engine([
+            ("security.network_process", Setting::Bool(isolated)),
+            ("security.renderer_process", Setting::Bool(false)),
+            ("dns.mode", Setting::String("nameservers".into())),
+            ("dns.remote.nameservers", Setting::Map(vec![AWAY.to_string()])),
+            ("dns.remote.use_hosts_file", Setting::Bool(false)),
+        ])
+        .await?;
+        net_process_is(&engine, isolated).await?;
+        let mut zone = engine
+            .zone_builder()
+            .create()
+            .map_err(|_| "could not create a zone".to_string())?;
+        let tab = zone
+            .tab_builder()
+            .create()
+            .await
+            .map_err(|_| "could not create a tab".to_string())?;
+        let result = async {
+            let url = format!("http://dns.test:{port}/");
+            let mut visits = 0;
+            for round in 1..=2 {
+                // The second time until the changed settings reached the resolver: before that
+                // its cache answers.
+                let changed_by = std::time::Instant::now() + Duration::from_secs(10);
+                let seen = loop {
+                    tab.navigate(url.clone())
+                        .await
+                        .map_err(|e| format!("navigate {url}: {e:?}"))?;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                    next_engine_event(&mut events, deadline, &url, |event| {
+                        matches!(
+                            event,
+                            EngineEvent::Navigation {
+                                event: NavigationEvent::Finished { .. },
+                                ..
+                            }
+                        )
+                    })
+                    .await?;
+                    visits += 1;
+                    let seen = std::mem::take(&mut *looked_up.lock());
+                    if !seen.is_empty() || round == 1 || std::time::Instant::now() > changed_by {
+                        break seen;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                };
+                if seen.is_empty() || !seen.iter().all(|query| query == "dns.test tcp") {
+                    return Err(format!("round {round}: the nameserver got {seen:?}"));
+                }
+                if round == 1 {
+                    // Any change builds the resolver again, with an empty cache.
+                    engine
+                        .settings()
+                        .set("dns.remote.retries", Setting::UInt(2))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            let asked = asked.lock().clone();
+            if asked.iter().any(|host| host != "the address [192, 0, 2, 53]") {
+                return Err(format!("the proxy got {asked:?}"));
+            }
+            match pages.load(std::sync::atomic::Ordering::SeqCst) {
+                served if served == visits => Ok(()),
+                served => Err(format!("the page was served {served} times in {visits} visits")),
+            }
+        }
+        .await;
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        result.map(|()| "the nameserver was asked through the proxy".to_string())
+    }))
 }
 
 /// A server whose certificate no trust store has, reached from the sandboxed network process

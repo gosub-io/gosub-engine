@@ -3,7 +3,7 @@ use crate::engine::events::IoCommand;
 use crate::engine::types::IoChannel;
 use crate::engine::EngineContext;
 use crate::net::dns_chains::DnsChains;
-use crate::net::dns_config::{asker, engine_dns_config, DnsReload, OneQueued};
+use crate::net::dns_config::{asker, dns_proxies, engine_dns_config, DnsReload, OneQueued};
 use crate::net::fetcher::{fetcher_config_from, reach_config, EngineNetContext, Fetcher};
 #[cfg(feature = "process-isolation")]
 use crate::net::protocols::identities::ClientIdentity;
@@ -203,7 +203,7 @@ impl IoRouter {
     /// A router that reads the system's resolver files from `files`.
     pub(crate) fn with_system_files(engine_ctx: Arc<EngineContext>, files: gosub_dns::SystemFiles) -> Self {
         let config = engine_dns_config(&engine_ctx, &files);
-        let chains = gosub_dns::build_asking(&config, Some(asker(&engine_ctx)));
+        let chains = gosub_dns::build_asking(&config, Some(asker(&engine_ctx)), dns_proxies(&ProxyVars::from_env()));
         Self::build(engine_ctx, chains, config, files)
     }
 
@@ -212,7 +212,7 @@ impl IoRouter {
     pub(crate) fn with_system(engine_ctx: Arc<EngineContext>, system: Arc<dyn gosub_dns::Resolver>) -> Self {
         let files = gosub_dns::SystemFiles::default();
         let config = engine_dns_config(&engine_ctx, &files);
-        let chains = gosub_dns::build_asking_with(&config, Some(asker(&engine_ctx)), system);
+        let chains = gosub_dns::build_asking_with(&config, Some(asker(&engine_ctx)), None, system);
         Self::build(engine_ctx, chains, config, files)
     }
 
@@ -343,7 +343,7 @@ impl IoRouter {
         let built = tokio::task::spawn_blocking(move || {
             let config = engine_dns_config(&ctx, &files);
             (config != current).then(|| {
-                let resolver = gosub_dns::build_asking(&config, Some(asker(&ctx)));
+                let resolver = gosub_dns::build_asking(&config, Some(asker(&ctx)), dns_proxies(&ProxyVars::from_env()));
                 (config, resolver)
             })
         })
@@ -2524,7 +2524,7 @@ mod tests {
             let var = |name: &str| (proxy && name == "HTTPS_PROXY").then(|| "http://proxy.test:3128".to_string());
             let config = engine_dns_config_with(&ctx, &gosub_dns::SystemFiles::default(), var);
             let system = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
-            let chains = gosub_dns::build_asking_with(&config, Some(asker(&ctx)), system);
+            let chains = gosub_dns::build_asking_with(&config, Some(asker(&ctx)), None, system);
             let failed = gosub_dns::lookup(&*chains.cached, "page.test", gosub_dns::Purpose::Page).await;
             assert_eq!(failed, Err(gosub_dns::ResolveError::FallbackPending));
             let told: Vec<bool> = std::iter::from_fn(|| events.try_recv().ok())

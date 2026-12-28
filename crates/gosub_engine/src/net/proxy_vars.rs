@@ -4,9 +4,11 @@
 //! environment. It gets these values over its link instead, so it goes through the same
 //! proxy as the in-process network stack.
 
-use crate::net::protocols::socks::{redacted, Proxies, Proxy, DEFAULT_PORT};
+use crate::net::dns_proxy::{DnsProxies, HttpProxy, Named};
+use crate::net::protocols::socks::{redacted, NoProxy, Proxies, Proxy, DEFAULT_PORT};
 use gosub_sonar::{ProxyConfig, ProxyRule};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use url::Url;
 
 /// The values of the proxy variables, read by the rules of sonar's `ProxyConfig::System`: the
@@ -80,14 +82,9 @@ impl ProxyVars {
     /// Why there is no http(s) through these variables: one of them names no usable proxy, and
     /// what it would have carried must not go out directly. Without the value's password.
     pub(crate) fn unusable(&self) -> Option<String> {
-        [&self.http, &self.https, &self.all].into_iter().find_map(|var| {
-            let Var { name, value } = var.as_ref()?;
-            let why = match Proxy::parse(value) {
-                Err(why) => why,
-                Ok(_) => skipped(value)?.to_string(),
-            };
-            Some(format!("{name} {:?} is no usable proxy ({why})", redacted(value)))
-        })
+        [&self.http, &self.https, &self.all]
+            .into_iter()
+            .find_map(|var| var.as_ref()?.usable().err())
     }
 
     /// The proxy for http(s). With no variable set that is the operating system's, which sonar
@@ -120,6 +117,52 @@ impl ProxyVars {
             "NO_PROXY" => self.no_proxy.clone(),
             _ => None,
         })
+    }
+
+    /// The proxies for the resolver's connections to its DNS servers, `None` when no variable
+    /// can apply to them.
+    pub(crate) fn for_dns(&self) -> Option<Arc<dyn gosub_dns::Proxies>> {
+        if self.https.is_none() && self.all.is_none() {
+            return None;
+        }
+        Some(Arc::new(DnsProxies {
+            https: self.https.as_ref().map(Var::for_dns),
+            all: self.all.as_ref().map(Var::for_dns),
+            no_proxy: self.no_proxy.as_deref().map(NoProxy::parse).unwrap_or_default(),
+        }))
+    }
+
+    /// The hosts of the proxies of [`ProxyVars::for_dns`].
+    pub(crate) fn dns_proxy_hosts(&self) -> Vec<String> {
+        [&self.https, &self.all]
+            .into_iter()
+            .filter_map(|var| Some(var.as_ref()?.for_dns().ok()?.host().to_string()))
+            .collect()
+    }
+}
+
+impl Var {
+    /// The SOCKS proxy the value names, `None` for an http(s) one, or why it names none that
+    /// can be used. Without the value's password.
+    fn usable(&self) -> Result<Option<Proxy>, String> {
+        Proxy::parse(&self.value)
+            .and_then(|proxy| match skipped(&self.value) {
+                Some(why) => Err(why.to_string()),
+                None => Ok(proxy),
+            })
+            .map_err(|why| self.unusable(&why))
+    }
+
+    fn unusable(&self, why: &str) -> String {
+        format!("{} {:?} is no usable proxy ({why})", self.name, redacted(&self.value))
+    }
+
+    fn for_dns(&self) -> Named {
+        if let Some(socks) = self.usable()? {
+            return Ok(Arc::new(socks));
+        }
+        let url = Url::parse(&resolving(&self.value)).map_err(|e| self.unusable(&e.to_string()))?;
+        Ok(Arc::new(HttpProxy::new(&url).map_err(|why| self.unusable(&why))?))
     }
 }
 

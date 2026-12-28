@@ -135,7 +135,7 @@ impl Proxy {
 #[derive(Debug, Clone, Default)]
 pub struct Proxies {
     all: Option<All>,
-    bypass: Vec<Bypass>,
+    bypass: NoProxy,
 }
 
 /// What `ALL_PROXY` names.
@@ -181,7 +181,7 @@ impl Proxies {
         Proxies {
             all,
             bypass: first(&["NO_PROXY", "no_proxy"])
-                .map(|list| bypass_entries(&list))
+                .map(|list| NoProxy::parse(&list))
                 .unwrap_or_default(),
         }
     }
@@ -192,19 +192,40 @@ impl Proxies {
         let Some(all) = self.all.as_ref() else {
             return Ok(None);
         };
-        let host = normalize_host(host);
-        let ip = host.parse::<IpAddr>().ok();
-        let bypassed = self.bypass.iter().any(|entry| match entry {
-            Bypass::Everything => true,
-            Bypass::Ip(net, prefix) => ip.is_some_and(|ip| in_net(ip, *net, *prefix)),
-            Bypass::Name(name) => ip.is_none() && within(&host, name),
-            Bypass::Port(name, entry_port) => *entry_port == port && within(&host, name),
-        });
         match all {
-            _ if bypassed => Ok(None),
+            _ if self.bypass.covers(host, port) => Ok(None),
             All::Socks(proxy) => Ok(Some(proxy)),
             All::Unusable(why) => Err(why.clone()),
         }
+    }
+}
+
+/// The hosts `NO_PROXY` names.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NoProxy(Vec<Bypass>);
+
+impl NoProxy {
+    pub(crate) fn parse(list: &str) -> NoProxy {
+        NoProxy(bypass_entries(list))
+    }
+
+    /// Whether a connection to `host` on `port` goes past the proxy.
+    pub(crate) fn covers(&self, host: &str, port: u16) -> bool {
+        let host = normalize_host(host);
+        let ip = host.parse::<IpAddr>().ok();
+        self.0.iter().any(|entry| match entry {
+            Bypass::Everything => true,
+            Bypass::Ip(net, prefix) => ip.is_some_and(|ip| in_net(ip, *net, *prefix)),
+            Bypass::Name(name) => ip.is_none() && within(&host, name),
+            Bypass::Port(entry, entry_port) => {
+                *entry_port == port
+                    && match (entry.parse::<IpAddr>(), ip) {
+                        (Ok(entry), Some(ip)) => entry == ip,
+                        (Err(_), None) => within(&host, entry),
+                        _ => false,
+                    }
+            }
+        })
     }
 }
 
@@ -237,7 +258,7 @@ enum Bypass {
     Ip(IpAddr, u8),
     /// A name and its subdomains.
     Name(String),
-    /// A name or address, and its subdomains, on one port.
+    /// An address, or a name and its subdomains, on one port.
     Port(String, u16),
 }
 
@@ -321,6 +342,24 @@ fn in_net(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
 /// the proxy is: its own host, resolved by the caller through the engine's resolver, tried in
 /// order. No deadline of its own: the caller's connect timeout covers the handshake.
 pub async fn connect(proxy: &Proxy, at: &[SocketAddr], host: &str, port: u16) -> std::io::Result<TcpStream> {
+    // Before the proxy is connected to.
+    target(proxy, host)?;
+    let mut stream = reach_proxy(proxy, at).await?;
+    handshake(&mut stream, proxy, host, port).await?;
+    Ok(stream)
+}
+
+/// Asks `proxy`, at the other end of `stream`, for a connection to `host` on `port`.
+pub(crate) async fn handshake(stream: &mut TcpStream, proxy: &Proxy, host: &str, port: u16) -> std::io::Result<()> {
+    let target = target(proxy, host)?;
+    match proxy.version {
+        Version::Socks5 => socks5(stream, proxy, &target, port).await,
+        Version::Socks4a => socks4a(stream, proxy, &target, port).await,
+    }
+}
+
+/// `host` as `proxy` is asked for it, or an error when it cannot be.
+fn target<'a>(proxy: &Proxy, host: &'a str) -> std::io::Result<Target<'a>> {
     let target = match parse_ip_literal(host) {
         Some(ip) => Target::Ip(ip),
         None => Target::Name(host),
@@ -331,12 +370,7 @@ pub async fn connect(proxy: &Proxy, at: &[SocketAddr], host: &str, port: u16) ->
             format!("SOCKS4 proxy {proxy} cannot reach the IPv6 address {target}"),
         ));
     }
-    let mut stream = reach_proxy(proxy, at).await?;
-    match proxy.version {
-        Version::Socks5 => socks5(&mut stream, proxy, &target, port).await?,
-        Version::Socks4a => socks4a(&mut stream, proxy, &target, port).await?,
-    }
-    Ok(stream)
+    Ok(target)
 }
 
 /// A connection to the first of `at` that answers.
@@ -799,6 +833,12 @@ mod tests {
         assert!(bypassed("example.org:70", "example.org", 70));
         assert!(!bypassed("example.org:70", "example.org", 1965));
         assert!(bypassed("[::1]:70", "::1", 70));
+        // An address on a port is compared as an address, not as text.
+        assert!(bypassed("[0:0:0:0:0:0:0:1]:70", "::1", 70));
+        assert!(!bypassed("[0:0:0:0:0:0:0:1]:70", "::1", 1965));
+        assert!(bypassed("192.0.2.7:70", "192.0.2.7", 70));
+        assert!(!bypassed("2.7:70", "192.0.2.7", 70));
+        assert!(!bypassed("192.0.2.7:70", "a.192.0.2.7", 70));
 
         assert!(!bypassed("", "example.org", 70));
     }

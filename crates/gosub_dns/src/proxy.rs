@@ -1,0 +1,248 @@
+//! Connections to a DNS server through the proxy that covers it. hickory knows no proxies: it
+//! opens its TCP connections through [`Runtime`], which gets a tunnel from the embedder's
+//! [`Proxy`] instead.
+//!
+//! The proxy's own name cannot be looked up through the proxy. [`ByPurpose`] sends those
+//! lookups to a second resolver, which connects directly.
+
+use crate::{lookup, Name, Purpose, ResolveError, Resolver, Resolving};
+use futures_util::future::BoxFuture;
+use hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd;
+use hickory_resolver::net::runtime::{RuntimeProvider, TokioHandle, TokioRuntimeProvider, TokioTime};
+use parking_lot::Mutex;
+use std::io::{Error, ErrorKind};
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+/// How long a tunnel may take when hickory gives no limit; its own for a direct connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A DNS server that is about to be connected to.
+#[derive(Debug, Clone, Copy)]
+pub struct DnsServer<'a> {
+    pub addr: SocketAddr,
+    /// Its name; `None` in `nameservers` mode, where servers are given by address.
+    pub name: Option<&'a str>,
+    /// Asked over HTTPS. Otherwise over TLS, or unencrypted.
+    pub https: bool,
+}
+
+/// The embedder's proxies.
+pub trait Proxies: Send + Sync {
+    /// The proxy a connection to `server` goes through, `None` for a direct one, or why there
+    /// is no connection: the proxy that would carry it cannot be used.
+    fn covering(&self, server: &DnsServer<'_>) -> Result<Option<Arc<dyn Proxy>>, String>;
+}
+
+/// One proxy.
+pub trait Proxy: Send + Sync {
+    /// Its own host: a name, or an address without brackets.
+    fn host(&self) -> &str;
+
+    /// A connection to `server` through the proxy, which is at one of `at` (the port is not
+    /// set). Dropped when it takes too long.
+    fn tunnel(&self, at: Vec<SocketAddr>, server: SocketAddr) -> BoxFuture<'static, Result<Tunnel, TunnelError>>;
+}
+
+/// A connection, for hickory to talk over.
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> Stream for T {}
+
+pub type Tunnel = Box<dyn Stream>;
+
+/// Why there is no tunnel.
+#[derive(Debug)]
+pub enum TunnelError {
+    /// The connection to the proxy failed. Counts as the same failure of a direct connection
+    /// to the DNS server does.
+    Connection(Error),
+    /// The proxy answered, and does not connect to the server. Never an outage.
+    Refused(String),
+}
+
+/// The proxies as one resolver uses them.
+pub(crate) struct Route {
+    pub(crate) proxies: Arc<dyn Proxies>,
+    /// Looks up the proxies' own names, directly.
+    pub(crate) own: Arc<dyn Resolver>,
+    /// The DoH or DoT server's name.
+    pub(crate) name: Option<String>,
+    pub(crate) https: bool,
+    /// The proxy whose name was looked up before the last query, and its addresses: the
+    /// connection does not ask again, on the time the DNS server has to answer.
+    found: Mutex<Option<(String, Vec<SocketAddr>)>>,
+}
+
+impl Route {
+    pub(crate) fn new(proxies: Arc<dyn Proxies>, own: Arc<dyn Resolver>, name: Option<String>, https: bool) -> Route {
+        Route {
+            proxies,
+            own,
+            name,
+            https,
+            found: Mutex::default(),
+        }
+    }
+
+    /// The proxy a connection to `addr` goes through. In `nameservers` mode a server on this
+    /// machine or link is always asked directly: `127.0.0.53` would be another one behind the
+    /// proxy.
+    pub(crate) fn covering(&self, addr: SocketAddr) -> Result<Option<Arc<dyn Proxy>>, String> {
+        if self.name.is_none() && on_this_link(addr.ip()) {
+            return Ok(None);
+        }
+        self.proxies.covering(&DnsServer {
+            addr,
+            name: self.name.as_deref(),
+            https: self.https,
+        })
+    }
+
+    /// Fails when none of `servers` can be asked because the names of the proxies that cover
+    /// them do not resolve. Asked before a query: found out while connecting, it would look as
+    /// if the DNS server could not be reached, and the names of pages could go to the system's
+    /// resolver for it.
+    pub(crate) async fn proxies_resolve(&self, servers: &[SocketAddr]) -> Result<(), ResolveError> {
+        let mut hosts: Vec<String> = Vec::new();
+        for server in servers {
+            match self.covering(*server) {
+                Ok(Some(proxy)) if !hosts.iter().any(|host| host == proxy.host()) => hosts.push(proxy.host().into()),
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(()),
+                // The connection says why.
+                Err(_) => {}
+            }
+        }
+        let mut failed = None;
+        for host in hosts {
+            match lookup(&*self.own, &host, Purpose::Proxy).await {
+                Ok(answer) => {
+                    *self.found.lock() = Some((host, answer.addrs));
+                    return Ok(());
+                }
+                // The user is asked about the proxy's name; the page waits for that answer.
+                Err(ResolveError::FallbackPending) => failed = Some(ResolveError::FallbackPending),
+                Err(e) => {
+                    failed.get_or_insert_with(|| {
+                        ResolveError::Upstream(format!("the proxy {host} did not resolve: {e}"))
+                    });
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    async fn tunnel(&self, proxy: &dyn Proxy, server: SocketAddr) -> Result<Tunnel, Error> {
+        let host = proxy.host();
+        let found = self.found.lock().clone().filter(|(name, _)| name == host);
+        let addrs = match found {
+            Some((_, addrs)) => addrs,
+            None => {
+                lookup(&*self.own, host, Purpose::Proxy)
+                    .await
+                    .map_err(|e| Error::other(format!("the proxy {host} did not resolve: {e}")))?
+                    .addrs
+            }
+        };
+        proxy.tunnel(addrs, server).await.map_err(|e| match e {
+            TunnelError::Connection(e) => Error::new(e.kind(), format!("the proxy {host}: {e}")),
+            TunnelError::Refused(why) => Error::other(why),
+        })
+    }
+}
+
+fn on_this_link(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_link_local() || ip.is_unspecified(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified(),
+    }
+}
+
+/// tokio's runtime, with TCP connections that go through the proxy that covers the server.
+#[derive(Clone, Default)]
+pub(crate) struct Runtime {
+    tokio: TokioRuntimeProvider,
+    route: Option<Arc<Route>>,
+}
+
+impl Runtime {
+    pub(crate) fn new(route: Option<Arc<Route>>) -> Runtime {
+        Runtime {
+            tokio: TokioRuntimeProvider::default(),
+            route,
+        }
+    }
+}
+
+type Connecting<T> = Pin<Box<dyn std::future::Future<Output = Result<T, Error>> + Send>>;
+
+impl RuntimeProvider for Runtime {
+    type Handle = TokioHandle;
+    type Timer = TokioTime;
+    type Udp = tokio::net::UdpSocket;
+    type Tcp = AsyncIoTokioAsStd<Tunnel>;
+
+    fn create_handle(&self) -> TokioHandle {
+        self.tokio.create_handle()
+    }
+
+    fn connect_tcp(
+        &self,
+        server: SocketAddr,
+        bind: Option<SocketAddr>,
+        wait_for: Option<Duration>,
+    ) -> Connecting<Self::Tcp> {
+        let this = self.clone();
+        Box::pin(async move {
+            let through = match &this.route {
+                Some(route) => route
+                    .covering(server)
+                    .map_err(Error::other)?
+                    .map(|proxy| (route, proxy)),
+                None => None,
+            };
+            let Some((route, proxy)) = through else {
+                let stream = this.tokio.connect_tcp(server, bind, wait_for).await?;
+                return Ok(AsyncIoTokioAsStd(Box::new(stream.0) as Tunnel));
+            };
+            tokio::time::timeout(wait_for.unwrap_or(CONNECT_TIMEOUT), route.tunnel(&*proxy, server))
+                .await
+                .map_err(|_| Error::from(ErrorKind::TimedOut))?
+                .map(AsyncIoTokioAsStd)
+        })
+    }
+
+    fn bind_udp(&self, local: SocketAddr, server: SocketAddr) -> Connecting<Self::Udp> {
+        self.tokio.bind_udp(local, server)
+    }
+}
+
+/// Asks `direct` for the proxies' names and `through` for every other.
+pub(crate) struct ByPurpose {
+    pub(crate) through: Arc<dyn Resolver>,
+    pub(crate) direct: Arc<dyn Resolver>,
+    /// [`Route::own`], over the same upstream as `direct`: flushed with it.
+    pub(crate) own: Arc<dyn Resolver>,
+}
+
+impl Resolver for ByPurpose {
+    fn resolve(&self, name: &Name, purpose: Purpose) -> Resolving {
+        match purpose {
+            Purpose::Proxy => self.direct.resolve(name, purpose),
+            _ => self.through.resolve(name, purpose),
+        }
+    }
+
+    fn flush(&self) {
+        // Passed on to the upstream of `direct`.
+        self.own.flush();
+        self.through.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests;

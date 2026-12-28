@@ -59,7 +59,10 @@ fn asking(remote: &Remote, doh: bool, probe_every: Duration, proxy: bool) -> (Se
         Fake::new(SYSTEM_IP),
         probe_every,
         Some(asker.clone()),
-        proxy,
+        ProxyUse {
+            in_use: proxy,
+            route: None,
+        },
     )
     .unwrap();
     (secure, fallback, asker)

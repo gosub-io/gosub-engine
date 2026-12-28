@@ -25,6 +25,9 @@ const MOST_PENDING: usize = 256;
 pub(crate) struct DnsFallbackPrompt {
     /// The embedder answers the question ([`GosubEngine::set_dns_fallback_prompt`](crate::GosubEngine::set_dns_fallback_prompt)).
     enabled: AtomicBool,
+    /// The names of the proxies DNS queries may go through. While the question is about one of
+    /// them, the lookup of any other name may wait for its answer.
+    proxies: Vec<String>,
     state: Mutex<State>,
 }
 
@@ -48,7 +51,7 @@ struct State {
     /// whose failure on one comes in after the answer is started again at once, once: a
     /// lookup that still waits does not start it over and over. The next allow counts anew.
     allowed: HashMap<String, HashSet<TabId>>,
-    /// The last answer was for every name, and no question was put since: a name whose
+    /// The last answer let every name through, and no question was put since: a name whose
     /// lookup noted itself only after that answer counts as allowed too.
     every_name: bool,
     /// Groups whose answer is on its way to the resolvers, with the names asked about. Their
@@ -129,6 +132,14 @@ pub struct DnsFallbackQuestion {
 }
 
 impl DnsFallbackPrompt {
+    /// With the hosts of the proxies DNS queries may go through.
+    pub(crate) fn new(proxies: &[String]) -> Self {
+        DnsFallbackPrompt {
+            proxies: proxies.iter().filter_map(|host| name_of(host)).collect(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::SeqCst);
     }
@@ -171,7 +182,8 @@ impl DnsFallbackPrompt {
     /// the others out that ask the same (same server and reason, and for `ThisName` the same
     /// name); the rest are told one by one. An answer to a question that is no longer out is
     /// dropped. An allow starts the navigations that failed waiting for it again: every one,
-    /// or for one name those that failed on it. The resolvers have the answer before that.
+    /// or for one name those that failed on it; for a proxy's name also every one, as their
+    /// lookups go through the proxy. The resolvers have the answer before that.
     pub(crate) fn answer(&self, token: u64, answer: DnsFallbackAnswer, events: &EventChannel) {
         let mut state = self.state.lock();
         state.drop_unwanted(events);
@@ -182,6 +194,8 @@ impl DnsFallbackPrompt {
         let told = state.open.remove(0);
         let group = told.group();
         let host = told.question.host.clone();
+        let every_name = answer == DnsFallbackAnswer::UntilRecovered
+            || (answer == DnsFallbackAnswer::ThisName && self.proxies.contains(&told.name()));
         let same = |open: &Open| {
             open.group() == group && (answer != DnsFallbackAnswer::ThisName || open.question.host == host)
         };
@@ -203,10 +217,10 @@ impl DnsFallbackPrompt {
         if let Some(at) = state.applying.iter().position(|(applying, _)| *applying == group) {
             state.applying.remove(at);
         }
-        let only = (answer == DnsFallbackAnswer::ThisName).then_some(host.as_str());
+        let only = (answer == DnsFallbackAnswer::ThisName && !every_name).then_some(host.as_str());
         let allow = answer != DnsFallbackAnswer::Deny;
         let retry = state.settle(&group, only, allow);
-        state.every_name = answer == DnsFallbackAnswer::UntilRecovered;
+        state.every_name = every_name;
         if state.every_name {
             // The names allowed before are allowed anew.
             state.allowed.values_mut().for_each(HashSet::clear);
@@ -321,11 +335,17 @@ impl State {
 
     /// `group` no longer holds back its names, or only the name `only`. A name nothing holds
     /// back any more lets its failed navigations go; returned to start again with `allow`,
-    /// and the name kept in `allowed`.
+    /// and the name kept in `allowed`. A name with a question of its own out waits for that.
     fn settle(&mut self, group: &Group, only: Option<&str>, allow: bool) -> Vec<Failed> {
         let mut freed = HashSet::new();
+        let asked: Vec<String> = self
+            .open
+            .iter()
+            .filter(|open| open.group() == *group)
+            .map(Open::name)
+            .collect();
         self.pending.retain(|name, waits| {
-            if only.is_some_and(|only| only != name) {
+            if only.is_some_and(|only| only != name) || asked.contains(name) {
                 return true;
             }
             waits.retain(|waits| waits != group);
@@ -600,6 +620,36 @@ mod tests {
                 DnsFallbackAnswer::Deny => (false, false, false),
             };
             assert_eq!(got, want, "{answer:?}");
+        }
+    }
+
+    /// "This name" for a proxy's name lets the pages through whose lookups go through that
+    /// proxy: they start again, also one whose failure comes in after the answer. Not a page
+    /// with a question of its own out, and not on a no.
+    #[tokio::test]
+    async fn an_allow_for_a_proxys_name_starts_every_page_again() {
+        let (events, _rx) = broadcast::channel(8);
+        for answer in [DnsFallbackAnswer::ThisName, DnsFallbackAnswer::Deny] {
+            let prompt = DnsFallbackPrompt::new(&["Proxy.Test".to_string(), "192.0.2.1".to_string()]);
+            prompt.set_enabled(true);
+            ask(&prompt, "proxy.test", &events);
+            ask(&prompt, "asked.test", &events);
+            prompt.note_pending("page.test");
+            prompt.note_pending("asked.test");
+            let (page, page_tx, mut page_rx) = tab();
+            let (asked, asked_tx, mut asked_rx) = tab();
+            let (late, late_tx, mut late_rx) = tab();
+            assert!(prompt.note_failed(page, &waiting("page.test"), page_tx.downgrade()));
+            assert!(prompt.note_failed(asked, &waiting("asked.test"), asked_tx.downgrade()));
+            answer_out(&prompt, answer, &events);
+            let allowed = answer == DnsFallbackAnswer::ThisName;
+            assert_eq!(retried(&mut page_rx).await, allowed, "{answer:?}");
+            assert!(!retried(&mut asked_rx).await, "{answer:?}");
+            assert_eq!(
+                prompt.note_failed(late, &waiting("late.test"), late_tx.downgrade()),
+                allowed
+            );
+            assert_eq!(retried(&mut late_rx).await, allowed, "{answer:?}");
         }
     }
 

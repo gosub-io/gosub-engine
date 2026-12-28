@@ -36,8 +36,8 @@ pub struct DnsConfig {
     #[serde(skip)]
     watched: Vec<PathBuf>,
     /// A proxy carries the embedder's connections, so a lookup that falls back to the system's
-    /// resolver goes past it. Not a setting: the embedder fills it in, and it only goes into
-    /// the question `ask` puts to the user.
+    /// resolver goes past it: `silent` acts as `off`, and the question `ask` puts to the user
+    /// says so. Not a setting: the embedder fills it in.
     pub proxy: bool,
     /// Something answers the question `ask` puts to the user. Not a setting: the embedder
     /// fills it in. Without it `ask` acts as `off`.
