@@ -1232,6 +1232,8 @@ fn spawn_io_thread_with(
                                     Ok(fetchers) => Some(fetchers),
                                     Err(e) => {
                                         log::error!("Failed to create fetcher for zone {zone_id}: {e}");
+                                        // As above: no fetch event ends it.
+                                        REF_REGISTRY.forget_request(req.req_id);
                                         let why = gosub_sonar::net::types::NetError::Other(Arc::new(e.into()));
                                         let _ = reply_tx.send(FetchResult::Error(why));
                                         continue;
@@ -2688,6 +2690,36 @@ mod tests {
             assert!(ctx.dns_fallback.is_proxy(host), "{host}");
         }
         assert!(ctx.dns_fallback.is_proxy("first.test"));
+    }
+
+    /// Nothing stays registered of a request whose zone gets no fetchers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_without_fetchers_leaves_nothing_registered() {
+        use crate::engine::types::NavigationId;
+        use crate::net::types::{Initiator, ResourceKind};
+
+        let ctx = test_engine_ctx();
+        // Not a header value, so there is no client to be made.
+        let agent = gosub_config::settings::Setting::String("bad\nagent".into());
+        ctx.config_store.set("net.user_agent", agent).unwrap();
+        let io = spawn_io_thread(ctx);
+        let zone = ZoneId::new();
+        register(&io, zone, DnsCache::Off);
+        let nav = NavigationId::new();
+        let req = FetchRequest::builder(http::Method::GET, url::Url::parse("http://127.0.0.1:1/").unwrap())
+            .with_reference(REF_REGISTRY.to_net(RequestReference::Navigation(nav)))
+            .build();
+        let req_id = req.req_id;
+        REF_REGISTRY.register_request(req_id, ResourceKind::Document, Initiator::Navigation);
+        REF_REGISTRY.register_navigation(req_id, nav);
+        let (_handle, reply) = submit_to_io(zone, Some(crate::tab::TabId::new()), req, io.subscribe(), None)
+            .await
+            .unwrap();
+        let got = timeout(Duration::from_secs(10), reply).await;
+        assert!(matches!(got, Ok(Ok(FetchResult::Error(NetError::Other(_))))), "{got:?}");
+        assert_eq!(REF_REGISTRY.request_meta(req_id), None);
+        assert_eq!(REF_REGISTRY.request_navigation(req_id), None);
+        io.shutdown().await;
     }
 
     /// A name the cache holds an upstream answer for, overridden afterwards in
