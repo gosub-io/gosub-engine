@@ -87,6 +87,7 @@ pub mod orb;
 #[cfg(feature = "process-isolation")]
 pub mod process;
 pub mod protocols;
+pub mod proxy_vars;
 pub mod req_ref_tracker;
 pub mod resource_loader;
 mod router;

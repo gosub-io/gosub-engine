@@ -23,24 +23,35 @@
 //! forms, but a lookup here tells the network what the user reaches, which is what a SOCKS
 //! proxy is mostly set for. A SOCKS4 server without the 4a extension then refuses names.
 
+use crate::net::proxy_vars::ProxyVars;
 use crate::net::ssrf::parse_ip_literal;
 use cow_utils::CowUtils;
 use percent_encoding::percent_decode_str;
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use url::{Host, Url};
 
 /// The port of a proxy URL that names none, as for curl and reqwest.
-const DEFAULT_PORT: u16 = 1080;
+pub(crate) const DEFAULT_PORT: u16 = 1080;
 
-/// The process environment's proxy, read on first use and kept, as sonar reads it once when
-/// its fetcher is built. Under the network process this is that process's environment, which
-/// the spawner keeps proxy variables out of (`gosub_sandbox`'s `ENV_KEPT`), as it does for
-/// sonar's http there: connections from that process are direct.
-pub static FROM_ENV: LazyLock<Proxies> = LazyLock::new(|| Proxies::from_env(|name| std::env::var(name).ok()));
+static IN_USE: OnceLock<Proxies> = OnceLock::new();
+
+/// The proxy this process connects through: the one [`use_proxies`] set, else the
+/// environment's, read on first use and kept.
+pub fn in_use() -> &'static Proxies {
+    IN_USE.get_or_init(|| ProxyVars::from_env().for_protocols())
+}
+
+/// Connect through `proxies` from here on. For the network process, whose environment has no
+/// proxy variables (`gosub_sandbox`'s `ENV_KEPT`): the broker sends it what they say. Without
+/// effect once a connection was made.
+#[cfg(feature = "process-isolation")]
+pub(crate) fn use_proxies(proxies: Proxies) {
+    let _ = IN_USE.set(proxies);
+}
 
 /// Which SOCKS the proxy speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +96,7 @@ impl std::fmt::Display for Proxy {
 impl Proxy {
     /// The SOCKS proxy `value` names, `None` for an http(s) proxy, or why it names none. The
     /// reason leaves `value` out, which may hold a password.
-    fn parse(value: &str) -> Result<Option<Proxy>, String> {
+    pub(crate) fn parse(value: &str) -> Result<Option<Proxy>, String> {
         let with_scheme;
         let value = if value.contains("://") {
             value
@@ -197,11 +208,18 @@ impl Proxies {
     }
 }
 
-/// `value` with the password of its userinfo, if any, written `...`.
-fn redacted(value: &str) -> String {
-    let start = value.find("://").map_or(0, |i| i + 3);
-    let end = value[start..].find(['/', '?', '#']).map_or(value.len(), |i| start + i);
-    let Some(at) = value[start..end].rfind('@') else {
+/// `value` with the password of its userinfo, if any, written `...`. The userinfo ends at the
+/// last `@`: a password with a `/` in it makes the value no URL, but is still a password.
+pub(crate) fn redacted(value: &str) -> String {
+    let is_scheme = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    };
+    let start = match value.split_once("://") {
+        Some((scheme, _)) if is_scheme(scheme) => scheme.len() + 3,
+        _ => 0,
+    };
+    let Some(at) = value[start..].rfind('@') else {
         return value.to_string();
     };
     match value[start..start + at].split_once(':') {
@@ -728,7 +746,8 @@ mod tests {
         assert!(err.contains("socks5h://alice:...@proxy:99999/x"), "{err}");
         assert_eq!(redacted("ftp://bob@proxy"), "ftp://bob@proxy");
         assert_eq!(redacted("u:p@proxy:x"), "u:...@proxy:x");
-        assert_eq!(redacted("socks5h://proxy/a:b@c"), "socks5h://proxy/a:b@c");
+        assert_eq!(redacted("socks5h://u:p/a@proxy"), "socks5h://u:...@proxy");
+        assert_eq!(redacted("u:p@proxy:1/?to=http://x"), "u:...@proxy:1/?to=http://x");
     }
 
     #[test]

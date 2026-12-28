@@ -476,7 +476,9 @@ navigation that produced it), never from anything the requester sent.
   and one per space in the network process) whose DNS resolver refuses a name
   if *any* answer is more private than that space and which classifies IP
   literals - including the `2130706433` / `0x7f000001` / `127.1` spellings and
-  the NAT64/6to4/IPv4-mapped IPv6 embeddings - at every redirect hop. There is
+  the NAT64/6to4/IPv4-mapped IPv6 embeddings - at every redirect hop. The one
+  name it does not judge is the http(s) proxy's own, which is often on this
+  machine; a page is refused that name instead. There is
   no second lookup for a rebinding attack to poison. Which space the
   *document* is in is settled the same way: by the address its
   navigation's response came from (the connection's peer, carried over from

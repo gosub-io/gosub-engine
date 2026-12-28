@@ -2,6 +2,7 @@
 
 use crate::engine::EngineContext;
 use crate::net::dns_watch::DnsWatch;
+use crate::net::proxy_vars::ProxyVars;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -23,39 +24,9 @@ pub(crate) fn engine_dns_config_with(
     config
 }
 
-/// Whether the environment names a proxy for the engine's connections, read as sonar's
-/// `env_rules` reads it: `HTTP_PROXY` is not taken in a CGI process, `http_proxy` is.
+/// Whether the environment names a proxy for the engine's connections.
 pub(crate) fn proxy_in_use(var: impl Fn(&str) -> Option<String>) -> bool {
-    let cgi = var("REQUEST_METHOD").is_some();
-    let names: &[&str] = if cgi {
-        &["http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-    } else {
-        &[
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ]
-    };
-    names
-        .iter()
-        .any(|name| var(name).is_some_and(|value| !value.trim().is_empty()))
-}
-
-/// The configuration the network process resolves by. On unix it gets no proxy: the sandbox
-/// passes it only the environment variables on its allowlist, and the proxy variables are not
-/// among them, so its connections are direct and its fallback goes past none. On Windows it
-/// inherits the broker's environment, proxy variables included, so the flag stays.
-// Without the network process only its test calls it.
-#[cfg_attr(not(feature = "process-isolation"), allow(dead_code))]
-pub(crate) fn for_net_process(config: &gosub_dns::DnsConfig) -> gosub_dns::DnsConfig {
-    let mut config = config.clone();
-    if cfg!(unix) {
-        config.proxy = false;
-    }
-    config
+    ProxyVars::read(var).names_one()
 }
 
 /// What a resolver in this process puts the fallback question through.
@@ -207,48 +178,5 @@ mod tests {
         let (sent, sent_rx) = std::sync::mpsc::channel();
         queued.send(move || sent.send(()).unwrap());
         assert!(sent_rx.try_recv().is_ok(), "no command after the last one was taken");
-    }
-
-    /// A proxy is in use when the environment names one as sonar reads it.
-    #[test]
-    fn a_proxy_is_in_use_when_the_environment_names_one() {
-        let with = |vars: &[(&str, &str)]| {
-            let vars: std::collections::HashMap<String, String> =
-                vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-            proxy_in_use(|name| vars.get(name).cloned())
-        };
-        assert!(!with(&[]));
-        assert!(!with(&[("HTTPS_PROXY", "  "), ("NO_PROXY", "*")]));
-        for name in [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ] {
-            assert!(with(&[(name, "http://proxy.test:3128")]), "{name}");
-        }
-        // Not taken in a CGI process, where it could come from a request header.
-        assert!(!with(&[
-            ("REQUEST_METHOD", "GET"),
-            ("HTTP_PROXY", "http://proxy.test:3128")
-        ]));
-        assert!(with(&[
-            ("REQUEST_METHOD", "GET"),
-            ("http_proxy", "http://proxy.test:3128")
-        ]));
-    }
-
-    /// The network process gets no proxy flag where the sandbox leaves the proxy variables
-    /// out of its environment (unix); on Windows it inherits them, and the flag.
-    #[test]
-    fn the_network_process_is_told_no_proxy() {
-        let mut config = gosub_dns::DnsConfig::default();
-        config.proxy = true;
-        config.prompt = true;
-        let sent = for_net_process(&config);
-        assert_eq!(sent.proxy, !cfg!(unix));
-        assert!(sent.prompt);
     }
 }

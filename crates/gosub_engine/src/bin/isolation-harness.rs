@@ -158,13 +158,30 @@ fn main() {
         }
     }
 
+    let scenario = std::env::args().nth(1).unwrap_or_default();
+    // The servers of the scenarios are on this machine, not behind its proxy. Those of these two
+    // are on the internet.
+    if !matches!(scenario.as_str(), "engine-soak" | "engine-stress") {
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            std::env::remove_var(name);
+        }
+    }
+
     // The engine scenarios run as an embedder would: the broker confined,
     // here before any thread. Writes go to the temp dir, which is where every
     // scenario puts what it writes.
-    if std::env::args().nth(1).is_some_and(|s| s.starts_with("engine-")) {
+    if scenario.starts_with("engine-") {
         gosub_engine::child_process::lock_down_broker(&[]);
     }
-    let scenario = std::env::args().nth(1).unwrap_or_default();
     let code = match scenario.as_str() {
         "direct" => direct(),
         "net-events" => net_events(),
@@ -172,6 +189,7 @@ fn main() {
         "engine-net-settings" => engine_net_settings(),
         "engine-gopher" => engine_gopher(),
         "engine-gopher-override" => engine_gopher_override(),
+        "engine-proxy" => engine_proxy(),
         "engine-dns-live" => engine_dns_live(),
         "engine-dns-cache" => engine_dns_cache(),
         "engine-dns-ask" => engine_dns_ask(),
@@ -732,6 +750,300 @@ fn serve_gopher(listener: TcpListener) -> Arc<std::sync::atomic::AtomicUsize> {
         }
     });
     requests
+}
+
+/// A SOCKS5 and http proxy on loopback. A SOCKS connection is relayed to the port asked for on
+/// 127.0.0.1, an http request is answered with `body`. Records the hosts asked for.
+#[cfg(feature = "gopher")]
+fn serve_proxy(body: &'static str) -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>>>)> {
+    fn serve(
+        mut client: std::net::TcpStream,
+        body: &str,
+        asked: &parking_lot::Mutex<Vec<String>>,
+    ) -> std::io::Result<()> {
+        let mut first = [0u8; 1];
+        client.read_exact(&mut first)?;
+        if first[0] != 5 {
+            // `GET http://<host>/ HTTP/1.1`
+            let mut head = first.to_vec();
+            let mut buf = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match client.read(&mut buf)? {
+                    0 => return Ok(()),
+                    n => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let target = head.split(' ').nth(1).unwrap_or_default();
+            let host = target.trim_start_matches("http://").split([':', '/']).next();
+            asked.lock().push(host.unwrap_or_default().to_string());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            return client.write_all(reply.as_bytes());
+        }
+        let mut methods = [0u8; 1];
+        client.read_exact(&mut methods)?;
+        client.read_exact(&mut vec![0u8; methods[0] as usize])?;
+        client.write_all(&[5, 0])?;
+        let mut head = [0u8; 4];
+        client.read_exact(&mut head)?;
+        let host = if head[3] == 3 {
+            let mut len = [0u8; 1];
+            client.read_exact(&mut len)?;
+            let mut name = vec![0u8; len[0] as usize];
+            client.read_exact(&mut name)?;
+            String::from_utf8_lossy(&name).into_owned()
+        } else {
+            let mut ip = vec![0u8; if head[3] == 1 { 4 } else { 16 }];
+            client.read_exact(&mut ip)?;
+            format!("the address {ip:?}")
+        };
+        asked.lock().push(host);
+        let mut port = [0u8; 2];
+        client.read_exact(&mut port)?;
+        let mut server = std::net::TcpStream::connect(("127.0.0.1", u16::from_be_bytes(port)))?;
+        client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+        let (mut from, mut to) = (client.try_clone()?, server.try_clone()?);
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut from, &mut to);
+            let _ = to.shutdown(std::net::Shutdown::Write);
+        });
+        std::io::copy(&mut server, &mut client)?;
+        client.shutdown(std::net::Shutdown::Write)
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let asked: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(client) = client else { return };
+            let seen = Arc::clone(&seen);
+            std::thread::spawn(move || serve(client, body, &seen));
+        }
+    });
+    Ok((port, asked))
+}
+
+/// The proxy named in the environment, with the network process on, or off when the variant ends
+/// in `-in-process`. The names of the pages go to the proxy: the nameserver, which knows none of
+/// them, is not asked. Each page loads a stylesheet from another host, `css.test`, and tries for
+/// a server on `localhost`.
+/// - `socks`: `ALL_PROXY` is a `socks5://` proxy, which carries http and gopher; a host in
+///   `NO_PROXY` is reached directly, and a respawned process uses the proxy too;
+/// - `socks-localhost`: the proxy is given as `localhost`, and `localhost` is in `NO_PROXY`: the
+///   stylesheet loads, and the page does not get to the server;
+/// - `socks-short-address`: the same with the proxy given as `127.1`;
+/// - `http`: `HTTP_PROXY` carries http, and gopher goes direct;
+/// - `http-named`: the same for a proxy given by a name that leads to this machine;
+/// - `http-user`: the same for a proxy with a user name and no password;
+/// - `unusable`: `ALL_PROXY` names no usable proxy: nothing loads, and nothing connects;
+/// - `unusable-host`: the same for a proxy whose host is no ASCII name;
+/// - `unusable-http`: `HTTP_PROXY` names no usable proxy: http does not load, gopher does;
+/// - `unusable-placeholder`: the same for a value the http client skips without an error.
+#[cfg(feature = "gopher")]
+fn engine_proxy() -> i32 {
+    use gosub_config::settings::Setting;
+    use std::sync::atomic::Ordering;
+
+    let variant = std::env::args().nth(2).unwrap_or_default();
+    let servers = (|| -> std::io::Result<_> {
+        let listen = || -> std::io::Result<(u16, TcpListener)> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            Ok((listener.local_addr()?.port(), listener))
+        };
+        let (http, gopher, private) = (listen()?, listen()?, listen()?);
+        let page: &'static str = Box::leak(
+            format!(
+                "<img src='http://localhost:{}/'><link rel=stylesheet href='http://css.test:{}/a.css'>",
+                private.0, http.0
+            )
+            .into_boxed_str(),
+        );
+        Ok((http, gopher, private.1, page, serve_proxy(page)?, dns_server(false)?))
+    })();
+    let ((http_port, http), (gopher_port, gopher), private, page, (proxy, asked), (dns_port, looked_up)) = match servers
+    {
+        Ok(servers) => servers,
+        Err(e) => {
+            eprintln!("could not start the servers: {e}");
+            return 1;
+        }
+    };
+    let (http, gopher, private) = (
+        serve_tagged(http, page),
+        serve_gopher(gopher),
+        serve_tagged(private, "private"),
+    );
+
+    let (kind, isolated) = match variant.strip_suffix("-in-process") {
+        Some(kind) => (kind, false),
+        None => (variant.as_str(), true),
+    };
+    let kind = kind.to_string();
+    let (name, value) = match kind.as_str() {
+        "socks" => ("ALL_PROXY", format!("socks5://127.0.0.1:{proxy}")),
+        "socks-localhost" => ("ALL_PROXY", format!("socks5://localhost:{proxy}")),
+        "socks-short-address" => ("ALL_PROXY", format!("socks5://127.1:{proxy}")),
+        "http" => ("HTTP_PROXY", format!("http://127.0.0.1:{proxy}")),
+        "http-user" => ("HTTP_PROXY", format!("http://token@127.0.0.1:{proxy}")),
+        "http-named" => ("HTTP_PROXY", format!("http://proxy.test:{proxy}")),
+        "unusable" => ("ALL_PROXY", format!("socks://127.0.0.1:{proxy}")),
+        "unusable-host" => ("ALL_PROXY", format!("socks5://b\u{fc}cher.test:{proxy}")),
+        "unusable-http" => ("HTTP_PROXY", format!("socks://127.0.0.1:{proxy}")),
+        "unusable-placeholder" => ("HTTP_PROXY", format!("http://${{PROXY_HOST}}:{proxy}")),
+        other => {
+            eprintln!(
+                "unknown variant {other:?}; one of socks, socks-localhost, socks-short-address, \
+                 http, http-named, http-user, unusable, unusable-host, unusable-http, \
+                 unusable-placeholder, each with -in-process or not"
+            );
+            return 2;
+        }
+    };
+    std::env::set_var(name, value);
+    if variant.starts_with("socks") {
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+    }
+
+    let runtime = match engine_runtime() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    exit_code(runtime.block_on(async move {
+        let (mut engine, mut events) = start_engine([
+            ("security.network_process", Setting::Bool(isolated)),
+            // The engine loads the page's subresources itself, whatever this was built with.
+            ("security.renderer_process", Setting::Bool(false)),
+            ("dns.local.table", Setting::Map(vec!["proxy.test=127.0.0.1".into()])),
+            ("dns.mode", Setting::String("nameservers".into())),
+            (
+                "dns.remote.nameservers",
+                Setting::Map(vec![format!("127.0.0.1:{dns_port}")]),
+            ),
+            ("dns.remote.use_hosts_file", Setting::Bool(false)),
+        ])
+        .await?;
+        net_process_is(&engine, isolated).await?;
+        let mut zone = engine
+            .zone_builder()
+            .create()
+            .map_err(|_| "could not create a zone".to_string())?;
+        let tab = zone
+            .tab_builder()
+            .create()
+            .await
+            .map_err(|_| "could not create a tab".to_string())?;
+        let mut visit = async |url: String| -> Result<(), String> {
+            tab.navigate(url.clone())
+                .await
+                .map_err(|e| format!("navigate {url}: {e:?}"))?;
+            finished(&mut events, &url).await
+        };
+        let http_at = |host: &str| format!("http://{host}:{http_port}/");
+        let gopher_at = |host: &str| format!("gopher://{host}:{gopher_port}/1/");
+        let direct = || (http.load(Ordering::SeqCst), gopher.load(Ordering::SeqCst));
+        // The page's own requests come in after the navigation finished.
+        let subresources_are_right = async || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !asked.lock().iter().any(|host| host == "css.test") {
+                if std::time::Instant::now() > deadline {
+                    return Err(format!(
+                        "the stylesheet did not go through the proxy, which got {asked:?}"
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // The image was asked for before the stylesheet. Give it time to get there.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            if private.load(Ordering::SeqCst) != 0 {
+                return Err("a public page got to a server on localhost".to_string());
+            }
+            Ok(())
+        };
+        let result = async {
+            match kind.as_str() {
+                "http" | "http-named" | "http-user" => {
+                    visit(http_at("page.test")).await?;
+                    subresources_are_right().await?;
+                    visit(gopher_at("127.0.0.1")).await?;
+                    if direct() != (0, 1) {
+                        return Err(format!("the proxy got {asked:?}, the servers {:?}", direct()));
+                    }
+                }
+                kind if kind.starts_with("unusable") => {
+                    let gopher_loads = visit(gopher_at("127.0.0.1")).await.is_ok();
+                    let expected = name == "HTTP_PROXY";
+                    match visit(http_at("127.0.0.1")).await {
+                        Ok(()) => {
+                            return Err(format!(
+                                "http loaded with an unusable proxy; the proxy got {asked:?}, the servers (http, gopher) {:?}",
+                                direct()
+                            ))
+                        }
+                        Err(why) if !why.contains(name) => return Err(format!("{name} is not named: {why}")),
+                        Err(_) => {}
+                    }
+                    if gopher_loads != expected || direct() != (0, usize::from(expected)) || !asked.lock().is_empty() {
+                        return Err(format!(
+                            "gopher loaded: {gopher_loads}; the proxy got {asked:?}, the servers {:?}",
+                            direct()
+                        ));
+                    }
+                }
+                _ => {
+                    visit(http_at("page.test")).await?;
+                    subresources_are_right().await?;
+                    visit(gopher_at("hole.test")).await?;
+                    if !asked.lock().iter().any(|host| host == "hole.test") {
+                        return Err(format!("gopher did not go through the proxy, which got {asked:?}"));
+                    }
+                    visit(http_at("127.0.0.1")).await?;
+                    visit(gopher_at("127.0.0.1")).await?;
+                    if asked.lock().iter().any(|host| host.starts_with("the address")) {
+                        return Err("a host in NO_PROXY went to the proxy".to_string());
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some(pid) = engine.net_process_pid().await {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-9", &pid.to_string()])
+                            .status();
+                        // A request sent before the broker noticed is lost: ask again.
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                        while visit(http_at("page.test")).await.is_err() {
+                            if std::time::Instant::now() > deadline {
+                                return Err("nothing loaded through the proxy after a respawn".to_string());
+                            }
+                        }
+                        if engine.net_process_pid().await == Some(pid) {
+                            return Err("the network process was not respawned".to_string());
+                        }
+                    }
+                }
+            }
+            if !looked_up.lock().is_empty() {
+                return Err(format!("the nameserver was asked for {looked_up:?}"));
+            }
+            // Still the same kind of engine: an unusable proxy does not end the network process.
+            net_process_is(&engine, isolated).await
+        }
+        .await;
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        result.map(|()| format!("the proxy was used as {variant} says"))
+    }))
+}
+
+#[cfg(not(feature = "gopher"))]
+fn engine_proxy() -> i32 {
+    eprintln!("this harness was built without the gopher feature");
+    2
 }
 
 type EngineEvents = tokio::sync::broadcast::Receiver<gosub_engine::events::EngineEvent>;
@@ -1345,6 +1657,8 @@ fn engine_dns_ask() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{DnsFallbackAnswer, EngineEvent, NavigationEvent};
 
+    // For https only, which nothing here asks for: the questions say a proxy is in use.
+    std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9");
     let runtime = match engine_runtime() {
         Ok(rt) => rt,
         Err(e) => {
@@ -1384,7 +1698,7 @@ fn engine_dns_ask() -> i32 {
             let waited = tokio::time::timeout(std::time::Duration::from_secs(15), async {
                 loop {
                     match events.recv().await {
-                        Ok(EngineEvent::DnsFallbackAsked(told)) if told.host == host => asked = true,
+                        Ok(EngineEvent::DnsFallbackAsked(told)) if told.host == host && told.proxy => asked = true,
                         Ok(EngineEvent::Navigation {
                             tab_id,
                             event: NavigationEvent::Failed { error, .. },

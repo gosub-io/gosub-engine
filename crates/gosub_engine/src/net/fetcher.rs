@@ -48,6 +48,8 @@ pub struct FetcherSettings {
     /// What the resolver is built from ([`gosub_dns::build`]), errors included: the network
     /// process has to fail closed on the same settings the broker does.
     pub dns: gosub_dns::DnsConfig,
+    /// The proxy variables as the broker read them: the network process cannot see its own.
+    pub proxy: crate::net::proxy_vars::ProxyVars,
 }
 
 impl FetcherSettings {
@@ -58,7 +60,8 @@ impl FetcherSettings {
         Self::with_dns(cfg, dns_config_from(cfg, &gosub_dns::SystemFiles::default()))
     }
 
-    /// The `net.*` settings from `cfg`, with `dns` read already.
+    /// The `net.*` settings from `cfg` and the proxy from the environment, with `dns` read
+    /// already.
     pub(crate) fn with_dns(cfg: &gosub_config::Config, dns: gosub_dns::DnsConfig) -> Self {
         use std::time::Duration;
 
@@ -81,6 +84,7 @@ impl FetcherSettings {
             read_idle_timeout: Duration::from_secs(cfg.get_uint("net.timeout.read_idle_secs") as u64),
             total_body_timeout: (body_secs > 0).then(|| Duration::from_secs(body_secs as u64)),
             dns,
+            proxy: crate::net::proxy_vars::ProxyVars::from_env(),
         }
     }
 
@@ -100,6 +104,8 @@ impl FetcherSettings {
             // The unit tests' servers are on this machine, not behind its proxy.
             #[cfg(test)]
             proxy: gosub_sonar::ProxyConfig::Disabled,
+            #[cfg(not(test))]
+            proxy: self.proxy.for_http(),
             ..FetcherConfig::default()
         }
     }
@@ -153,7 +159,7 @@ use crate::net::emitter::engine_event_emitter::EngineEventEmitter;
 use crate::net::emitter::null_emitter::NullEmitter;
 use crate::net::req_ref_tracker::{RequestRefTracker, RequestReferenceMap, REF_REGISTRY};
 use crate::net::security::{Role, SecurityRecorder};
-use crate::net::ssrf::AddressSpace;
+use crate::net::ssrf::{AddressSpace, ProxyNames};
 use crate::net::types::{Initiator as EngineInitiator, ResourceKind as EngineResourceKind};
 use gosub_sonar::net::observer::NetObserver;
 use gosub_sonar::net::types::{Initiator, ResourceKind};
@@ -183,6 +189,8 @@ pub struct EngineNetContext {
     /// through ([`reach_config`]); this judges the IP literals, which are looked
     /// up by no one. `Loopback`, which also serves navigations, refuses nothing.
     pub reach: AddressSpace,
+    /// The proxies this fetcher goes through, whose names a page may not ask for.
+    pub proxies: ProxyNames,
 }
 
 /// The configuration of a fetcher that serves documents in `reach`: `cfg`
@@ -195,7 +203,9 @@ pub struct EngineNetContext {
 /// `net.dns` timings are made of those reports.
 pub fn reach_config(cfg: &FetcherConfig, reach: AddressSpace, dns: &Arc<dyn gosub_dns::Resolver>) -> FetcherConfig {
     FetcherConfig {
-        dns_resolver: Some(Arc::new(crate::net::ssrf::ReachPolicy::new(Arc::clone(dns), reach))),
+        dns_resolver: Some(Arc::new(
+            crate::net::ssrf::ReachPolicy::new(Arc::clone(dns), reach).with_proxies(ProxyNames::of(&cfg.proxy)),
+        )),
         ..cfg.clone()
     }
 }
@@ -366,7 +376,7 @@ impl FetcherContext for EngineNetContext {
         if self.reach == AddressSpace::Loopback {
             return true;
         }
-        match crate::net::ssrf::literal_verdict(url, self.reach) {
+        match crate::net::ssrf::url_verdict(url, self.reach, &self.proxies) {
             Some(reason) => {
                 log::info!("blocked {url}: {reason}");
                 false
@@ -728,6 +738,7 @@ mod fetcher_context_tests {
             request_ref_tracker: Arc::new(RequestRefTracker::new()),
             tab_identities: identities,
             reach: AddressSpace::Loopback,
+            proxies: ProxyNames::default(),
         };
         let config = FetcherConfig {
             proxy: gosub_sonar::ProxyConfig::Disabled,

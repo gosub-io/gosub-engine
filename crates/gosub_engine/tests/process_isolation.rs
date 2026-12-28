@@ -447,6 +447,67 @@ fn the_network_process_starts_without_a_dns_query() {
     expect_ok(&["quiet-start"]);
 }
 
+/// http and gopher go through the SOCKS proxy the environment names, which the network process
+/// cannot see itself, and the proxy gets the host's name to resolve.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_network_process_goes_through_the_socks_proxy() {
+    expect_ok(&["engine-proxy", "socks"]);
+}
+
+/// The same in process: `socks5://` leaves the names to the proxy here too.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_engine_leaves_names_to_the_socks_proxy() {
+    expect_ok(&["engine-proxy", "socks-in-process"]);
+}
+
+/// A proxy given by a name that leads to this machine carries what a public page loads too, and
+/// does not let the page get to another server by that name.
+#[cfg(feature = "gopher")]
+#[test]
+fn a_proxy_given_by_a_local_name_carries_subresources() {
+    expect_ok(&["engine-proxy", "socks-localhost"]);
+    expect_ok(&["engine-proxy", "socks-short-address"]);
+    expect_ok(&["engine-proxy", "http-named"]);
+}
+
+/// The same in process.
+#[cfg(feature = "gopher")]
+#[test]
+fn a_proxy_given_by_a_local_name_carries_subresources_in_process() {
+    expect_ok(&["engine-proxy", "socks-localhost-in-process"]);
+}
+
+/// An http proxy carries http only: gopher connects directly.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_network_process_goes_through_the_http_proxy() {
+    expect_ok(&["engine-proxy", "http"]);
+    expect_ok(&["engine-proxy", "http-user"]);
+}
+
+/// A proxy variable that names no usable proxy fails what the proxy would have carried,
+/// rather than letting it go out directly, and the network process stays.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_network_process_does_not_go_around_an_unusable_proxy() {
+    expect_ok(&["engine-proxy", "unusable"]);
+    expect_ok(&["engine-proxy", "unusable-host"]);
+    expect_ok(&["engine-proxy", "unusable-http"]);
+    expect_ok(&["engine-proxy", "unusable-placeholder"]);
+}
+
+/// The same in process, where gopher does not wait for the http(s) fetchers.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_engine_does_not_go_around_an_unusable_proxy() {
+    expect_ok(&["engine-proxy", "unusable-in-process"]);
+    expect_ok(&["engine-proxy", "unusable-host-in-process"]);
+    expect_ok(&["engine-proxy", "unusable-http-in-process"]);
+    expect_ok(&["engine-proxy", "unusable-placeholder-in-process"]);
+}
+
 /// The sandboxed network process asks a nameserver itself, over UDP.
 #[test]
 fn the_network_process_asks_a_nameserver_over_udp() {
@@ -510,8 +571,8 @@ fn a_dns_settings_change_made_while_the_engine_starts_applies() {
 }
 
 /// `dns.remote.fallback = ask` with the network process on: its resolver's question reaches
-/// the embedder, the name it failed on reaches the engine, a question its replaced resolver no
-/// longer waits for is taken back, and the allow goes back.
+/// the embedder and says a proxy is in use, the name it failed on reaches the engine, a
+/// question its replaced resolver no longer waits for is taken back, and the allow goes back.
 #[test]
 fn the_network_process_asks_before_falling_back() {
     expect_ok(&["engine-dns-ask"]);

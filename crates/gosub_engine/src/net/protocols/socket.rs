@@ -109,7 +109,7 @@ pub async fn resolve(
     port: u16,
     policy: &ReachPolicy,
 ) -> Result<Destination, NetError> {
-    resolve_with(protocol, url, host, port, policy, &socks::FROM_ENV).await
+    resolve_with(protocol, url, host, port, policy, socks::in_use()).await
 }
 
 /// [`resolve`] with `proxies` in place of the environment's.
