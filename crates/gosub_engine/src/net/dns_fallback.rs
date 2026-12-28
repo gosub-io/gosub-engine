@@ -57,7 +57,15 @@ struct State {
     /// Groups whose answer is on its way to the resolvers, with the names asked about. Their
     /// names still wait until it is taken: a navigation started again before that would only
     /// fail again.
-    applying: Vec<(Group, Vec<String>)>,
+    applying: Vec<Applying>,
+}
+
+/// An answer on its way to the resolvers.
+struct Applying {
+    /// Of the question answered.
+    token: u64,
+    group: Group,
+    names: Vec<String>,
 }
 
 /// A navigation that failed waiting for the answer.
@@ -208,7 +216,11 @@ impl DnsFallbackPrompt {
         answered.insert(0, told);
         state.open = open;
         let hosts: Vec<String> = answered.iter().map(Open::name).collect();
-        state.applying.push((group.clone(), hosts.clone()));
+        state.applying.push(Applying {
+            token,
+            group: group.clone(),
+            names: hosts.clone(),
+        });
         if !state.open.is_empty() {
             state.tell(events);
         }
@@ -219,9 +231,7 @@ impl DnsFallbackPrompt {
         }
         // The resolvers have the answer: what waited for it may go now.
         let mut state = self.state.lock();
-        if let Some(at) = state.applying.iter().position(|(applying, _)| *applying == group) {
-            state.applying.remove(at);
-        }
+        state.applying.retain(|applying| applying.token != token);
         let only = (answer == DnsFallbackAnswer::ThisName && !every_name).then_some(host.as_str());
         let allow = answer != DnsFallbackAnswer::Deny;
         let retry = state.settle(&group, only, allow);
@@ -248,7 +258,7 @@ impl DnsFallbackPrompt {
         let Some(name) = name_of(host) else { return };
         let mut state = self.state.lock();
         let mut groups: Vec<Group> = state.open.iter().map(Open::group).collect();
-        groups.extend(state.applying.iter().map(|(group, _)| group.clone()));
+        groups.extend(state.applying.iter().map(|applying| applying.group.clone()));
         if groups.is_empty() || (state.pending.len() >= MOST_PENDING && !state.pending.contains_key(&name)) {
             return;
         }
@@ -275,7 +285,7 @@ impl DnsFallbackPrompt {
         // out by then, waits there for an answer that is not its own. Not with a question out
         // about the name itself, or its answer on the way: that allow was for an earlier outage.
         let asked = state.open.iter().any(|open| open.name() == name)
-            || state.applying.iter().any(|(_, names)| names.contains(&name));
+            || state.applying.iter().any(|applying| applying.names.contains(&name));
         if !asked
             && state
                 .allowed
@@ -328,7 +338,7 @@ impl State {
         for open in &gone {
             let group = open.group();
             if !self.open.iter().any(|open| open.group() == group)
-                && !self.applying.iter().any(|(applying, _)| *applying == group)
+                && !self.applying.iter().any(|applying| applying.group == group)
             {
                 self.settle(&group, None, false);
             }
@@ -340,15 +350,18 @@ impl State {
 
     /// `group` no longer holds back its names, or only the name `only`. A name nothing holds
     /// back any more lets its failed navigations go; returned to start again with `allow`,
-    /// and the name kept in `allowed`. A name with a question of its own out waits for that.
+    /// and the name kept in `allowed`. A name with a question of its own out, or the
+    /// answer to it on its way, waits for that.
     fn settle(&mut self, group: &Group, only: Option<&str>, allow: bool) -> Vec<Failed> {
         let mut freed = HashSet::new();
-        let asked: Vec<String> = self
+        let mut asked: Vec<String> = self
             .open
             .iter()
             .filter(|open| open.group() == *group)
             .map(Open::name)
             .collect();
+        let applying = self.applying.iter().filter(|applying| applying.group == *group);
+        asked.extend(applying.flat_map(|applying| applying.names.iter().cloned()));
         self.pending.retain(|name, waits| {
             if only.is_some_and(|only| only != name) || asked.contains(name) {
                 return true;
@@ -658,6 +671,46 @@ mod tests {
             );
             assert_eq!(retried(&mut late_rx).await, allowed, "{answer:?}");
         }
+    }
+
+    /// Does `then` while the resolver takes the answer.
+    struct Meanwhile<F>(F);
+
+    impl<F: FnOnce() + Send> Reply for Meanwhile<F> {
+        fn wanted(&self) -> bool {
+            true
+        }
+
+        fn answer(self: Box<Self>, _answer: DnsFallbackAnswer) {
+            (self.0)();
+        }
+    }
+
+    /// The proxy's name is allowed while the answer for a page is on its way to its resolver:
+    /// the page starts again once that is there, not before, and once.
+    #[tokio::test]
+    async fn a_page_waits_for_its_own_answer_to_arrive() {
+        let (prompt, events, _rx) = enabled();
+        prompt.add_proxies(&["proxy.test".to_string()]);
+        let prompt = Arc::new(prompt);
+        let waiting_then = Arc::new(Mutex::new(None));
+        let meanwhile = {
+            let (prompt, events, seen) = (Arc::clone(&prompt), events.clone(), Arc::clone(&waiting_then));
+            Meanwhile(move || {
+                answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+                *seen.lock() = Some(prompt.waiting_tabs());
+            })
+        };
+        assert!(prompt.ask(question("page.test"), Box::new(meanwhile), &events).is_ok());
+        ask(&prompt, "proxy.test", &events);
+        prompt.note_pending("page.test");
+        let (page, tx, mut rx) = tab();
+        assert!(prompt.note_failed(page, &waiting("page.test"), tx.downgrade()));
+        answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+        assert_eq!(*waiting_then.lock(), Some(1), "started before its answer arrived");
+        assert!(retried(&mut rx).await);
+        assert!(!retried(&mut rx).await);
+        assert!(prompt.state.lock().applying.is_empty());
     }
 
     /// Only a failure of the lookup of a waiting name counts: another error on that host does
