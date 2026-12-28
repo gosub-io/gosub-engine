@@ -235,9 +235,7 @@ impl<C: RenderConfiguration> GosubEngine<C> {
                 net_vault_link: Arc::new(Mutex::new(None)),
                 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
                 storage_services: Arc::new(Mutex::new(std::collections::HashMap::new())),
-                dns_fallback: Arc::new(crate::net::dns_fallback::DnsFallbackPrompt::new(
-                    &crate::net::proxy_vars::ProxyVars::from_env().dns_proxy_hosts(),
-                )),
+                dns_fallback: Arc::default(),
             }),
             render_backend: backend,
             compositor,

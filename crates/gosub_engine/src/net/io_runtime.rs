@@ -3,7 +3,7 @@ use crate::engine::events::IoCommand;
 use crate::engine::types::IoChannel;
 use crate::engine::EngineContext;
 use crate::net::dns_chains::DnsChains;
-use crate::net::dns_config::{asker, dns_proxies, engine_dns_config, DnsReload, OneQueued};
+use crate::net::dns_config::{asker, engine_dns_config, prompted_proxies, DnsReload, OneQueued};
 use crate::net::fetcher::{fetcher_config_from, reach_config, EngineNetContext, Fetcher};
 #[cfg(feature = "process-isolation")]
 use crate::net::protocols::identities::ClientIdentity;
@@ -203,7 +203,8 @@ impl IoRouter {
     /// A router that reads the system's resolver files from `files`.
     pub(crate) fn with_system_files(engine_ctx: Arc<EngineContext>, files: gosub_dns::SystemFiles) -> Self {
         let config = engine_dns_config(&engine_ctx, &files);
-        let chains = gosub_dns::build_asking(&config, Some(asker(&engine_ctx)), dns_proxies(&ProxyVars::from_env()));
+        let proxies = prompted_proxies(&engine_ctx, &ProxyVars::from_env());
+        let chains = gosub_dns::build_asking(&config, Some(asker(&engine_ctx)), proxies);
         Self::build(engine_ctx, chains, config, files)
     }
 
@@ -343,7 +344,8 @@ impl IoRouter {
         let built = tokio::task::spawn_blocking(move || {
             let config = engine_dns_config(&ctx, &files);
             (config != current).then(|| {
-                let resolver = gosub_dns::build_asking(&config, Some(asker(&ctx)), dns_proxies(&ProxyVars::from_env()));
+                let proxies = prompted_proxies(&ctx, &ProxyVars::from_env());
+                let resolver = gosub_dns::build_asking(&config, Some(asker(&ctx)), proxies);
                 (config, resolver)
             })
         })
@@ -2673,6 +2675,19 @@ mod tests {
             assert_eq!(REF_REGISTRY.request_navigation(req_id), None, "{url}");
         }
         io.shutdown().await;
+    }
+
+    /// The prompt hears the names of the proxies a resolver gets, when it gets them.
+    #[tokio::test]
+    async fn the_prompt_knows_the_proxies_of_the_resolver() {
+        let ctx = test_engine_ctx();
+        for host in ["first.test", "later.test"] {
+            assert!(!ctx.dns_fallback.is_proxy(host), "{host}");
+            let vars = ProxyVars::read(|name| (name == "ALL_PROXY").then(|| format!("socks5://{host}:1080")));
+            let _ = prompted_proxies(&ctx, &vars);
+            assert!(ctx.dns_fallback.is_proxy(host), "{host}");
+        }
+        assert!(ctx.dns_fallback.is_proxy("first.test"));
     }
 
     /// A name the cache holds an upstream answer for, overridden afterwards in

@@ -27,7 +27,7 @@ pub(crate) struct DnsFallbackPrompt {
     enabled: AtomicBool,
     /// The names of the proxies DNS queries may go through. While the question is about one of
     /// them, the lookup of any other name may wait for its answer.
-    proxies: Vec<String>,
+    proxies: Mutex<HashSet<String>>,
     state: Mutex<State>,
 }
 
@@ -132,12 +132,17 @@ pub struct DnsFallbackQuestion {
 }
 
 impl DnsFallbackPrompt {
-    /// With the hosts of the proxies DNS queries may go through.
-    pub(crate) fn new(proxies: &[String]) -> Self {
-        DnsFallbackPrompt {
-            proxies: proxies.iter().filter_map(|host| name_of(host)).collect(),
-            ..Self::default()
-        }
+    /// Adds the hosts of the proxies the DNS queries of a new resolver may go through. Those of
+    /// the one before stay: the network process keeps the proxies it was started with.
+    pub(crate) fn add_proxies(&self, hosts: &[String]) {
+        self.proxies
+            .lock()
+            .extend(hosts.iter().filter_map(|host| name_of(host)));
+    }
+
+    /// Whether `name` is that of such a proxy.
+    pub(crate) fn is_proxy(&self, name: &str) -> bool {
+        self.proxies.lock().contains(name)
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
@@ -195,7 +200,7 @@ impl DnsFallbackPrompt {
         let group = told.group();
         let host = told.question.host.clone();
         let every_name = answer == DnsFallbackAnswer::UntilRecovered
-            || (answer == DnsFallbackAnswer::ThisName && self.proxies.contains(&told.name()));
+            || (answer == DnsFallbackAnswer::ThisName && self.is_proxy(&told.name()));
         let same = |open: &Open| {
             open.group() == group && (answer != DnsFallbackAnswer::ThisName || open.question.host == host)
         };
@@ -630,7 +635,9 @@ mod tests {
     async fn an_allow_for_a_proxys_name_starts_every_page_again() {
         let (events, _rx) = broadcast::channel(8);
         for answer in [DnsFallbackAnswer::ThisName, DnsFallbackAnswer::Deny] {
-            let prompt = DnsFallbackPrompt::new(&["Proxy.Test".to_string(), "192.0.2.1".to_string()]);
+            let prompt = DnsFallbackPrompt::default();
+            prompt.add_proxies(&["Proxy.Test".to_string(), "192.0.2.1".to_string()]);
+            prompt.add_proxies(&["later.test".to_string()]);
             prompt.set_enabled(true);
             ask(&prompt, "proxy.test", &events);
             ask(&prompt, "asked.test", &events);
