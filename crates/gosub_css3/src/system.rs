@@ -1,3 +1,4 @@
+use crate::ast::convert_ast_to_stylesheet;
 use crate::functions::attr::resolve_attr;
 use crate::functions::env::resolve_env;
 use crate::functions::var::{
@@ -14,6 +15,7 @@ use crate::matcher::styling::{
     cascade_rank, css_wide_keyword, match_selector, CssProperties, CssProperty, CssWide, DeclarationProperty,
     InheritedLineHeight, ScopeContext, ScopeMatch, DEFAULT_FONT_SIZE_PX, DEFAULT_LINE_HEIGHT_PX,
 };
+use crate::node::{Node as CssNode, NodeType as CssNodeType};
 use crate::property_registry::PropertyRegistry;
 use crate::stylesheet::{reduce_function, CssDeclaration, CssSelectorPart, CssStylesheet, CssValue, Specificity};
 use crate::{load_default_useragent_stylesheet, load_quirks_useragent_stylesheet, Css3};
@@ -22,6 +24,7 @@ use gosub_interface::css3::{CssOrigin, CssPropertyMap, CssSystem, HoverFingerpri
 use gosub_interface::document::Document;
 use gosub_interface::interaction::InteractionSnapshot;
 use gosub_interface::node::NodeType;
+use gosub_shared::byte_stream::{ByteStream, Encoding, Location};
 use gosub_shared::config::ParserConfig;
 use gosub_shared::errors::CssResult;
 use gosub_shared::node::NodeId;
@@ -110,6 +113,28 @@ thread_local! {
 /// (HTML §15.3.1).
 const HINT_SPECIFICITY: Specificity = Specificity::new(0, 0, 0);
 
+/// Parse the text of a declaration block as a stylesheet of one rule.
+///
+/// A `style` attribute holds declarations and nothing else (css-style-attr §3). A rule nested in it
+/// is left out here rather than flattened: it would split the block, and the declarations after it
+/// would land in a second rule that the cascade never reads.
+fn declaration_block_sheet(declarations: &str) -> Option<CssStylesheet> {
+    let mut stream = ByteStream::from_str(&format!("*{{{declarations}}}"), Encoding::UTF8);
+    let mut children = vec![];
+    Css3::new(&mut stream, inline_parser_config(), CssOrigin::Author, "")
+        .parse_stylesheet_streaming(|node| children.push(node))
+        .ok()?;
+    // A stray `}` ends the block, and what follows it is not part of the attribute's declarations.
+    children.truncate(1);
+    if let Some(CssNodeType::Rule { block: Some(block), .. }) = children.first_mut().map(|rule| &mut rule.node_type) {
+        if let CssNodeType::Block { children } = &mut block.node_type {
+            children.retain(|child| matches!(child.node_type, CssNodeType::Declaration { .. }));
+        }
+    }
+    let sheet = CssNode::new(CssNodeType::StyleSheet { children }, Location::default());
+    convert_ast_to_stylesheet(sheet, CssOrigin::Author, "").ok()
+}
+
 /// The `style` attribute as a one-rule stylesheet, so it can join the cascade like any other
 /// rule. Parsed once per distinct attribute text.
 fn inline_stylesheet(style: &str) -> Option<Arc<CssStylesheet>> {
@@ -117,8 +142,7 @@ fn inline_stylesheet(style: &str) -> Option<Arc<CssStylesheet>> {
         if let Some(sheet) = cache.borrow().get(style) {
             return Some(Arc::clone(sheet));
         }
-        let sheet =
-            Arc::new(Css3::parse_str(&format!("*{{{style}}}"), inline_parser_config(), CssOrigin::Author, "").ok()?);
+        let sheet = Arc::new(declaration_block_sheet(style)?);
         let mut cache = cache.borrow_mut();
         if cache.len() >= INLINE_SHEET_CACHE_LIMIT {
             cache.clear();
@@ -139,8 +163,7 @@ fn hint_stylesheet(hints: &str) -> Option<Arc<CssStylesheet>> {
         if let Some(sheet) = cache.borrow().get(hints) {
             return Some(Arc::clone(sheet));
         }
-        let sheet =
-            Arc::new(Css3::parse_str(&format!("*{{{hints}}}"), inline_parser_config(), CssOrigin::Author, "").ok()?);
+        let sheet = Arc::new(declaration_block_sheet(hints)?);
         let mut cache = cache.borrow_mut();
         if cache.len() >= INLINE_SHEET_CACHE_LIMIT {
             cache.clear();
@@ -1389,6 +1412,26 @@ mod tests {
         )
         .expect("the test declaration parses");
         (*sheet.rules[0].declarations()[0].value).clone()
+    }
+
+    /// A rule in a `style` attribute is dropped, and the declarations around it are all kept.
+    #[test]
+    fn a_style_attribute_keeps_its_declarations_around_a_nested_rule() {
+        for (style, expected) in [
+            ("top: 0; .b { left: 0 } width: 0", ["top", "width"].as_slice()),
+            ("& { left: 0 } top: 0; &:hover { left: 0 } width: 0", &["top", "width"]),
+            ("top: 0; @media all { left: 0 } width: 0", &["top", "width"]),
+            ("top: 0 } * { left: 0", &["top"]),
+        ] {
+            let sheet = inline_stylesheet(style).expect(style);
+            assert_eq!(sheet.rules.len(), 1, "{style}");
+            let properties: Vec<&str> = sheet.rules[0]
+                .declarations()
+                .iter()
+                .map(|declaration| declaration.property.as_str())
+                .collect();
+            assert_eq!(properties, expected, "{style}");
+        }
     }
 
     /// The custom properties `pairs` declares, each written as it would be in a rule.

@@ -688,6 +688,67 @@ mod rendertree_from_engine {
         );
     }
 
+    /// A nested rule applies to what its selector means inside its parent, and the cascade sees
+    /// it where it was written: after the parent's first declarations, before its later ones.
+    #[test]
+    fn nested_rules_apply() {
+        use crate::common::document::pipeline_doc::PipelineDocument as _;
+        use gosub_interface::style::LengthPercentageAuto;
+
+        let html = r#"<html><head><style>
+          .card {
+            width: 100px;
+            .title { width: 200px }
+            > .title { height: 20px }
+            &.wide { width: 300px }
+            .dark & { min-width: 40px }
+            @media all { height: 50px; .title { min-height: 60px } }
+            & { min-height: 1px }
+            min-height: 70px;
+          }
+          #none, .list { .item { width: 80px } }
+          .item.item.item { width: 90px }
+        </style></head><body>
+          <div id="card" class="card"><p id="title" class="title">t</p><div><p id="deep" class="title">d</p></div></div>
+          <div id="wide" class="card wide">w</div>
+          <div class="dark"><div id="dark" class="card">k</div></div>
+          <p id="outside" class="title">o</p>
+          <div class="list"><p id="item" class="item">i</p></div>
+        </body></html>"#;
+        let mut doc = html_compile::<Config>(html);
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+        let adapter = GosubDocumentAdapter::<Config>::new(Arc::new(doc));
+        let root = adapter.doc.root();
+        let size = |id: &str| {
+            let node = find_node_by_id_attr(&adapter.doc, root, id).expect(id);
+            adapter.computed_style(node).size.clone()
+        };
+        let px = LengthPercentageAuto::Px;
+
+        let card = size("card");
+        assert_eq!(card.width, px(100.0), "the parent's own declaration");
+        assert_eq!(card.height, px(50.0), "a declaration directly in a nested @media");
+        assert_eq!(
+            card.min_height,
+            px(70.0),
+            "a declaration after a nested rule wins the tie"
+        );
+        assert_ne!(card.min_width, px(40.0), "not in .dark");
+
+        let title = size("title");
+        assert_eq!(title.width, px(200.0), "an implied descendant");
+        assert_eq!(title.height, px(20.0), "a leading combinator");
+        assert_eq!(title.min_height, px(60.0), "a rule in a nested @media");
+        let deep = size("deep");
+        assert_eq!(deep.width, px(200.0));
+        assert_ne!(deep.height, px(20.0), "not a child of the card");
+
+        assert_eq!(size("wide").width, px(300.0), "a compound with &");
+        assert_eq!(size("dark").min_width, px(40.0), "& after an ancestor");
+        assert_ne!(size("outside").width, px(200.0), "outside the parent");
+        assert_eq!(size("item").width, px(80.0), "& is as specific as the parent's #none");
+    }
+
     /// `:has()` looks forward from the element: into its subtree (descendant or child) or along
     /// its later siblings (next or any), and a relative selector may chain further compounds.
     #[test]
