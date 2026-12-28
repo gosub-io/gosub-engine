@@ -109,8 +109,7 @@ are stored as their text and fall to the matcher's catch-all
 `:where()` are forgiving. Outside them, an unknown pseudo-class without an argument keeps its
 rule, which never matches, where the spec drops the rule.
 `:active` is hardcoded false.
-`:visited` is hardcoded false to avoid leaking browsing history. CSS Nesting's `&` selector is
-the one selector form the AST converter has no arm for, so a nested rule is dropped. Four computed-value questions are still answered when the typed struct
+`:visited` is hardcoded false to avoid leaking browsing history. Four computed-value questions are still answered when the typed struct
 is built rather than in the crate's computed stage - `ch`/`ex`/`lh`/`ic`, `currentColor` on a
 property other than `color`, `outline-color: auto` and the physical-to-logical inset mapping -
 so `getComputedStyle` reports the unresolved form for those. A hovered

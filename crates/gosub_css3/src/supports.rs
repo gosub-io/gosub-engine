@@ -545,6 +545,11 @@ mod tests {
         assert!(matches("selector(.cls)"));
         assert!(matches("selector(li:nth-last-of-type(1))"));
         assert!(matches("selector(a:has(> img))"));
+        assert!(matches("selector(&)"));
+        assert!(matches("selector(& > .cls)"));
+        assert!(matches("selector(div&)"));
+        // A type selector comes first in its compound.
+        assert!(!matches("selector(&div)"));
         // Not implemented by the matcher yet.
         assert!(!matches("selector(x-a::part(label))"));
     }

@@ -151,7 +151,7 @@ impl Css3<'_> {
             "container" => Some(self.parse_block(mode)?),
             "font-face" => Some(self.parse_block(BlockParseMode::StyleBlock)?),
             "import" => None,
-            "layer" => Some(self.parse_block(BlockParseMode::RegularBlock)?),
+            "layer" => Some(self.parse_block(mode)?),
             "media" => Some(self.parse_block(mode)?),
             "nest" => Some(self.parse_block(BlockParseMode::StyleBlock)?),
             "page" => Some(self.parse_block(BlockParseMode::StyleBlock)?),
