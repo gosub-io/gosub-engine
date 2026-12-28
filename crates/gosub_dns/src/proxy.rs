@@ -11,7 +11,7 @@ use hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd;
 use hickory_resolver::net::runtime::{RuntimeProvider, TokioHandle, TokioRuntimeProvider, TokioTime};
 use parking_lot::Mutex;
 use std::io::{Error, ErrorKind};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -110,7 +110,7 @@ impl Route {
     /// machine or link is always asked directly: `127.0.0.53` would be another one behind the
     /// proxy.
     pub(crate) fn covering(&self, addr: SocketAddr) -> Result<Option<Arc<dyn Proxy>>, String> {
-        if self.name.is_none() && on_this_link(addr.ip()) {
+        if self.name.is_none() && (on_this_link(addr.ip()) || on_this_machine(addr.ip())) {
             return Ok(None);
         }
         self.proxies.covering(&DnsServer {
@@ -228,6 +228,22 @@ fn on_this_link(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether `ip` is an address of one of this machine's interfaces: the system then sends from
+/// the address it sends to. Connecting a UDP socket sends nothing.
+fn on_this_machine(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    let any: IpAddr = match ip {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    UdpSocket::bind((any, 0))
+        .and_then(|socket| {
+            socket.connect((ip, 53))?;
+            socket.local_addr()
+        })
+        .is_ok_and(|from| from.ip() == ip)
+}
+
 /// tokio's runtime, with TCP connections that go through the proxy that covers the server.
 #[derive(Clone, Default)]
 pub(crate) struct Runtime {
@@ -283,6 +299,14 @@ impl RuntimeProvider for Runtime {
     }
 
     fn bind_udp(&self, local: SocketAddr, server: SocketAddr) -> Connecting<Self::Udp> {
+        // The server was on this machine when the client was made, and is not since the network
+        // changed. The next query makes a client that goes through the proxy.
+        if let Some(route) = &self.route {
+            if !matches!(route.covering(server), Ok(None)) {
+                let gone = Error::other("the DNS server is no longer on this machine");
+                return Box::pin(async move { Err(gone) });
+            }
+        }
         self.tokio.bind_udp(local, server)
     }
 }

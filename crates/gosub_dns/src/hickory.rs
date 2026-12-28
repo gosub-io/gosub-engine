@@ -119,6 +119,8 @@ fn pad(request: &mut DnsRequest) {
 /// layer of its own, and the hosts file comes from the broker.
 pub(crate) struct Hickory {
     client: Mutex<Client>,
+    /// Which nameservers a proxy covered when the client was made.
+    covered: Mutex<Vec<bool>>,
     /// Makes a client for the same nameservers.
     renew: Box<dyn Fn() -> Client + Send + Sync>,
     hosts: Option<Arc<Hosts>>,
@@ -135,9 +137,7 @@ impl Hickory {
         let server = |addr: &SocketAddr, route: Option<&Route>| {
             let mut tcp = ConnectionConfig::tcp();
             tcp.port = addr.port();
-            // Also when the covering proxy cannot be used: the connection then fails with why.
-            let covered = route.is_some_and(|route| !matches!(route.covering(*addr), Ok(None)));
-            if covered {
+            if route.is_some_and(|route| covered(route, *addr)) {
                 return NameServerConfig::new(addr.ip(), true, vec![tcp]);
             }
             let mut udp = ConnectionConfig::udp();
@@ -160,6 +160,7 @@ impl Hickory {
             client(servers, timeout, retries, tls, Arc::new(|| {}), route.clone())
         });
         Ok(Hickory {
+            covered: Mutex::new(all_covered(covering.as_ref())),
             client: Mutex::new(renew()),
             renew,
             hosts: hosts(remote),
@@ -168,6 +169,17 @@ impl Hickory {
             finished: Arc::default(),
         })
     }
+}
+
+/// Also when the covering proxy cannot be used: the connection then fails with why.
+fn covered(route: &Route, addr: SocketAddr) -> bool {
+    !matches!(route.covering(addr), Ok(None))
+}
+
+fn all_covered(route: Option<&(Arc<Route>, Vec<SocketAddr>)>) -> Vec<bool> {
+    route.map_or_else(Vec::new, |(route, servers)| {
+        servers.iter().map(|addr| covered(route, *addr)).collect()
+    })
 }
 
 /// A client for `servers`, through the proxies of `route`; `retries` are the tries after the first.
@@ -209,6 +221,13 @@ pub(crate) fn hosts(remote: &Remote) -> Option<Arc<Hosts>> {
 
 impl Resolver for Hickory {
     fn resolve(&self, name: &Name, _purpose: Purpose) -> Resolving {
+        // An address is this machine's until the network changes: then the server is behind the
+        // proxy, or no longer, which takes another client.
+        let now = all_covered(self.route.as_ref());
+        let changed = std::mem::replace(&mut *self.covered.lock(), now.clone()) != now;
+        if changed {
+            self.flush();
+        }
         let client = self.client.lock().clone();
         let hosts = self.hosts.clone();
         let route = self.route.clone();

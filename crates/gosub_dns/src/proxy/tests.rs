@@ -319,6 +319,76 @@ fn the_addresses_of_this_machine_and_link() {
     }
 }
 
+/// An address of an interface that is not loopback, when there is one.
+fn interface_address() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect((AWAY_IP, 53)).ok()?;
+    Some(socket.local_addr().ok()?.ip()).filter(|ip| !on_this_link(*ip))
+}
+
+/// A nameserver on another address of this machine than loopback is asked directly too, and
+/// one on another machine is not. A DoH or DoT server goes through the proxy either way.
+#[test]
+fn a_nameserver_on_an_interface_of_this_machine_is_not_covered() {
+    let proxy = proxy("127.0.0.1", SocketAddr::from(([127, 0, 0, 1], 1)), Behaviour::Refuse);
+    let covers = |name: Option<&str>, ip| {
+        let route = Route::new(
+            covering(&proxy).unwrap(),
+            Fake::new(ANSWER),
+            name.map(String::from),
+            true,
+        );
+        route.covering(SocketAddr::new(ip, 53)).unwrap().is_some()
+    };
+    assert!(covers(None, AWAY_IP));
+    let Some(here) = interface_address() else {
+        eprintln!("skipped: this machine has only loopback");
+        return;
+    };
+    assert!(!covers(None, here), "{here}");
+    let IpAddr::V4(v4) = here else { return };
+    assert!(!covers(None, v4.to_ipv6_mapped().into()), "{here}");
+    assert!(covers(Some("dns.test"), here), "{here}");
+}
+
+/// Covers every server once told to.
+struct Moving(std::sync::atomic::AtomicBool, Arc<FakeProxy>);
+
+impl Proxies for Moving {
+    fn covering(&self, _: &DnsServer<'_>) -> Result<Option<Arc<dyn Proxy>>, String> {
+        let covered = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(covered.then(|| Arc::clone(&self.1) as Arc<dyn Proxy>))
+    }
+}
+
+/// A nameserver that was on this machine when the resolver was made, and is another machine
+/// since: the next lookup goes through the proxy.
+#[tokio::test]
+async fn a_nameserver_that_leaves_this_machine_is_asked_through_the_proxy() {
+    let (server, asked) = nameserver(false).await;
+    let proxy = proxy("127.0.0.1", server, Behaviour::Connect);
+    let moving = Arc::new(Moving(false.into(), proxy));
+    let route = Arc::new(Route::new(moving.clone(), Fake::new(ANSWER), None, false));
+    let remote = config(&[("dns.mode", "nameservers"), ("dns.remote.nameservers", AWAY)]).remote;
+    let nameservers = Hickory::new(&remote, Some(route)).unwrap();
+    moving.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    let answer = lookup(&nameservers, "a.test", Purpose::Page).await;
+    assert_eq!(answer.as_ref().map(ips), Ok(vec![ANSWER]));
+    assert_eq!(names(&asked), ["a.test"]);
+}
+
+/// A server that is no longer on this machine gets nothing over UDP, past the proxy.
+#[tokio::test]
+async fn no_udp_to_a_server_the_proxy_covers() {
+    let proxy = proxy("127.0.0.1", SocketAddr::from(([127, 0, 0, 1], 1)), Behaviour::Refuse);
+    let route = Route::new(covering(&proxy).unwrap(), Fake::new(ANSWER), None, false);
+    let runtime = Runtime::new(Some(Arc::new(route)));
+    let local = SocketAddr::from(([0, 0, 0, 0], 0));
+    assert!(runtime.bind_udp(local, SocketAddr::new(AWAY_IP, 53)).await.is_err());
+    let here = SocketAddr::from(([127, 0, 0, 1], 53));
+    assert!(runtime.bind_udp(local, here).await.is_ok());
+}
+
 /// A proxy given by name: the name is looked up at the same server, encrypted and not through
 /// the proxy, and pages then go through it.
 #[tokio::test]
