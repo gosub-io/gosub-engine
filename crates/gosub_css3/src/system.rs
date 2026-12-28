@@ -122,10 +122,14 @@ fn declaration_block_sheet(declarations: &str) -> Option<CssStylesheet> {
     let mut stream = ByteStream::from_str(&format!("*{{{declarations}}}"), Encoding::UTF8);
     let mut children = vec![];
     Css3::new(&mut stream, inline_parser_config(), CssOrigin::Author, "")
-        .parse_stylesheet_streaming(|node| children.push(node))
+        .parse_stylesheet_streaming(|node| {
+            // A stray `}` ends the block, and what follows it is not part of the attribute's
+            // declarations.
+            if children.is_empty() {
+                children.push(node);
+            }
+        })
         .ok()?;
-    // A stray `}` ends the block, and what follows it is not part of the attribute's declarations.
-    children.truncate(1);
     if let Some(CssNodeType::Rule { block: Some(block), .. }) = children.first_mut().map(|rule| &mut rule.node_type) {
         if let CssNodeType::Block { children } = &mut block.node_type {
             children.retain(|child| matches!(child.node_type, CssNodeType::Declaration { .. }));

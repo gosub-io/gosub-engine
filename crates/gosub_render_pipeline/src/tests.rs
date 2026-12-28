@@ -708,12 +708,17 @@ mod rendertree_from_engine {
           }
           #none, .list { .item { width: 80px } }
           .item.item.item { width: 90px }
+          #none::before, .plain { .x { width: 80px } }
+          .x.x.x { width: 90px }
+          @layer base { .layered { @layer { width: 20px } width: 10px } }
         </style></head><body>
           <div id="card" class="card"><p id="title" class="title">t</p><div><p id="deep" class="title">d</p></div></div>
           <div id="wide" class="card wide">w</div>
           <div class="dark"><div id="dark" class="card">k</div></div>
           <p id="outside" class="title">o</p>
           <div class="list"><p id="item" class="item">i</p></div>
+          <div class="plain"><p id="x" class="x">x</p></div>
+          <p id="layered" class="layered">l</p>
         </body></html>"#;
         let mut doc = html_compile::<Config>(html);
         doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
@@ -747,6 +752,8 @@ mod rendertree_from_engine {
         assert_eq!(size("dark").min_width, px(40.0), "& after an ancestor");
         assert_ne!(size("outside").width, px(200.0), "outside the parent");
         assert_eq!(size("item").width, px(80.0), "& is as specific as the parent's #none");
+        assert_eq!(size("x").width, px(90.0), "but not as a pseudo-element's");
+        assert_eq!(size("layered").width, px(10.0), "a nested anonymous layer comes first");
     }
 
     /// `:has()` looks forward from the element: into its subtree (descendant or child) or along
