@@ -101,6 +101,10 @@ impl Resolver for Fake {
         })
     }
 
+    fn blocks(&self, _name: &Name) -> bool {
+        false
+    }
+
     fn flush(&self) {
         self.flushed.fetch_add(1, Ordering::SeqCst);
     }

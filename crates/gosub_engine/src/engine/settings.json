@@ -36,7 +36,7 @@
       "type": "m",
       "label": "Local DNS entries",
       "default": "m:",
-      "description": "Names pointed at fixed addresses, one name=address per entry; repeat the name for more addresses (a.test=127.0.0.1, a.test=::1). name= blocks the name. *.example.test covers the names under example.test, not example.test itself. An entry replaces the resolver's answer. Entries for localhost or an IP address, with a port, or for 0.0.0.0 or :: are left out, as is everything past 100000 entries. A proxy that resolves names itself does not see this table."
+      "description": "Names pointed at fixed addresses, one name=address per entry; repeat the name for more addresses (a.test=127.0.0.1, a.test=::1). name= blocks the name. *.example.test covers the names under example.test, not example.test itself. An entry replaces the resolver's answer. Entries for localhost or an IP address, with a port, or for 0.0.0.0 or :: are left out, as is everything past 100000 entries. A proxy that resolves names itself does not get the addresses in this table, but names blocked here are not sent to it."
     },
     {
       "key": "mode",

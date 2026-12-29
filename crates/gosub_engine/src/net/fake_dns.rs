@@ -74,6 +74,10 @@ impl Resolver for FakeDns {
         Box::pin(async move { answer })
     }
 
+    fn blocks(&self, _name: &gosub_dns::Name) -> bool {
+        false
+    }
+
     fn flush(&self) {
         self.flushed.fetch_add(1, Ordering::SeqCst);
     }

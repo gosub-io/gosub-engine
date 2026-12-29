@@ -448,7 +448,7 @@ fn the_network_process_starts_without_a_dns_query() {
 }
 
 /// http and gopher go through the SOCKS proxy the environment names, which the network process
-/// cannot see itself, and the proxy gets the host's name to resolve.
+/// cannot see itself, and the proxy gets the host's name to resolve, unless the user blocked it.
 #[cfg(feature = "gopher")]
 #[test]
 fn the_network_process_goes_through_the_socks_proxy() {

@@ -162,8 +162,8 @@ impl Css3<'_> {
             }
         }
 
+        // The space after it is left for the caller: it is a descendant combinator.
         self.consume(TokenType::RBracket)?;
-        self.consume_whitespace_comments();
 
         Ok(Node::new(
             NodeType::AttributeSelector {
@@ -375,6 +375,8 @@ impl Css3<'_> {
                     break;
                 }
                 TokenType::Comma => {
+                    // Nor is the space on either side of a comma a descendant combinator.
+                    space = false;
                     skip_space = true;
 
                     Node::new(NodeType::Comma, t.location)

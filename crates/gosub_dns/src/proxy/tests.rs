@@ -575,6 +575,10 @@ impl Resolver for Until {
         Box::pin(async move { result })
     }
 
+    fn blocks(&self, _name: &Name) -> bool {
+        false
+    }
+
     fn flush(&self) {}
 }
 
@@ -722,6 +726,10 @@ impl Resolver for Waits {
         })
     }
 
+    fn blocks(&self, _name: &Name) -> bool {
+        false
+    }
+
     fn flush(&self) {}
 }
 
@@ -810,6 +818,10 @@ impl Resolver for Slow {
             tokio::time::sleep(after).await;
             Err(ResolveError::Timeout)
         })
+    }
+
+    fn blocks(&self, _name: &Name) -> bool {
+        false
     }
 
     fn flush(&self) {}

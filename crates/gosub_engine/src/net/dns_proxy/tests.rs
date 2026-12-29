@@ -83,14 +83,17 @@ fn no_proxy_names_the_server_by_address_or_name() {
 }
 
 /// A value that names no usable proxy gives the reason, never a direct connection, and without
-/// the password. One that does not apply changes nothing.
+/// the credentials. One that does not apply changes nothing.
 #[test]
 fn an_unusable_value_is_no_direct_connection() {
-    let bad = "socks://user:secret@a.test";
+    let bad = "socks://alice:secret@a.test";
     let proxies = dns(&[("ALL_PROXY", bad), ("HTTPS_PROXY", "http://s.test")]).unwrap();
     assert_eq!(covering(&*proxies, SERVER, Some("dns.test"), true), "s.test");
     let why = covering(&*proxies, SERVER, Some("dns.test"), false);
-    assert!(why.contains("ALL_PROXY") && !why.contains("secret"), "{why}");
+    assert!(
+        why.contains("ALL_PROXY") && !why.contains("secret") && !why.contains("alice"),
+        "{why}"
+    );
     let proxies = dns(&[("HTTPS_PROXY", "http://${PROXY_HOST}:1")]).unwrap();
     let why = covering(&*proxies, SERVER, Some("dns.test"), true);
     assert!(why.contains("HTTPS_PROXY"), "{why}");

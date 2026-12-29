@@ -28,7 +28,7 @@ struct Var {
     value: String,
 }
 
-/// Without the passwords in the values.
+/// Without the credentials in the values.
 impl std::fmt::Debug for ProxyVars {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let shown = |var: &Option<Var>| var.as_ref().map(|var| redacted(&var.value));
@@ -80,7 +80,7 @@ impl ProxyVars {
     }
 
     /// Why there is no http(s) through these variables: one of them names no usable proxy, and
-    /// what it would have carried must not go out directly. Without the value's password.
+    /// what it would have carried must not go out directly. Without the value's credentials.
     pub(crate) fn unusable(&self) -> Option<String> {
         [&self.http, &self.https, &self.all]
             .into_iter()
@@ -143,7 +143,7 @@ impl ProxyVars {
 
 impl Var {
     /// The SOCKS proxy the value names, `None` for an http(s) one, or why it names none that
-    /// can be used. Without the value's password.
+    /// can be used. Without the value's credentials.
     fn usable(&self) -> Result<Option<Proxy>, String> {
         Proxy::parse(&self.value)
             .and_then(|proxy| match skipped(&self.value) {
@@ -316,8 +316,8 @@ mod tests {
             ("socks://proxy.test", false),
             ("ftp://proxy.test", false),
             ("http://", false),
-            ("socks5://u:hunter2@bad host:9", false),
-            ("socks5://u:hunter2@proxy.test:99999", false),
+            ("socks5://alice:hunter2@bad host:9", false),
+            ("socks5://alice:hunter2@proxy.test:99999", false),
         ] {
             for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
                 let set = vars(&[(name, value)]);
@@ -330,7 +330,10 @@ mod tests {
                 let built = gosub_sonar::Fetcher::new(config, std::sync::Arc::new(gosub_sonar::NullContext));
                 assert_eq!(built.is_ok(), usable, "{value}");
                 if let Some(why) = why {
-                    assert!(why.starts_with(name) && !why.contains("hunter2"), "{why}");
+                    assert!(
+                        why.starts_with(name) && !why.contains("hunter2") && !why.contains("alice"),
+                        "{why}"
+                    );
                     assert!(!why.contains("socks5h"), "{why}");
                 }
             }
@@ -345,14 +348,14 @@ mod tests {
         let host = "socks5h://u:@proxy.test";
         let long_with_port = format!("socks5h://u:{}@proxy.test", "x".repeat(65_534 - host.len()));
         for value in [
-            "socks5://u:hunter2@b\u{fc}cher.test:9",
-            "socks5h://u:hunter2@b%C3%BCcher.test:9",
-            "socks4://u:hunter2@a%2etest",
-            "socks5://u:hunter2@a\"b.test:9",
-            "http://u:hunter2@${PROXY_HOST}:3128",
+            "socks5://alice:hunter2@b\u{fc}cher.test:9",
+            "socks5h://alice:hunter2@b%C3%BCcher.test:9",
+            "socks4://alice:hunter2@a%2etest",
+            "socks5://alice:hunter2@a\"b.test:9",
+            "http://alice:hunter2@${PROXY_HOST}:3128",
             "\"proxy\"",
-            "so\tcks5://u:hunter2@127.0.0.1:9",
-            "\u{1}socks5://u:hunter2@proxy.test:9",
+            "so\tcks5://alice:hunter2@127.0.0.1:9",
+            "\u{1}socks5://alice:hunter2@proxy.test:9",
             &long,
             &long_with_port,
         ] {
@@ -360,7 +363,7 @@ mod tests {
                 let why = vars(&[(name, value)]).unusable();
                 assert!(
                     why.as_ref()
-                        .is_some_and(|why| why.starts_with(name) && !why.contains("hunter2")),
+                        .is_some_and(|why| why.starts_with(name) && !why.contains("hunter2") && !why.contains("alice")),
                     "{value}: {why:?}"
                 );
             }
@@ -393,22 +396,22 @@ mod tests {
 
     /// The network process's settings can end up in a log.
     #[test]
-    fn debug_hides_the_passwords() {
+    fn debug_hides_the_credentials() {
         let set = vars(&[
-            ("HTTP_PROXY", "user:hunter2@h.test"),
-            ("HTTPS_PROXY", "http://user:hunter2@s.test"),
-            ("ALL_PROXY", "socks5://user:hunter2@a.test"),
+            ("HTTP_PROXY", "alice:hunter2@h.test"),
+            ("HTTPS_PROXY", "http://alice:hunter2@s.test"),
+            ("ALL_PROXY", "socks5://alice:hunter2@a.test"),
         ]);
         let shown = format!("{set:?}");
-        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(!shown.contains("hunter2") && !shown.contains("alice"), "{shown}");
         for value in [
-            "socks5://user:hun/ter2@a.test",
-            "http://user:hun#ter2@a.test",
-            "user:hun?ter2@a.test",
-            "user:hunter2@a.test/?next=http://b.test",
+            "socks5://alice:hun/ter2@a.test",
+            "http://alice:hun#ter2@a.test",
+            "alice:hun?ter2@a.test",
+            "alice:hunter2@a.test/?next=http://b.test",
         ] {
             let shown = format!("{:?}", vars(&[("ALL_PROXY", value)]));
-            assert!(!shown.contains("ter2"), "{shown}");
+            assert!(!shown.contains("ter2") && !shown.contains("alice"), "{shown}");
         }
         assert!(shown.contains("a.test"), "{shown}");
     }

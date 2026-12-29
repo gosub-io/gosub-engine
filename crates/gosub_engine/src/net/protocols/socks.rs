@@ -142,7 +142,7 @@ pub struct Proxies {
 #[derive(Debug, Clone)]
 enum All {
     Socks(Proxy),
-    /// No usable proxy: why, with the value, its password left out.
+    /// No usable proxy: why, with the value, its credentials left out.
     Unusable(String),
 }
 
@@ -229,8 +229,9 @@ impl NoProxy {
     }
 }
 
-/// `value` with the password of its userinfo, if any, written `...`. The userinfo ends at the
-/// last `@`: a password with a `/` in it makes the value no URL, but is still a password.
+/// `value` with its userinfo, if any, written `...`: the user name alone can be a token. The
+/// userinfo ends at the last `@`: a password with a `/` in it makes the value no URL, but is
+/// still a password.
 pub(crate) fn redacted(value: &str) -> String {
     let is_scheme = |s: &str| {
         s.bytes()
@@ -240,11 +241,8 @@ pub(crate) fn redacted(value: &str) -> String {
         Some((scheme, _)) if is_scheme(scheme) => scheme.len() + 3,
         _ => 0,
     };
-    let Some(at) = value[start..].rfind('@') else {
-        return value.to_string();
-    };
-    match value[start..start + at].split_once(':') {
-        Some((user, _)) => format!("{}{user}:...{}", &value[..start], &value[start + at..]),
+    match value[start..].rfind('@') {
+        Some(at) => format!("{}...{}", &value[..start], &value[start + at..]),
         None => value.to_string(),
     }
 }
@@ -772,16 +770,18 @@ mod tests {
     }
 
     #[test]
-    fn an_unusable_proxy_s_password_is_left_out_of_the_error() {
+    fn an_unusable_proxy_s_credentials_are_left_out_of_the_error() {
         let err = env(&[("ALL_PROXY", "socks5h://alice:hunter2@proxy:99999/x")])
             .for_target("a.test", 70)
             .unwrap_err();
-        assert!(!err.contains("hunter2"), "{err}");
-        assert!(err.contains("socks5h://alice:...@proxy:99999/x"), "{err}");
-        assert_eq!(redacted("ftp://bob@proxy"), "ftp://bob@proxy");
-        assert_eq!(redacted("u:p@proxy:x"), "u:...@proxy:x");
-        assert_eq!(redacted("socks5h://u:p/a@proxy"), "socks5h://u:...@proxy");
-        assert_eq!(redacted("u:p@proxy:1/?to=http://x"), "u:...@proxy:1/?to=http://x");
+        assert!(!err.contains("hunter2") && !err.contains("alice"), "{err}");
+        assert!(err.contains("socks5h://...@proxy:99999/x"), "{err}");
+        assert_eq!(redacted("ftp://token@proxy"), "ftp://...@proxy");
+        assert_eq!(redacted("token@proxy:x"), "...@proxy:x");
+        assert_eq!(redacted("u:p@proxy:x"), "...@proxy:x");
+        assert_eq!(redacted("socks5h://u:p/a@proxy"), "socks5h://...@proxy");
+        assert_eq!(redacted("u:p@proxy:1/?to=http://x"), "...@proxy:1/?to=http://x");
+        assert_eq!(redacted("http://proxy:1"), "http://proxy:1");
     }
 
     #[test]

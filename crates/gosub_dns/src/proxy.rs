@@ -327,6 +327,10 @@ impl Resolver for ByPurpose {
         }
     }
 
+    fn blocks(&self, name: &Name) -> bool {
+        self.through.blocks(name)
+    }
+
     fn flush(&self) {
         // Passed on to the upstream of `direct`.
         self.route.flush();
