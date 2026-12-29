@@ -10,6 +10,7 @@ use futures_util::future::BoxFuture;
 use hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd;
 use hickory_resolver::net::runtime::{RuntimeProvider, TokioHandle, TokioRuntimeProvider, TokioTime};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::pin::Pin;
@@ -24,6 +25,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the last addresses of a proxy are used after a lookup of its name got no answer,
 /// before the next one.
 const LOOKUP_AGAIN: Duration = Duration::from_secs(30);
+
+/// How long an answer for a proxy's name is used without a lookup: for the connection right after
+/// the lookup, not on the time the DNS server has to answer. `Route::own` keeps it for longer.
+const JUST_LOOKED_UP: Duration = Duration::from_secs(5);
 
 /// A DNS server that is about to be connected to.
 #[derive(Debug, Clone, Copy)]
@@ -77,9 +82,8 @@ pub(crate) struct Route {
     /// The DoH or DoT server's name.
     pub(crate) name: Option<String>,
     pub(crate) https: bool,
-    /// The proxy whose name was looked up before the last query, and its addresses: the
-    /// connection does not ask again, on the time the DNS server has to answer.
-    found: Mutex<Option<Found>>,
+    /// The addresses last found for each proxy, by its host.
+    found: Mutex<HashMap<String, Found>>,
     /// Counted under the lock of `found`: a lookup from before a flush leaves nothing there.
     flushes: AtomicUsize,
     /// [`LOOKUP_AGAIN`].
@@ -87,10 +91,11 @@ pub(crate) struct Route {
 }
 
 struct Found {
-    host: String,
     addrs: Vec<SocketAddr>,
-    /// Not looked up again before this: the last lookup got no answer.
-    again: Option<Instant>,
+    /// When the last lookup ended.
+    at: Instant,
+    /// The last lookup got no answer; the addresses are from before it.
+    unanswered: bool,
 }
 
 impl Route {
@@ -140,24 +145,12 @@ impl Route {
         }
         let mut failed = None;
         for host in hosts {
-            let waits = |found: &Found| found.host == host && found.again.is_some_and(|again| Instant::now() < again);
-            if self.found.lock().as_ref().is_some_and(waits) {
+            let waits = |found: &Found| found.unanswered && found.at.elapsed() < self.lookup_again;
+            if self.found.lock().get(&host).is_some_and(waits) {
                 return Ok(());
             }
-            let flushes = self.flushes.load(Ordering::SeqCst);
-            match lookup(&*self.own, &host, Purpose::Proxy).await {
-                Ok(answer) => {
-                    let mut found = self.found.lock();
-                    if self.flushes.load(Ordering::SeqCst) == flushes {
-                        *found = Some(Found {
-                            host,
-                            addrs: answer.addrs,
-                            again: None,
-                        });
-                    }
-                    return Ok(());
-                }
-                Err(e) if self.keeps(&host, &e, flushes) => return Ok(()),
+            match self.look_up(&host, None).await {
+                Ok(_) => return Ok(()),
                 // The user is asked about the proxy's name; the page waits for that answer.
                 Err(ResolveError::FallbackPending) => failed = Some(ResolveError::FallbackPending),
                 Err(e) => {
@@ -170,55 +163,85 @@ impl Route {
         failed.map_or(Ok(()), Err)
     }
 
+    /// Where the proxy `host` is; where it was, when the lookup gets no answer, or none within
+    /// `limit`.
+    async fn look_up(&self, host: &str, limit: Option<Duration>) -> Result<Vec<SocketAddr>, ResolveError> {
+        let flushes = self.flushes.load(Ordering::SeqCst);
+        let asked = lookup(&*self.own, host, Purpose::Proxy);
+        let result = match limit {
+            Some(limit) => tokio::time::timeout(limit, asked)
+                .await
+                .unwrap_or(Err(ResolveError::Timeout)),
+            None => asked.await,
+        };
+        match result {
+            Ok(answer) => {
+                let mut found = self.found.lock();
+                if self.flushes.load(Ordering::SeqCst) == flushes {
+                    let now = Found {
+                        addrs: answer.addrs.clone(),
+                        at: Instant::now(),
+                        unanswered: false,
+                    };
+                    found.insert(host.to_string(), now);
+                }
+                Ok(answer.addrs)
+            }
+            Err(e) => self.last(host, &e, flushes).ok_or(e),
+        }
+    }
+
     /// Forgets the proxies' addresses, and what [`Route::own`] keeps.
     pub(crate) fn flush(&self) {
         // First: a lookup counted as one after this flush must not get an answer from before it.
         self.own.flush();
         let mut found = self.found.lock();
         self.flushes.fetch_add(1, Ordering::SeqCst);
-        *found = None;
+        found.clear();
     }
 
-    /// Whether the last addresses of `host` are used on after its lookup failed with `error`.
+    /// The last addresses of `host`, when they are used on after its lookup failed with `error`.
     /// Not when the answer was that there are none: then they are forgotten. With a flush since
     /// the lookup began (`flushes` was the count), its failure says nothing about addresses
     /// found after that.
-    fn keeps(&self, host: &str, error: &ResolveError, flushes: usize) -> bool {
+    fn last(&self, host: &str, error: &ResolveError, flushes: usize) -> Option<Vec<SocketAddr>> {
         let mut found = self.found.lock();
+        let last = found.get_mut(host)?;
         if self.flushes.load(Ordering::SeqCst) != flushes {
-            return found.as_ref().is_some_and(|found| found.host == host);
+            return Some(last.addrs.clone());
         }
-        let Some(last) = found.as_mut().filter(|found| found.host == host) else {
-            return false;
-        };
         let unanswered = matches!(
             error,
             ResolveError::Timeout | ResolveError::Upstream(_) | ResolveError::FallbackPending
         );
-        if unanswered {
-            last.again = Some(Instant::now() + self.lookup_again);
-        } else {
-            *found = None;
+        if !unanswered {
+            found.remove(host);
+            return None;
         }
-        unanswered
+        last.at = Instant::now();
+        last.unanswered = true;
+        Some(last.addrs.clone())
     }
 
-    async fn tunnel(&self, proxy: &dyn Proxy, server: SocketAddr) -> Result<Tunnel, Error> {
+    /// A connection to `server` through `proxy`; the caller gives up after `limit`.
+    async fn tunnel(&self, proxy: &dyn Proxy, server: SocketAddr, limit: Duration) -> Result<Tunnel, Error> {
         let host = proxy.host();
-        let found = self
-            .found
-            .lock()
-            .as_ref()
-            .and_then(|found| (found.host == host).then(|| found.addrs.clone()));
+        let found = self.found.lock().get(host).map(|found| {
+            let good_for = if found.unanswered {
+                self.lookup_again
+            } else {
+                JUST_LOOKED_UP
+            };
+            (found.addrs.clone(), found.at.elapsed() < good_for)
+        });
+        // With a server that is asked directly in the list, no lookup went before the query.
         let addrs = match found {
-            Some(addrs) => addrs,
-            None => {
-                lookup(&*self.own, host, Purpose::Proxy)
-                    .await
-                    .map_err(|e| Error::other(format!("the proxy {host} did not resolve: {e}")))?
-                    .addrs
-            }
-        };
+            Some((addrs, true)) => Ok(addrs),
+            // The rest of the time is for the connection, to the last addresses if need be.
+            Some((_, false)) => self.look_up(host, Some(limit / 2)).await,
+            None => self.look_up(host, None).await,
+        }
+        .map_err(|e| Error::other(format!("the proxy {host} did not resolve: {e}")))?;
         proxy.tunnel(addrs, server).await.map_err(|e| match e {
             TunnelError::Connection(e) => Error::new(e.kind(), format!("the proxy {host}: {e}")),
             TunnelError::Refused(why) => Error::other(why),
@@ -296,7 +319,8 @@ impl RuntimeProvider for Runtime {
                 let stream = this.tokio.connect_tcp(server, bind, wait_for).await?;
                 return Ok(AsyncIoTokioAsStd(Box::new(stream.0) as Tunnel));
             };
-            tokio::time::timeout(wait_for.unwrap_or(CONNECT_TIMEOUT), route.tunnel(&*proxy, server))
+            let limit = wait_for.unwrap_or(CONNECT_TIMEOUT);
+            tokio::time::timeout(limit, route.tunnel(&*proxy, server, limit))
                 .await
                 .map_err(|_| Error::from(ErrorKind::TimedOut))?
                 .map(AsyncIoTokioAsStd)

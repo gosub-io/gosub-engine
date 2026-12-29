@@ -712,7 +712,116 @@ async fn a_proxy_that_is_used_on_is_looked_up_again_later() {
         *own.error.lock() = error.clone();
         assert_eq!(route.proxies_resolve(&[away]).await, Ok(()));
         assert_eq!(*own.asked.lock(), lookups);
-        assert_eq!(route.found.lock().as_ref().unwrap().again.is_some(), error.is_some());
+        assert_eq!(route.found.lock()["proxy.test"].unanswered, error.is_some());
+    }
+}
+
+/// The answers of `route` were a while ago.
+fn age(route: &Route) {
+    for found in route.found.lock().values_mut() {
+        found.at -= JUST_LOOKED_UP;
+    }
+}
+
+/// With a nameserver that is asked directly in the list, the proxy's name is looked up for the
+/// connection. Those addresses are used on too when a later lookup gets no answer.
+#[tokio::test]
+async fn a_connection_keeps_the_proxys_addresses_too() {
+    let (server, _) = nameserver(false).await;
+    let away = SocketAddr::new(AWAY_IP, 53);
+    let here = SocketAddr::from(([127, 0, 0, 1], 53));
+    for (error, kept) in [
+        (ResolveError::Timeout, true),
+        (ResolveError::FallbackPending, true),
+        (ResolveError::NotFound, false),
+    ] {
+        let proxy = proxy("proxy.test", server, Behaviour::Connect);
+        let own = Arc::new(Until::default());
+        let route = Route::new(covering(&proxy).unwrap(), own.clone(), None, false);
+        assert_eq!(route.proxies_resolve(&[away, here]).await, Ok(()));
+        let connects = async || route.tunnel(&*proxy, away, CONNECT_TIMEOUT).await.is_ok();
+        // Looked up again after a while, and not before.
+        for lookups in [1, 1, 2] {
+            if lookups == 2 {
+                age(&route);
+            }
+            assert!(connects().await);
+            assert_eq!(*own.asked.lock(), lookups);
+        }
+
+        age(&route);
+        *own.error.lock() = Some(error.clone());
+        for _ in 0..2 {
+            assert_eq!(connects().await, kept, "{error:?}");
+        }
+        assert_eq!(*own.asked.lock(), if kept { 3 } else { 4 }, "{error:?}");
+        assert!(proxy.asked.lock().iter().all(|(at, _)| *at == [ANSWER]));
+    }
+}
+
+/// Answers once. After that it says nothing for longer than a query may take.
+#[derive(Default)]
+struct ThenSlow(Mutex<usize>);
+
+impl Resolver for ThenSlow {
+    fn resolve(&self, name: &Name, purpose: Purpose) -> Resolving {
+        let mut asked = self.0.lock();
+        *asked += 1;
+        if *asked > 1 {
+            return Slow(Duration::from_millis(1500)).resolve(name, purpose);
+        }
+        Box::pin(async { Ok(crate::fixed(vec![ANSWER], crate::Source::System)) })
+    }
+
+    fn blocks(&self, _name: &Name) -> bool {
+        false
+    }
+
+    fn flush(&self) {}
+}
+
+/// The same for a lookup that takes longer than the connection may: the query still goes through
+/// the proxy, in time, and the next one does not wait for a lookup.
+#[tokio::test]
+async fn a_connection_does_not_wait_out_a_slow_lookup_of_the_proxys_name() {
+    // One answer for each connection, so every query makes a new one.
+    let (server, asked) = nameserver(true).await;
+    let proxy = proxy("proxy.test", server, Behaviour::Connect);
+    let own = Arc::new(ThenSlow::default());
+    let route = Arc::new(Route::new(covering(&proxy).unwrap(), own.clone(), None, false));
+    // Nothing answers at the one that is asked directly.
+    let (_closed, port) = closed_port().unwrap();
+    let nameservers: &'static str = Box::leak(format!("{AWAY},127.0.0.1:{port}").into_boxed_str());
+    let remote = config(&[
+        ("dns.mode", "nameservers"),
+        ("dns.remote.nameservers", nameservers),
+        ("dns.remote.timeout", "1"),
+        ("dns.remote.retries", "0"),
+    ])
+    .remote;
+    let nameservers = Hickory::new(&remote, Some(Arc::clone(&route))).unwrap();
+    assert!(lookup(&nameservers, "a.test", Purpose::Page).await.is_ok());
+    age(&route);
+    for name in ["b.test", "c.test"] {
+        let answer = lookup(&nameservers, name, Purpose::Page).await;
+        assert_eq!(answer.as_ref().map(ips), Ok(vec![ANSWER]), "{name}");
+    }
+    assert_eq!(names(&asked), ["a.test", "b.test", "c.test"]);
+    // One for the A and one for the AAAA query of b.test at most.
+    assert!(*own.0.lock() <= 3, "{}", own.0.lock());
+}
+
+/// Each proxy keeps its own addresses.
+#[tokio::test]
+async fn two_proxies_keep_their_addresses_apart() {
+    let own = Arc::new(Until::default());
+    let route = Route::new(Arc::new(Each), own.clone(), None, false);
+    let servers = [1, 2].map(|port| SocketAddr::new(AWAY_IP, port));
+    for error in [None, Some(ResolveError::Timeout)] {
+        *own.error.lock() = error.clone();
+        for server in servers {
+            assert_eq!(route.proxies_resolve(&[server]).await, Ok(()), "{server}, {error:?}");
+        }
     }
 }
 
@@ -728,7 +837,7 @@ async fn a_flush_forgets_the_proxys_addresses() {
     let own = Fake::waiting(ANSWER, go.clone());
     let route = Arc::new(Route::new(covering(&proxy).unwrap(), own.clone(), None, false));
     let away = SocketAddr::new(AWAY_IP, 53);
-    let found = || route.found.lock().as_ref().map(|found| found.addrs.clone());
+    let found = || route.found.lock().get("proxy.test").map(|found| found.addrs.clone());
 
     for flushed in [false, true] {
         let running = tokio::spawn({
@@ -793,7 +902,10 @@ async fn a_failure_from_before_a_flush_does_not_count() {
         fail.send(error.clone()).unwrap();
         assert_eq!(running.await.unwrap(), Ok(()), "{error:?}");
         let found = route.found.lock();
-        assert!(found.as_ref().is_some_and(|found| found.again.is_none()), "{error:?}");
+        assert!(
+            found.get("proxy.test").is_some_and(|found| !found.unanswered),
+            "{error:?}"
+        );
     }
 }
 
