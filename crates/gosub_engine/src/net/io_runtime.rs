@@ -3,15 +3,14 @@ use crate::engine::events::IoCommand;
 use crate::engine::types::IoChannel;
 use crate::engine::EngineContext;
 use crate::net::dns_chains::DnsChains;
-#[cfg(feature = "process-isolation")]
-use crate::net::dns_config::for_net_process;
 use crate::net::dns_config::{asker, engine_dns_config, DnsReload, OneQueued};
 use crate::net::fetcher::{fetcher_config_from, reach_config, EngineNetContext, Fetcher};
 #[cfg(feature = "process-isolation")]
 use crate::net::protocols::identities::ClientIdentity;
 use crate::net::protocols::known_hosts::RequestPins;
+use crate::net::proxy_vars::ProxyVars;
 use crate::net::req_ref_tracker::{RequestRefTracker, RequestReference, REF_REGISTRY};
-use crate::net::ssrf::AddressSpace;
+use crate::net::ssrf::{AddressSpace, ProxyNames};
 use crate::net::tab_identity::{TabIdentity, TabIdentityRegistry};
 use crate::net::types::{FetchHandle, FetchRequest, FetchResult, NetError};
 use crate::tab::TabId;
@@ -245,6 +244,9 @@ impl IoRouter {
         dns_config: gosub_dns::DnsConfig,
         system_files: gosub_dns::SystemFiles,
     ) -> Self {
+        let prompt = Arc::clone(&engine_ctx.dns_fallback);
+        let note: crate::net::dns_chains::NotePending = Arc::new(move |host: &str| prompt.note_pending(host));
+        let dns = DnsChains::new(dns, note);
         let local_ctx = EngineNetContext {
             resource_tx: engine_ctx.resource_tx.clone(),
             event_tx: engine_ctx.event_tx.clone(),
@@ -252,16 +254,16 @@ impl IoRouter {
             request_ref_tracker: Arc::new(RequestRefTracker::new()),
             tab_identities: Arc::clone(&engine_ctx.tab_identities),
             reach: AddressSpace::Loopback,
+            proxies: ProxyNames::default(),
+            dns: dns.get(DnsCache::Off),
         };
         #[cfg(feature = "process-isolation")]
         let net_process = start_net_process(&engine_ctx, &dns_config);
-        let prompt = Arc::clone(&engine_ctx.dns_fallback);
-        let note: crate::net::dns_chains::NotePending = Arc::new(move |host: &str| prompt.note_pending(host));
 
         Self {
             zones: DashMap::new(),
             engine_ctx,
-            dns: DnsChains::new(dns, note),
+            dns,
             zone_dns: DashMap::new(),
             closed_zones: DashSet::new(),
             dns_config: parking_lot::Mutex::new(dns_config),
@@ -357,7 +359,7 @@ impl IoRouter {
         }
         #[cfg(feature = "process-isolation")]
         if let Some(net) = self.net_process.clone() {
-            let config = for_net_process(&config);
+            let config = config.clone();
             // Awaited: a request sent after this goes out after the new configuration.
             let _ = tokio::task::spawn_blocking(move || net.set_dns(config)).await;
         }
@@ -387,6 +389,11 @@ impl IoRouter {
 
         let zone_shutdown = CancellationToken::new();
 
+        // The unit tests use no proxy: see `FetcherSettings::fetcher_config`.
+        if let Some(why) = ProxyVars::from_env().unusable().filter(|_| cfg!(not(test))) {
+            return Err(EngineError::NetworkError(why));
+        }
+
         // Read the settings store now rather than at engine start, so `net.*` overrides made
         // after `start()` apply to every zone that fetches from then on.
         let cfg = fetcher_config_from(&self.engine_ctx.config_store);
@@ -399,6 +406,8 @@ impl IoRouter {
                 request_ref_tracker: Arc::new(RequestRefTracker::new()),
                 tab_identities: Arc::clone(&self.engine_ctx.tab_identities),
                 reach,
+                proxies: ProxyNames::of(&cfg.proxy),
+                dns: Arc::clone(&dns),
             });
             Fetcher::new(reach_config(&cfg, reach, &dns), context)
                 .map(Arc::new)
@@ -531,7 +540,7 @@ fn start_net_process(
     // Read once, here: the process and its fetchers serve every zone, and a respawn reuses
     // them. In-process, each zone reads the store when it first fetches. The DNS configuration
     // is the router's, and goes to the process again when it changes (`reconfigure_dns`).
-    let settings = crate::net::FetcherSettings::with_dns(&engine_ctx.config_store, for_net_process(dns));
+    let settings = crate::net::FetcherSettings::with_dns(&engine_ctx.config_store, dns.clone());
     let dns_fallback = Some((Arc::clone(&engine_ctx.dns_fallback), engine_ctx.event_tx.clone()));
     match crate::net::process::client::NetProcess::spawn_asking(vault_line, settings, dns_fallback) {
         Ok(net) => {
@@ -1216,13 +1225,16 @@ fn spawn_io_thread_with(
                             };
                             let net = router.net_process();
                             // All of the zone's fetchers: which one serves the request
-                            // is decided in the task, after the address-space lookup.
-                            let fetchers = match &net {
-                                Some(_) => None,
-                                None => match router.get_or_spawn_zone_fetchers(zone_id) {
+                            // is decided in the task, after the address-space lookup. The
+                            // engine's own protocols use none, and load without them.
+                            let fetchers = match (&net, &protocol) {
+                                (Some(_), _) | (None, Some(_)) => None,
+                                (None, None) => match router.get_or_spawn_zone_fetchers(zone_id) {
                                     Ok(fetchers) => Some(fetchers),
                                     Err(e) => {
                                         log::error!("Failed to create fetcher for zone {zone_id}: {e}");
+                                        let why = gosub_sonar::net::types::NetError::Other(Arc::new(e.into()));
+                                        let _ = reply_tx.send(FetchResult::Error(why));
                                         continue;
                                     }
                                 },
@@ -1369,8 +1381,8 @@ fn spawn_io_thread_with(
                                         reply_tx,
                                         observer,
                                     ),
-                                    (None, Some(fetchers)) => match protocol {
-                                        Some((protocol, observer)) => {
+                                    (None, fetchers) => match (protocol, fetchers) {
+                                        (Some((protocol, observer)), _) => {
                                             let request = crate::net::protocols::ProtocolRequest {
                                                 url: &req.url,
                                                 policy: &crate::net::ssrf::ReachPolicy::new(Arc::clone(&dns), reach),
@@ -1393,12 +1405,12 @@ fn spawn_io_thread_with(
                                                 let _ = reply_tx.send(served.result);
                                             }
                                         }
-                                        None => {
+                                        (None, Some(fetchers)) => {
                                             let fetcher = fetchers.for_reach(reach);
                                             fetcher.submit(req, handle.cancel.clone(), reply_tx).await;
                                         }
+                                        (None, None) => {}
                                     },
-                                    (None, None) => {}
                                 }
                             });
                         }

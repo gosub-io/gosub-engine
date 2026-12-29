@@ -217,6 +217,10 @@ impl Resolver for Hickory {
         })
     }
 
+    fn blocks(&self, _name: &Name) -> bool {
+        false
+    }
+
     /// Keeps no answers, but hickory joins queries for one name: a new client, so a lookup
     /// after a flush does not get the answer to a query from before it.
     fn flush(&self) {

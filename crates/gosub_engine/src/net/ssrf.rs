@@ -26,13 +26,18 @@
 //! through [`ReachPolicy`], which classifies every answer and refuses the
 //! name if any is beyond its reach, and gosub-sonar looks names up per connection and
 //! per redirect hop through that resolver alone. There is no second lookup to
-//! poison. [`literal_verdict`] also classifies IP literals per hop through the
+//! poison. [`url_verdict`] also classifies IP literals per hop through the
 //! fetcher's URL policy.
+//!
+//! The one name not judged is the http(s) proxy's own, which gosub-sonar looks up through
+//! the same resolver: the proxy is the user's, and typically on this machine or the local
+//! network. So a page may not ask for that name itself ([`ProxyNames`]).
 //!
 //! `ReachPolicy` is the only way to the engine's resolver (`gosub_dns`): it holds
 //! the resolver and looks nothing up itself, so every answer passes it, whichever
 //! layer of the resolver gave it. The resolver does not implement gosub-sonar's
-//! `DnsResolver`, so it cannot be handed to a fetcher without the policy.
+//! `DnsResolver`, so it cannot be handed to a fetcher without the policy. The fetchers' contexts
+//! hold it as well, to ask [`gosub_dns::blocks`], which looks nothing up.
 //!
 //! The other half is which space a document is in, and there the same rule
 //! holds: a document is judged by the address its response actually came from
@@ -160,6 +165,95 @@ pub fn literal_verdict(url: &Url, reach: AddressSpace) -> Option<String> {
     beyond(ip, reach).map(|category| format!("host {host} is {category} (private network policy)"))
 }
 
+/// [`literal_verdict`], and [`name_verdict`] for a name: with a proxy in between, no resolver
+/// of ours judges it. For the same reason a name the user blocked is refused here, whatever the
+/// reach. Beyond that `Loopback` refuses nothing.
+pub(crate) fn url_verdict(
+    url: &Url,
+    reach: AddressSpace,
+    proxies: &ProxyNames,
+    dns: &dyn gosub_dns::Resolver,
+) -> Option<String> {
+    if let Some(host) = url.host_str().filter(|host| gosub_dns::blocks(dns, host)) {
+        return Some(format!("host {host} is blocked in dns.local.table"));
+    }
+    if reach == AddressSpace::Loopback {
+        return None;
+    }
+    literal_verdict(url, reach).or_else(|| {
+        let host = url.host_str()?;
+        let why = name_verdict(host, reach, |name| proxies.0.contains(name))?;
+        Some(format!("host {host} is {why} (private network policy)"))
+    })
+}
+
+/// Why a name may not be asked for by a document in `reach`, as far as the name itself tells:
+/// a proxy would take `localhost` and its own name (`is_proxy`) for the machine it is on. Nor may
+/// a host that is no valid name, which compares unequal to both and does not resolve here either.
+/// `None` for an address.
+pub(crate) fn name_verdict(
+    host: &str,
+    reach: AddressSpace,
+    is_proxy: impl Fn(&gosub_dns::Name) -> bool,
+) -> Option<&'static str> {
+    if reach.may_reach(AddressSpace::Loopback) || parse_ip_literal(host).is_some() {
+        return None;
+    }
+    match gosub_dns::Host::parse(host) {
+        Ok(gosub_dns::Host::Name(name)) if name.is_localhost() => Some("loopback"),
+        Ok(gosub_dns::Host::Name(name)) if is_proxy(&name) => Some("the proxy's own name"),
+        Ok(_) => None,
+        Err(_) => Some("not a valid name"),
+    }
+}
+
+/// The names of the http(s) proxies in use. A proxy given as an address is not looked up
+/// (`ProxyVars::for_http` writes it out).
+///
+/// gosub-sonar does not say whether a lookup is the proxy's or a page's, so
+/// [`ReachPolicy::resolve`] goes by the name, and [`url_verdict`] refuses a page that name:
+/// the page could otherwise reach the proxy's machine where the proxy is not used for it.
+#[derive(Debug, Clone, Default)]
+pub struct ProxyNames(Arc<[gosub_dns::Name]>);
+
+impl ProxyNames {
+    pub fn of(config: &gosub_sonar::ProxyConfig) -> Self {
+        let gosub_sonar::ProxyConfig::Rules(rules) = config else {
+            return Self::default();
+        };
+        rules
+            .iter()
+            .filter_map(|rule| name(Url::parse(&rule.url).ok()?.host_str()?))
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    /// Whether gosub-sonar asks for `host` to reach a proxy. For `localhost` and the names under
+    /// it, it asks for the two loopback addresses.
+    fn looked_up_as(&self, host: &str) -> bool {
+        name(host).is_some_and(|name| self.0.contains(&name))
+            || (matches!(host, "127.0.0.1" | "::1") && self.on_localhost())
+    }
+
+    fn on_localhost(&self) -> bool {
+        self.0.iter().any(gosub_dns::Name::is_localhost)
+    }
+}
+
+impl From<Vec<gosub_dns::Name>> for ProxyNames {
+    fn from(names: Vec<gosub_dns::Name>) -> Self {
+        ProxyNames(names.into())
+    }
+}
+
+/// `host` as a name, `None` for an address.
+fn name(host: &str) -> Option<gosub_dns::Name> {
+    match gosub_dns::Host::parse(host) {
+        Ok(gosub_dns::Host::Name(name)) => Some(name),
+        _ => None,
+    }
+}
+
 /// The category of `ip` when a document in `reach` may not reach it.
 fn beyond(ip: IpAddr, reach: AddressSpace) -> Option<&'static str> {
     classify_ip(ip)
@@ -182,6 +276,8 @@ fn beyond(ip: IpAddr, reach: AddressSpace) -> Option<&'static str> {
 pub struct ReachPolicy {
     inner: Arc<dyn gosub_dns::Resolver>,
     reach: AddressSpace,
+    /// The proxies gosub-sonar looks up through this policy.
+    proxies: ProxyNames,
 }
 
 impl std::fmt::Debug for ReachPolicy {
@@ -203,12 +299,26 @@ pub enum Refused {
 
 impl ReachPolicy {
     pub fn new(inner: Arc<dyn gosub_dns::Resolver>, reach: AddressSpace) -> Self {
-        Self { inner, reach }
+        Self {
+            inner,
+            reach,
+            proxies: ProxyNames::default(),
+        }
+    }
+
+    /// The policy for a fetcher that goes through `proxies`, whose own names it does not judge.
+    pub fn with_proxies(self, proxies: ProxyNames) -> Self {
+        Self { proxies, ..self }
     }
 
     /// The most private address space this policy lets a connection reach.
     pub fn reach(&self) -> AddressSpace {
         self.reach
+    }
+
+    /// Whether the user blocked `host`: told without a lookup.
+    pub fn blocks(&self, host: &str) -> bool {
+        gosub_dns::blocks(&*self.inner, host)
     }
 
     /// What `host` resolves to, when every address is within the reach.
@@ -241,6 +351,12 @@ impl DnsResolver for ReachPolicy {
         let host = host.to_string();
         let policy = self.clone();
         Box::pin(async move {
+            if policy.proxies.looked_up_as(&host) {
+                return match policy.lookup_proxy(&host).await {
+                    Ok(answer) => Ok(answer.addrs),
+                    Err(e) => Err(DnsError::from(format!("the proxy {host} did not resolve: {e}"))),
+                };
+            }
             match policy.lookup(&host).await {
                 Ok(answer) => Ok(answer.addrs),
                 Err(Refused::Beyond { ip, category }) => Err(DnsError::from(format!(
@@ -519,13 +635,121 @@ mod tests {
                 .expect_err("loopback must be refused");
             assert!(err.to_string().contains("private network policy"), "{err}");
         }
-        let served = ReachPolicy {
-            inner,
-            reach: AddressSpace::Loopback,
-        }
-        .resolve("localhost")
-        .await;
+        let served = ReachPolicy::new(inner, AddressSpace::Loopback)
+            .resolve("localhost")
+            .await;
         assert!(served.is_ok(), "a loopback document reaches loopback: {served:?}");
+    }
+
+    fn proxies(url: &str) -> ProxyNames {
+        ProxyNames::of(&gosub_sonar::ProxyConfig::single(url))
+    }
+
+    /// A proxy on this machine or the local network is found by its name from every reach,
+    /// and only that name is let through.
+    #[tokio::test]
+    async fn the_proxy_s_own_name_is_not_judged() {
+        use gosub_dns::Purpose;
+        for address in ["127.0.0.1", "10.0.0.5"] {
+            for reach in [AddressSpace::Public, AddressSpace::Local] {
+                let inner = FakeDns::ips(&[address], gosub_dns::Source::System);
+                let policy = policy(&inner, reach).with_proxies(proxies("http://u:p@Proxy.Test:3128"));
+                let addrs = policy.resolve("proxy.test").await.unwrap();
+                assert_eq!(addrs, [SocketAddr::new(ip(address), 0)]);
+                assert_eq!(inner.asked_for(), [("proxy.test".to_string(), Purpose::Proxy)]);
+                if !reach.may_reach(space_of(std::iter::once(ip(address)))) {
+                    for page in ["page.test", "a.proxy.test"] {
+                        let err = policy.resolve(page).await.unwrap_err();
+                        assert!(err.to_string().contains("private network policy"), "{page}: {err}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// gosub-sonar answers `localhost` itself and asks about the loopback addresses.
+    #[tokio::test]
+    async fn a_proxy_on_localhost_is_found() {
+        let inner = FakeDns::loopback(gosub_dns::Source::System);
+        for (proxy, found) in [("socks5h://localhost:9050", true), ("socks5h://127.0.0.1:9050", false)] {
+            let policy = policy(&inner, AddressSpace::Public).with_proxies(proxies(proxy));
+            for address in ["127.0.0.1", "::1"] {
+                assert_eq!(policy.resolve(address).await.is_ok(), found, "{proxy} {address}");
+            }
+            assert!(policy.resolve("10.0.0.5").await.is_err());
+        }
+    }
+
+    /// What the policy lets through for the proxy, a page may not ask for by that name.
+    #[test]
+    fn a_page_may_not_ask_for_the_proxy_s_name() {
+        let refused = |u: &str, proxy: &str| {
+            url_verdict(&url(u), AddressSpace::Public, &proxies(proxy), &gosub_dns::System).is_some()
+        };
+        for u in ["http://proxy.test/", "https://PROXY.test.:8443/x"] {
+            assert!(refused(u, "http://proxy.test:3128"), "{u}");
+        }
+        for u in ["http://page.test/", "http://a.proxy.test/"] {
+            assert!(!refused(u, "http://proxy.test:3128"), "{u}");
+        }
+        assert!(!refused("http://page.test/", "socks5h://localhost:9050"));
+    }
+
+    /// Blocks `ads.test`, and answers nothing: the verdict makes no lookup.
+    struct Blocks;
+
+    impl gosub_dns::Resolver for Blocks {
+        fn resolve(&self, name: &gosub_dns::Name, _: gosub_dns::Purpose) -> gosub_dns::Resolving {
+            panic!("{} was looked up", name.as_str())
+        }
+
+        fn blocks(&self, name: &gosub_dns::Name) -> bool {
+            name.as_str() == "ads.test"
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// A name the user blocked is refused to pages and to the user's own navigations, as its
+    /// lookup would be without a proxy.
+    #[test]
+    fn a_blocked_name_is_refused_whatever_the_reach() {
+        for reach in [AddressSpace::Public, AddressSpace::Local, AddressSpace::Loopback] {
+            let refused = |u: &str| url_verdict(&url(u), reach, &proxies("http://proxy.test:3128"), &Blocks);
+            for u in ["http://ads.test/", "https://ADS.test.:8443/x"] {
+                let why = refused(u).unwrap_or_default();
+                assert!(why.contains("dns.local.table"), "{u} {reach:?}: {why}");
+            }
+            assert_eq!(refused("http://page.test/"), None, "{reach:?}");
+        }
+    }
+
+    /// Wherever the proxy is, `localhost` would be its own machine. A second trailing dot makes
+    /// no valid name, but some resolvers read past it.
+    #[test]
+    fn a_page_may_not_ask_a_proxy_for_localhost() {
+        for u in [
+            "http://localhost:9200/",
+            "http://LocalHost./",
+            "http://a.localhost/",
+            "http://localhost../",
+            "http://proxy.test../",
+        ] {
+            for proxy in [
+                "http://proxy.test:3128",
+                "http://192.0.2.1:3128",
+                "socks5h://localhost:9050",
+            ] {
+                for reach in [AddressSpace::Public, AddressSpace::Local] {
+                    assert!(
+                        url_verdict(&url(u), reach, &proxies(proxy), &gosub_dns::System).is_some(),
+                        "{u} {proxy} {reach:?}"
+                    );
+                }
+                let own = url_verdict(&url(u), AddressSpace::Loopback, &proxies(proxy), &gosub_dns::System);
+                assert_eq!(own, None, "{u} {proxy}");
+            }
+        }
     }
 
     /// The policy judges the answer, not where it came from: an override, the upstream and

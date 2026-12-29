@@ -234,6 +234,10 @@ impl Resolver for Secure {
         spawned(async move { inner.resolve(&name, purpose).await })
     }
 
+    fn blocks(&self, _name: &Name) -> bool {
+        false
+    }
+
     /// Keeps no answers, but a lookup joins a query that runs already: one after a flush asks
     /// again. With a client of its own, as hickory joins queries for one name too, and the
     /// server is tried again in an outage. What the user said about the fallback stays.

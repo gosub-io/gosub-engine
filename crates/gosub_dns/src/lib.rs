@@ -49,8 +49,22 @@ pub trait Resolver: Send + Sync {
     /// and always normalized.
     fn resolve(&self, name: &Name, purpose: Purpose) -> Resolving;
 
+    /// Whether the user blocked `name` ([`ResolveError::Blocked`]), without a lookup: for a
+    /// request that leaves the lookup to a proxy.
+    fn blocks(&self, name: &Name) -> bool;
+
     /// Drop cached answers: the settings changed, or the user asked.
     fn flush(&self);
+}
+
+/// [`Resolver::blocks`] for a host as [`lookup`] takes it. An address and `localhost` never are.
+/// A name with more than one dot at the end is no valid name here, but a proxy may take it for
+/// the one without them.
+pub fn blocks(resolver: &dyn Resolver, host: &str) -> bool {
+    match Host::parse(host.trim_end_matches('.')) {
+        Ok(Host::Name(name)) => !name.is_localhost() && resolver.blocks(&name),
+        _ => false,
+    }
 }
 
 /// Why a name is looked up.
@@ -250,6 +264,10 @@ mod tests {
     impl Resolver for Empty {
         fn resolve(&self, _name: &Name, _purpose: Purpose) -> Resolving {
             Box::pin(async { Ok(fixed(Vec::new(), Source::Override)) })
+        }
+
+        fn blocks(&self, _name: &Name) -> bool {
+            false
         }
 
         fn flush(&self) {}

@@ -13,20 +13,20 @@
 //! proxy then resolves the host, so the engine never sees the address a name stands for and
 //! cannot hold it to the reach: where a name leads is the proxy's business, as it is for http
 //! through a proxy. What can still be judged is judged before anything goes to the proxy: an
-//! IP-literal host, and `localhost` with its subdomains (RFC 6761), taken as loopback. Other
-//! names that lead to this machine or the local network (`/etc/hosts` aliases, the proxy's own
-//! network) are not caught. Blocked ports are refused as for a direct connection. The proxy's
-//! own address is the user's choice and is not held to the reach: it is typically loopback (a
-//! local Tor on 127.0.0.1:9050). A proxied response has no peer to place it by
+//! IP-literal host, `localhost` with its subdomains (RFC 6761), taken as loopback, the proxy's
+//! own name, and a name blocked in `dns.local.table`, which needs no lookup. Other names that
+//! lead to this machine or the local network (`/etc/hosts` aliases, the proxy's own network)
+//! are not caught. Blocked ports are refused as for a direct connection. The proxy's own
+//! address is the user's choice and is not held to the reach: it is typically loopback (a local
+//! Tor on 127.0.0.1:9050). A proxied response has no peer to place it by
 //! ([`ssrf::space_of_response`]).
 //!
 //! [`ssrf::space_of_response`]: crate::net::ssrf::space_of_response
 
 use crate::net::protocols::socks::{self, Proxies, Proxy};
 use crate::net::protocols::{BodyStream, Protocol};
-use crate::net::ssrf::{classify_ip, parse_ip_literal, AddressSpace, ReachPolicy, Refused};
+use crate::net::ssrf::{classify_ip, name_verdict, parse_ip_literal, AddressSpace, ReachPolicy, Refused};
 use crate::net::types::NetError;
-use cow_utils::CowUtils;
 use gosub_sonar::net::types::BlockReason;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -109,7 +109,7 @@ pub async fn resolve(
     port: u16,
     policy: &ReachPolicy,
 ) -> Result<Destination, NetError> {
-    resolve_with(protocol, url, host, port, policy, &socks::FROM_ENV).await
+    resolve_with(protocol, url, host, port, policy, socks::in_use()).await
 }
 
 /// [`resolve`] with `proxies` in place of the environment's.
@@ -125,7 +125,11 @@ pub async fn resolve_with(
         return Err(blocked(BlockReason::BadPort, url));
     }
     if let Some(proxy) = proxies.for_target(host, port).map_err(invalid)? {
-        check_proxied(host, policy.reach(), url)?;
+        check_proxied(host, proxy, policy.reach(), url)?;
+        // As below for a direct connection: the proxy does not know what the user blocked.
+        if policy.blocks(host) {
+            return Err(blocked(BlockReason::UrlPolicy, url));
+        }
         return Ok(Destination::Proxied {
             at: locate(proxy, policy).await?,
             proxy: proxy.clone(),
@@ -224,7 +228,7 @@ async fn connect_within(
             host: target,
             port,
         } => {
-            check_proxied(target, reach, url)?;
+            check_proxied(target, proxy, reach, url)?;
             let stream = tokio::time::timeout(timeout, socks::connect(proxy, at, target, *port))
                 .await
                 .map_err(|_| NetError::Timeout(format!("connecting to {host} through the proxy {proxy}")))?
@@ -426,16 +430,17 @@ fn capped(body: Vec<u8>, host: &str, limits: &Limits) -> Result<Vec<u8>, NetErro
     Ok(body)
 }
 
-/// Refuse a host the proxy is to resolve when it is plainly beyond `reach`: an IP literal in a
-/// space `reach` does not include, or `localhost` and its subdomains unless `reach` is
-/// loopback. Any other name passes; the proxy decides where it leads.
-fn check_proxied(host: &str, reach: AddressSpace, url: &Url) -> Result<(), NetError> {
+/// Refuse a host `proxy` is to resolve when it is plainly beyond `reach`: an IP literal in a
+/// space `reach` does not include, or a name [`name_verdict`] refuses. Any other name passes;
+/// the proxy decides where it leads.
+fn check_proxied(host: &str, proxy: &Proxy, reach: AddressSpace, url: &Url) -> Result<(), NetError> {
     if let Some(ip) = parse_ip_literal(host) {
         return check_reach(SocketAddr::new(ip, 0), reach, url, host);
     }
-    let name = host.trim_end_matches('.').cow_to_ascii_lowercase();
-    if (name == "localhost" || name.ends_with(".localhost")) && !reach.may_reach(AddressSpace::Loopback) {
-        log::warn!("refusing {url}: {host} is loopback (private network policy)");
+    let own = gosub_dns::Host::parse(&proxy.host);
+    let is_proxy = |name: &gosub_dns::Name| matches!(&own, Ok(gosub_dns::Host::Name(own)) if own == name);
+    if let Some(why) = name_verdict(host, reach, is_proxy) {
+        log::warn!("refusing {url}: {host} is {why} (private network policy)");
         return Err(blocked(BlockReason::UrlPolicy, url));
     }
     Ok(())
@@ -718,6 +723,32 @@ mod tests {
         assert!(matches!(err, NetError::Timeout(_)), "{err:?}");
     }
 
+    /// A name blocked in `dns.local.table` is refused before the proxy is looked up, let alone
+    /// asked, whatever the reach.
+    #[tokio::test]
+    async fn a_blocked_name_does_not_go_to_the_proxy() {
+        let config = gosub_dns::DnsConfig::from_settings(|key| match key {
+            "dns.local.enabled" => "true".to_string(),
+            "dns.local.table" => "ads.test=".to_string(),
+            _ => String::new(),
+        });
+        let dns = FakeDns::loopback(gosub_dns::Source::System);
+        let chain = gosub_dns::build_over(&config, dns.clone()).uncached;
+        let vars = [("ALL_PROXY", "socks5h://proxy.test:1080")];
+        let proxies = Proxies::from_env(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()));
+        for reach in [AddressSpace::Public, AddressSpace::Local, AddressSpace::Loopback] {
+            let policy = ReachPolicy::new(chain.clone(), reach);
+            for host in ["ads.test", "ADS.test."] {
+                let url = Url::parse(&format!("on70://{host}/")).unwrap();
+                let err = resolve_with(&On70, &url, host, 70, &policy, &proxies)
+                    .await
+                    .unwrap_err();
+                assert!(refused_by_policy(&err), "{host} {reach:?}: {err:?}");
+            }
+        }
+        assert!(dns.asked_for().is_empty(), "{:?}", dns.asked_for());
+    }
+
     /// A lookup that waits for the user's answer on the DNS fallback fails in words the engine
     /// reads the name back from, for the target and for the proxy.
     #[tokio::test]
@@ -866,6 +897,54 @@ mod tests {
         assert!(reached.is_err(), "the proxy was connected to");
     }
 
+    /// The proxy would connect to its own machine, which may be this one or a neighbour. Only a
+    /// navigation of the user's own may go there.
+    #[tokio::test]
+    async fn a_page_may_not_ask_for_the_proxy_s_name() {
+        let (port, asked) = socks::testing::proxy(socks::testing::Behaviour::Open, None).await;
+        let proxies = |name: &str| {
+            let value = format!("socks5h://{name}:{port}");
+            Proxies::from_env(|var| (var == "ALL_PROXY").then(|| value.clone()))
+        };
+        let dns = FakeDns::loopback(gosub_dns::Source::System);
+        let policy = |reach| ReachPolicy::new(dns.clone(), reach);
+        let url = Url::parse("on70://placeholder.test/").unwrap();
+        // With a second dot it is no valid name, but some resolvers read it as the proxy's.
+        for host in ["proxy.test", "PROXY.Test", "proxy.test.", "proxy.test.."] {
+            let named = proxies("Proxy.Test");
+            for reach in [AddressSpace::Public, AddressSpace::Local] {
+                let err = resolve_with(&On70, &url, host, 70, &policy(reach), &named)
+                    .await
+                    .unwrap_err();
+                assert!(refused_by_policy(&err), "{host} {reach:?}: {err:?}");
+                let destination = Destination::Proxied {
+                    proxy: named.for_target(host, 70).unwrap().unwrap().clone(),
+                    at: vec![SocketAddr::from(([127, 0, 0, 1], port))],
+                    host: host.to_string(),
+                    port: 70,
+                };
+                let err = connect(&url, host, &destination, reach).await.unwrap_err();
+                assert!(refused_by_policy(&err), "{host} {reach:?}: {err:?}");
+            }
+            resolve_with(&On70, &url, host, 70, &policy(AddressSpace::Loopback), &named)
+                .await
+                .unwrap();
+        }
+        let reached = tokio::time::timeout(Duration::from_millis(200), asked).await;
+        assert!(reached.is_err(), "the proxy was connected to");
+        // Other names go to the proxy, and so does every name when the proxy is an address.
+        for (host, proxy) in [
+            ("page.test", "proxy.test"),
+            ("a.proxy.test", "proxy.test"),
+            ("test", "proxy.test"),
+            ("proxy.test", "127.0.0.1"),
+        ] {
+            resolve_with(&On70, &url, host, 70, &policy(AddressSpace::Public), &proxies(proxy))
+                .await
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn a_blocked_port_is_refused_through_the_proxy_too() {
         let url = Url::parse("on70://example.org:25/").unwrap();
@@ -1001,8 +1080,8 @@ mod tests {
         };
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
         let message = e.to_string();
-        assert!(message.contains("ftp://alice:...@127.0.0.1:21"), "{message}");
-        assert!(!message.contains("hunter2"), "{message}");
+        assert!(message.contains("ftp://...@127.0.0.1:21"), "{message}");
+        assert!(!message.contains("alice") && !message.contains("hunter2"), "{message}");
         let accepted = tokio::time::timeout(Duration::from_millis(200), origin.accept()).await;
         assert!(accepted.is_err(), "the origin was connected to directly");
     }

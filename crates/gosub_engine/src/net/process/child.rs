@@ -12,7 +12,7 @@ use crate::net::process::protocol::{
     RequestTag, SeenCertificate, ToNet,
 };
 use crate::net::protocols::known_hosts::CertPin;
-use crate::net::ssrf::AddressSpace;
+use crate::net::ssrf::{AddressSpace, ProxyNames};
 use crate::net::types::{FetchRequest, FetchResult, NetError, RequestBody};
 use crate::zone::DnsCache;
 use gosub_ipc::Endpoint;
@@ -114,14 +114,16 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                 .send(&FromNet::DnsFallbackPending { host: host.to_string() });
         })
     };
-    let (config, dns) = match link_rx.recv::<ToNet>() {
-        Ok(ToNet::Configure(settings)) => configured(&settings, Some(asker.clone()), note),
+    let settings = match link_rx.recv::<ToNet>() {
+        Ok(ToNet::Configure(settings)) => *settings,
         Ok(_) => {
             eprintln!("[net] the broker sent a request before the fetcher settings");
             return 1;
         }
         Err(_) => return 0,
     };
+    crate::net::protocols::socks::use_proxies(settings.proxy.for_protocols());
+    let (config, dns) = configured(&settings, Some(asker.clone()), note);
     // In-process, `EngineNetContext` turns the fetcher's events into engine
     // events and resolves request references against engine state. This
     // process holds no tab map, no jar, no event bus, so its observer sends
@@ -133,6 +135,8 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
             crate::net::fetcher::reach_config(&config, reach, &dns.get(dns_cache)),
             Arc::new(NetProcessContext {
                 reach,
+                proxies: ProxyNames::of(&config.proxy),
+                dns: dns.get(dns_cache),
                 link_tx: Arc::clone(&link_tx),
                 previews: Arc::clone(&previews),
                 vault: Arc::clone(&vault),
@@ -147,8 +151,17 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // public refuses both. Each twice: with the DNS cache and without it, as
     // zones choose; this process serves every zone. The broker says which
     // serves a request.
+    //
+    // None with a proxy variable that names no usable proxy: every http(s) request then fails,
+    // saying why. Ending the process would have the broker go on without one. The engine's
+    // own protocols need no fetcher, and judge `ALL_PROXY` for themselves.
+    let unusable_proxy = settings.proxy.unusable();
+    let caches: &[DnsCache] = match unusable_proxy {
+        Some(_) => &[],
+        None => &[DnsCache::Shared, DnsCache::Off],
+    };
     let mut fetchers = Vec::new();
-    for dns_cache in [DnsCache::Shared, DnsCache::Off] {
+    for &dns_cache in caches {
         for reach in [AddressSpace::Loopback, AddressSpace::Local, AddressSpace::Public] {
             match build(reach, dns_cache) {
                 Ok(fetcher) => fetchers.push(((reach, dns_cache), fetcher)),
@@ -235,7 +248,10 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                 let token = CancellationToken::new();
                 cancels.lock().insert(tag, token.clone());
                 let previews = Arc::clone(&previews);
-                let fetcher = Arc::clone(&fetchers[&(fetch.reach, fetch.dns_cache)]);
+                let fetcher = fetchers
+                    .get(&(fetch.reach, fetch.dns_cache))
+                    .cloned()
+                    .ok_or_else(|| unusable_proxy.clone().unwrap_or_default());
                 let link_tx = link_tx.clone();
                 let cancels = cancels.clone();
                 let tickets = tickets.clone();
@@ -250,7 +266,10 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                 let handle = runtime.spawn(async move {
                     let performed = match protocol {
                         Some(protocol) => perform_protocol(protocol, fetch, token, &link_tx, &pin_answers, &dns).await,
-                        None => perform(&fetcher, fetch, token, &tickets, &attached, &previews).await,
+                        None => match &fetcher {
+                            Ok(fetcher) => perform(fetcher, fetch, token, &tickets, &attached, &previews).await,
+                            Err(why) => Performed::Done(FetchOutcome::Error(why.clone())),
+                        },
                     };
                     cancels.lock().remove(&tag);
                     match performed {
@@ -388,6 +407,10 @@ fn share_large_body(_: &mut gosub_ipc::EndpointTx, _: RequestTag, outcome: Fetch
 /// itself is the per-hop URL policy of its fetchers.
 struct NetProcessContext {
     reach: AddressSpace,
+    /// The proxies its fetchers go through, whose names a page may not ask for.
+    proxies: ProxyNames,
+    /// Its fetchers' resolver, for the names the user blocked.
+    dns: Arc<dyn gosub_dns::Resolver>,
     link_tx: Arc<Mutex<gosub_ipc::EndpointTx>>,
     previews: Arc<Mutex<HashMap<RequestTag, usize>>>,
     vault: Arc<Mutex<Option<VaultLink>>>,
@@ -586,10 +609,7 @@ impl gosub_sonar::net::fetcher_context::FetcherContext for NetProcessContext {
     }
 
     fn is_url_allowed(&self, url: &Url) -> bool {
-        if self.reach == AddressSpace::Loopback {
-            return true;
-        }
-        match crate::net::ssrf::literal_verdict(url, self.reach) {
+        match crate::net::ssrf::url_verdict(url, self.reach, &self.proxies, &*self.dns) {
             Some(reason) => {
                 eprintln!("[net] blocked {url}: {reason}");
                 false

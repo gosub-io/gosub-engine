@@ -232,6 +232,13 @@ impl Resolver for Overrides {
         }
     }
 
+    fn blocks(&self, name: &Name) -> bool {
+        match self.table.get(name.as_str(), self.longest) {
+            Some(target) => *target == Target::Blocked,
+            None => self.next.blocks(name),
+        }
+    }
+
     fn flush(&self) {
         self.next.flush();
     }
@@ -359,6 +366,31 @@ mod tests {
                 ResolveError::Blocked,
                 "{host}"
             );
+        }
+        assert!(upstream.asked().is_empty());
+    }
+
+    /// What the table blocks is told without a lookup, through every layer above it; an
+    /// address in the table lets a name through a blocked wildcard.
+    #[test]
+    fn a_blocked_name_is_told_without_a_lookup() {
+        let (table, warnings) = OverrideTable::parse("ads.test=,*.ads.test=,ok.ads.test=192.0.2.9");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let upstream = upstream();
+        let overrides = Arc::new(Overrides::new(table, upstream.clone()));
+        let cached = Arc::new(crate::cache::Cache::new(overrides, crate::DnsConfig::default().cache));
+        let dns = crate::Swappable::new(cached);
+        for (host, blocked) in [
+            ("ads.test", true),
+            ("ADS.Test.", true),
+            ("a.b.ads.test", true),
+            ("ok.ads.test", false),
+            ("page.test", false),
+            ("localhost", false),
+            ("192.0.2.1", false),
+            ("ads.test..", true),
+        ] {
+            assert_eq!(crate::blocks(&dns, host), blocked, "{host}");
         }
         assert!(upstream.asked().is_empty());
     }

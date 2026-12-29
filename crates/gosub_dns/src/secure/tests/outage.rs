@@ -637,6 +637,10 @@ impl Resolver for SlowFailing {
         })
     }
 
+    fn blocks(&self, _name: &Name) -> bool {
+        false
+    }
+
     fn flush(&self) {}
 }
 
@@ -786,6 +790,10 @@ impl Resolver for PanicsOnce {
             panic!("the first lookup panics");
         }
         self.then.resolve(name, purpose)
+    }
+
+    fn blocks(&self, _name: &Name) -> bool {
+        false
     }
 
     fn flush(&self) {}

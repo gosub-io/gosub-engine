@@ -31,6 +31,10 @@ impl Resolver for System {
         })
     }
 
+    fn blocks(&self, _name: &Name) -> bool {
+        false
+    }
+
     fn flush(&self) {}
 }
 
