@@ -1049,8 +1049,8 @@ mod tests {
         };
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
         let message = e.to_string();
-        assert!(message.contains("ftp://alice:...@127.0.0.1:21"), "{message}");
-        assert!(!message.contains("hunter2"), "{message}");
+        assert!(message.contains("ftp://...@127.0.0.1:21"), "{message}");
+        assert!(!message.contains("alice") && !message.contains("hunter2"), "{message}");
         let accepted = tokio::time::timeout(Duration::from_millis(200), origin.accept()).await;
         assert!(accepted.is_err(), "the origin was connected to directly");
     }
