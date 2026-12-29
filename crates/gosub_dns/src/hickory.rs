@@ -223,11 +223,14 @@ impl Resolver for Hickory {
     fn resolve(&self, name: &Name, _purpose: Purpose) -> Resolving {
         // An address is this machine's until the network changes: then the server is behind the
         // proxy, or no longer, which takes another client.
+        // Under the lock until that is there: another lookup must not take the old one.
+        let mut covered = self.covered.lock();
         let now = all_covered(self.route.as_ref());
-        let changed = std::mem::replace(&mut *self.covered.lock(), now.clone()) != now;
-        if changed {
+        if *covered != now {
+            *covered = now;
             self.flush();
         }
+        drop(covered);
         let client = self.client.lock().clone();
         let hosts = self.hosts.clone();
         let route = self.route.clone();

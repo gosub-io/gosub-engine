@@ -377,6 +377,58 @@ async fn a_nameserver_that_leaves_this_machine_is_asked_through_the_proxy() {
     assert_eq!(names(&asked), ["a.test"]);
 }
 
+/// Covers every server from the call numbered `from` on. The call after that one, which makes the
+/// new client, takes a while.
+struct SlowlyMoving {
+    calls: AtomicUsize,
+    from: AtomicUsize,
+    renewing: std::sync::atomic::AtomicBool,
+    renewed: std::sync::atomic::AtomicBool,
+}
+
+impl Proxies for SlowlyMoving {
+    fn covering(&self, server: &DnsServer<'_>) -> Result<Option<Arc<dyn Proxy>>, String> {
+        let (call, from) = (
+            self.calls.fetch_add(1, Ordering::SeqCst),
+            self.from.load(Ordering::SeqCst),
+        );
+        if call == from.saturating_add(1) {
+            self.renewing.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            self.renewed.store(true, Ordering::SeqCst);
+        }
+        Ok((call >= from).then(|| proxy("127.0.0.1", server.addr, Behaviour::Refuse) as Arc<dyn Proxy>))
+    }
+}
+
+/// A lookup that comes in while another makes the client for the changed network waits for it:
+/// the old client would ask past the proxy, and fail.
+#[test]
+fn a_lookup_waits_for_the_client_that_is_being_renewed() {
+    let moving = Arc::new(SlowlyMoving {
+        calls: AtomicUsize::new(0),
+        from: AtomicUsize::new(usize::MAX),
+        renewing: false.into(),
+        renewed: false.into(),
+    });
+    let route = Arc::new(Route::new(moving.clone(), Fake::new(ANSWER), None, false));
+    let remote = config(&[("dns.mode", "nameservers"), ("dns.remote.nameservers", AWAY)]).remote;
+    let nameservers = Hickory::new(&remote, Some(route)).unwrap();
+    moving.from.store(moving.calls.load(Ordering::SeqCst), Ordering::SeqCst);
+    let Ok(crate::Host::Name(name)) = crate::Host::parse("a.test") else {
+        panic!("a name");
+    };
+    std::thread::scope(|threads| {
+        // The client is taken in the call; the lookup itself is not run.
+        threads.spawn(|| drop(nameservers.resolve(&name, Purpose::Page)));
+        while !moving.renewing.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        drop(nameservers.resolve(&name, Purpose::Page));
+        assert!(moving.renewed.load(Ordering::SeqCst), "the old client was taken");
+    });
+}
+
 /// A server that is no longer on this machine gets nothing over UDP, past the proxy.
 #[tokio::test]
 async fn no_udp_to_a_server_the_proxy_covers() {
