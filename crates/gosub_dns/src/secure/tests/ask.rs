@@ -61,7 +61,7 @@ fn asking(remote: &Remote, doh: bool, probe_every: Duration, proxy: bool) -> (Se
         Some(asker.clone()),
         ProxyUse {
             in_use: proxy,
-            route: None,
+            ..ProxyUse::default()
         },
     )
     .unwrap();

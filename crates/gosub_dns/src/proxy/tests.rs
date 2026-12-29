@@ -693,6 +693,7 @@ async fn behind_a_proxy(mode: &str, own: Arc<dyn Resolver>) -> (Arc<Route>, Arc<
     let in_use = ProxyUse {
         in_use: true,
         route: Some(Arc::clone(&route)),
+        ..ProxyUse::default()
     };
     let remote = secure_config(doh, AWAY, "off", 4443, ca).remote;
     let resolver = Secure::new(&remote, doh, None, in_use, Fake::new(ANSWER)).unwrap();
@@ -997,6 +998,7 @@ async fn a_proxy_that_does_not_resolve_is_an_error() {
     let in_use = ProxyUse {
         in_use: true,
         route: Some(Arc::clone(&route)),
+        ..ProxyUse::default()
     };
     let remote = secure_config(true, AWAY, "off", 4443, ca).remote;
     let secure = Secure::new(&remote, true, None, in_use, system.clone()).unwrap();
@@ -1119,6 +1121,98 @@ async fn ask_is_about_the_proxys_name_only() {
             assert!(later.0.lock().is_empty(), "{answer:?}: asked again");
         }
     }
+}
+
+/// The same with an address of the DNS server the proxy does not cover, which gives no answer:
+/// that the proxy's name waits for the user is found out while connecting. The user is asked
+/// about that name only, whatever they say, also when the lookup of it takes longer than the
+/// connection may, and when the answer is there before the page's lookup failed. With more
+/// threads, as the address may be found just before the page's lookup fails or just after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ask_is_about_the_proxys_name_next_to_a_direct_address_too() {
+    use crate::FallbackAnswer::{Deny, ThisName, UntilRecovered};
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = silent.local_addr().map(|addr| (addr.port(), silent)).unwrap();
+    let (_closed, closed) = closed_port().unwrap();
+    // Its certificate is not from the CA the settings trust.
+    let (untrusted, _, _) = secure_server(true).await;
+    let mut cases = tokio::task::JoinSet::new();
+    for (doh, direct) in [
+        (true, closed),
+        (true, silent.0),
+        (true, untrusted.port()),
+        (false, closed),
+        (false, silent.0),
+    ] {
+        for answer in [UntilRecovered, ThisName, Deny] {
+            for at_once in [false, true] {
+                cases.spawn(asked_next_to(doh, direct, answer, at_once));
+            }
+        }
+    }
+    while let Some(case) = cases.join_next().await {
+        case.unwrap();
+    }
+}
+
+/// One case of the test above: `direct` is the port of the address that is asked directly.
+async fn asked_next_to(doh: bool, direct: u16, answer: crate::FallbackAnswer, at_once: bool) {
+    let what = format!("doh: {doh}, {direct}, {answer:?}, at once: {at_once}");
+    let (server, ca, asked) = secure_server(doh).await;
+    let proxy = proxy("proxy.test", server, Behaviour::Connect);
+    let mut config = secure_config(doh, "127.0.0.1,192.0.2.53", "ask", direct, ca);
+    config.prompt = true;
+    let proxies = Arc::new(Covering {
+        proxy,
+        except: Some(Ipv4Addr::LOCALHOST.into()),
+    });
+    let (system, later) = (Fake::new(ANSWER), Arc::new(Later::default()));
+    let prompt = Arc::new(AtOnce(answer, Mutex::default()));
+    let ask: Arc<dyn AskFallback> = if at_once { prompt.clone() } else { later.clone() };
+    let chains = build_asking_with(&config, Some(ask), Some(proxies), system.clone());
+
+    let mut page = lookup(&*chains.cached, "page.test", Purpose::Page).await;
+    if !at_once {
+        assert_eq!(page.map(|a| ips(&a)), Err(ResolveError::FallbackPending), "{what}");
+        let mut questions = std::mem::take(&mut *later.0.lock());
+        assert_eq!(questions.len(), 1, "{what}");
+        let (host, reply) = questions.remove(0);
+        assert_eq!(host, "proxy.test", "{what}");
+        reply.answer(answer);
+        page = lookup(&*chains.cached, "page.test", Purpose::Page).await;
+    }
+    if answer == crate::FallbackAnswer::Deny {
+        // Nor does the next page ask.
+        for page in [page, lookup(&*chains.cached, "next.test", Purpose::Page).await] {
+            assert!(
+                !matches!(page, Ok(_) | Err(ResolveError::FallbackPending)),
+                "{what}: {page:?}"
+            );
+        }
+        assert!(asked.lock().is_empty(), "{what}");
+        assert!(system.asked().is_empty(), "{what}");
+    } else {
+        let source = if doh { crate::Source::Doh } else { crate::Source::Dot };
+        assert_eq!(page.map(|a| a.source), Ok(source), "{what}");
+        assert_eq!(names(&asked), ["page.test"], "{what}");
+        assert!(system.asked().iter().all(|name| name == "proxy.test"), "{what}");
+    }
+    if at_once {
+        assert_eq!(*prompt.1.lock(), ["proxy.test"], "{what}");
+    }
+    assert!(later.0.lock().is_empty(), "{what}: asked again");
+}
+
+/// Answers each question before `ask` returns, and keeps the names.
+struct AtOnce(crate::FallbackAnswer, Mutex<Vec<String>>);
+
+impl AskFallback for AtOnce {
+    fn ask(&self, question: FallbackQuestion, reply: FallbackReply) {
+        self.1.lock().push(question.host);
+        reply.answer(self.0);
+    }
+
+    fn withdrawn(&self) {}
 }
 
 /// With a proxy variable that names no usable proxy nothing is asked, and the reason is given.

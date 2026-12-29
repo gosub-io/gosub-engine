@@ -58,13 +58,18 @@ pub fn build_asking_with(
     let Some(proxies) = proxies.filter(|_| config.mode != Mode::System && config.errors().is_empty()) else {
         let proxy = ProxyUse {
             in_use: config.proxy,
-            route: None,
+            ..ProxyUse::default()
         };
         return build_over(config, upstream(config, ask, proxy, system));
     };
     // The proxies' own names are looked up directly, by a resolver that shares nothing with
     // the other one: a server that cannot be reached one way may well be the other way.
-    let proxy = |route| ProxyUse { in_use: true, route };
+    let names = Arc::default();
+    let proxy = |route| ProxyUse {
+        in_use: true,
+        route,
+        names: Arc::clone(&names),
+    };
     let direct = upstream(config, ask.clone(), proxy(None), Arc::clone(&system));
     let own = build_over(config, direct);
     let server = config.remote.server.as_ref();

@@ -62,6 +62,9 @@ pub(crate) struct ProxyUse {
     pub(crate) in_use: bool,
     /// The way to the server; without it the connection is direct.
     pub(crate) route: Option<Arc<Route>>,
+    /// What the user said about the proxies' names. Shared by the resolver that looks them up,
+    /// which has no route, and the one with the route.
+    pub(crate) names: Arc<Mutex<Consent>>,
 }
 
 /// A lookup of the server's name that failed.
@@ -105,6 +108,8 @@ struct Inner {
     /// Puts the question with `ask`; without it `ask` acts as `off`.
     ask: Option<Arc<Question>>,
     consent: Arc<Mutex<Consent>>,
+    /// [`ProxyUse::names`].
+    proxy_names: Arc<Mutex<Consent>>,
     /// Looks the server's own name up when no bootstrap address is given.
     bootstrap: Arc<dyn Resolver>,
     probe_every: Duration,
@@ -233,12 +238,16 @@ impl Secure {
             timeout: remote.timeout,
             retries: remote.retries,
             tls,
+            consent: match &proxy.route {
+                Some(_) => Arc::default(),
+                None => Arc::clone(&proxy.names),
+            },
+            proxy_names: proxy.names,
             route: proxy.route,
             verifier,
             outage: Arc::default(),
             fallback,
             ask,
-            consent: Arc::default(),
             bootstrap,
             probe_every,
             #[cfg(test)]
@@ -362,9 +371,9 @@ impl Inner {
         result
     }
 
-    /// One try at the server. A failure that is not an answer from the server, with a
-    /// certificate rejected on the way, is a certificate failure, whatever hickory made of it.
-    /// An outage it finds is started here.
+    /// One try at the server, or two when the address of its proxy came too late for the first.
+    /// A failure that is not an answer from the server, with a certificate rejected on the way,
+    /// is a certificate failure, whatever hickory made of it. An outage it finds is started here.
     async fn ask(&self, query_name: hickory_resolver::proto::rr::Name) -> Result<Answer, Failure> {
         let mut sent = Instant::now();
         let flushes = self.flushes.load(Ordering::SeqCst);
@@ -385,10 +394,25 @@ impl Inner {
         // `dns.remote.timeout` is for each try, the connection and the TLS handshake included.
         let tries = u32::try_from(self.retries).unwrap_or(u32::MAX).saturating_add(1);
         let bound = self.timeout.saturating_mul(tries);
-        let failure = match ask(&client.client, query_name, source, Some(bound)).await {
+        let mut failure = match ask(&client.client, query_name.clone(), source, Some(bound)).await {
             Ok(answer) => return Ok(answer),
             Err(failure) => failure,
         };
+        if let Some(route) = self.route.as_ref().filter(|_| !failure.answered) {
+            match route.found_since(&client.servers, sent).await {
+                // The user is asked about the proxy's name, and not about this one as well.
+                Err(ResolveError::FallbackPending) => return Err(ResolveError::FallbackPending.into()),
+                Ok(true) => {
+                    sent = Instant::now();
+                    failure = match ask(&client.client, query_name, source, Some(bound)).await {
+                        Ok(answer) => return Ok(answer),
+                        Err(failure) => failure,
+                    };
+                }
+                Ok(false) => {}
+                Err(_) => self.deny_as_for_the_proxy(sent),
+            }
+        }
         if failure.answered {
             return Err(failure);
         }
@@ -409,6 +433,17 @@ impl Inner {
         }
         let outage = self.started(sent, flushes, &failure.error, Some(&client));
         Err(Failure { outage, ..failure })
+    }
+
+    /// The name of the server's proxy did not resolve. When the user said no to the system's
+    /// resolver for it, that goes for the pages' names too: they are not asked again. Not after
+    /// a reply from the server since `sent`: that forgets what they said.
+    fn deny_as_for_the_proxy(&self, sent: Instant) {
+        let denied = self.proxy_names.lock().denied.clone();
+        let mut consent = self.consent.lock();
+        if !self.answered_since(Some(sent)) {
+            consent.denied.extend(denied);
+        }
     }
 
     /// The client, built first if the server's name has to be looked up.

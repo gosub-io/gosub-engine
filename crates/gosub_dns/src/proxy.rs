@@ -92,6 +92,8 @@ pub(crate) struct Route {
 
 struct Found {
     addrs: Vec<SocketAddr>,
+    /// When there were none before.
+    since: Instant,
     /// When the last lookup ended.
     at: Instant,
     /// The last lookup got no answer; the addresses are from before it.
@@ -163,6 +165,28 @@ impl Route {
         failed.map_or(Ok(()), Err)
     }
 
+    /// Whether a query sent at `sent` that got no answer is worth another try: the address of a
+    /// proxy that covers one of `servers` was not known then, and is now. Looks up those not
+    /// known yet; the error is theirs. The connection failed on it, but its own error does not
+    /// say so when it ran out of time first.
+    pub(crate) async fn found_since(&self, servers: &[SocketAddr], sent: Instant) -> Result<bool, ResolveError> {
+        let mut missing = Vec::new();
+        for server in servers {
+            let Ok(Some(proxy)) = self.covering(*server) else {
+                continue;
+            };
+            match self.found.lock().get(proxy.host()).map(|found| found.since) {
+                Some(since) if since >= sent => return Ok(true),
+                Some(_) => {}
+                None => missing.push(*server),
+            }
+        }
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        self.proxies_resolve(&missing).await.map(|()| true)
+    }
+
     /// Where the proxy `host` is; where it was, when the lookup gets no answer, or none within
     /// `limit`.
     async fn look_up(&self, host: &str, limit: Option<Duration>) -> Result<Vec<SocketAddr>, ResolveError> {
@@ -178,12 +202,15 @@ impl Route {
             Ok(answer) => {
                 let mut found = self.found.lock();
                 if self.flushes.load(Ordering::SeqCst) == flushes {
-                    let now = Found {
+                    let now = Instant::now();
+                    let since = found.get(host).map_or(now, |found| found.since);
+                    let latest = Found {
                         addrs: answer.addrs.clone(),
-                        at: Instant::now(),
+                        since,
+                        at: now,
                         unanswered: false,
                     };
-                    found.insert(host.to_string(), now);
+                    found.insert(host.to_string(), latest);
                 }
                 Ok(answer.addrs)
             }
