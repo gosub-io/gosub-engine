@@ -157,7 +157,7 @@ impl Route {
                     }
                     return Ok(());
                 }
-                Err(e) if self.keeps(&host, &e) => return Ok(()),
+                Err(e) if self.keeps(&host, &e, flushes) => return Ok(()),
                 // The user is asked about the proxy's name; the page waits for that answer.
                 Err(ResolveError::FallbackPending) => failed = Some(ResolveError::FallbackPending),
                 Err(e) => {
@@ -180,9 +180,14 @@ impl Route {
     }
 
     /// Whether the last addresses of `host` are used on after its lookup failed with `error`.
-    /// Not when the answer was that there are none: then they are forgotten.
-    fn keeps(&self, host: &str, error: &ResolveError) -> bool {
+    /// Not when the answer was that there are none: then they are forgotten. With a flush since
+    /// the lookup began (`flushes` was the count), its failure says nothing about addresses
+    /// found after that.
+    fn keeps(&self, host: &str, error: &ResolveError, flushes: usize) -> bool {
         let mut found = self.found.lock();
+        if self.flushes.load(Ordering::SeqCst) != flushes {
+            return found.as_ref().is_some_and(|found| found.host == host);
+        }
         let Some(last) = found.as_mut().filter(|found| found.host == host) else {
             return false;
         };

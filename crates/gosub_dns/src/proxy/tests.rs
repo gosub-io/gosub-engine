@@ -750,6 +750,53 @@ async fn a_flush_forgets_the_proxys_addresses() {
     }
 }
 
+/// The first lookup fails with what the test sends, once it does; the others are answered.
+struct FirstFails(Mutex<Option<tokio::sync::oneshot::Receiver<ResolveError>>>);
+
+impl Resolver for FirstFails {
+    fn resolve(&self, _name: &Name, _purpose: Purpose) -> Resolving {
+        let first = self.0.lock().take();
+        Box::pin(async move {
+            match first {
+                Some(error) => Err(error.await.unwrap()),
+                None => Ok(crate::fixed(vec![ANSWER], crate::Source::System)),
+            }
+        })
+    }
+
+    fn blocks(&self, _name: &Name) -> bool {
+        false
+    }
+
+    fn flush(&self) {}
+}
+
+/// A lookup from before a flush that fails late leaves the addresses found since alone, and its
+/// query uses them.
+#[tokio::test]
+async fn a_failure_from_before_a_flush_does_not_count() {
+    let away = SocketAddr::new(AWAY_IP, 53);
+    for error in [ResolveError::NotFound, ResolveError::Timeout] {
+        let proxy = proxy("proxy.test", away, Behaviour::Hang);
+        let (fail, first) = tokio::sync::oneshot::channel();
+        let own = Arc::new(FirstFails(Mutex::new(Some(first))));
+        let route = Arc::new(Route::new(covering(&proxy).unwrap(), own.clone(), None, false));
+        let running = tokio::spawn({
+            let route = Arc::clone(&route);
+            async move { route.proxies_resolve(&[away]).await }
+        });
+        while own.0.lock().is_some() {
+            tokio::task::yield_now().await;
+        }
+        route.flush();
+        assert_eq!(route.proxies_resolve(&[away]).await, Ok(()));
+        fail.send(error.clone()).unwrap();
+        assert_eq!(running.await.unwrap(), Ok(()), "{error:?}");
+        let found = route.found.lock();
+        assert!(found.as_ref().is_some_and(|found| found.again.is_none()), "{error:?}");
+    }
+}
+
 /// The proxy of each server is named after it; the lookup of one name waits for the user.
 struct Each;
 
