@@ -1613,9 +1613,9 @@ fn doh() -> i32 {
 }
 
 /// The network process asks its DNS server through the proxy named in the environment. The
-/// arguments: the mode (`doh`, `dot`), the proxy (`socks`, `http`, or `named` for a SOCKS proxy
-/// given by a name only the DNS server knows), and the server's port and CA as for `doh`. The
-/// server answers every A query with 127.0.0.1.
+/// arguments: the mode (`doh`, `dot`), the proxy (`socks`, `http`, or `named`, with `doh` only:
+/// a SOCKS proxy given by a name only the DNS server knows), and the server's port and CA as
+/// for `doh`. The server answers every A query with 127.0.0.1.
 ///
 /// `page.test` is in `NO_PROXY`, so the process looks it up itself, through the proxy. With
 /// `named`, `proxy.test` is looked up directly, and `far.test` loads through the proxy.
@@ -1627,7 +1627,9 @@ fn dns_proxy() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     let (Some(mode), Some(kind), Some(dns_port), Some(ca)) = (args.get(2), args.get(3), args.get(4), args.get(5))
     else {
-        eprintln!("usage: dns-proxy <doh|dot> <socks|http|named> <DNS server port> <CA certificate as hex DER>");
+        eprintln!(
+            "usage: dns-proxy <doh|dot> <socks|http|named (doh only)> <DNS server port> <CA certificate as hex DER>"
+        );
         return 2;
     };
     let Ok(dns_port) = dns_port.parse::<u16>() else {
@@ -1653,6 +1655,11 @@ fn dns_proxy() -> i32 {
     let named = kind == "named";
     let (variable, value) = match kind.as_str() {
         "socks" => ("ALL_PROXY", format!("socks5://127.0.0.1:{proxy}")),
+        "named" if mode == "dot" => {
+            // The name is looked up directly, and a DoT server is always at port 853.
+            eprintln!("named works with doh only");
+            return 2;
+        }
         "named" => ("ALL_PROXY", format!("socks5://proxy.test:{proxy}")),
         "http" if mode == "doh" => ("HTTPS_PROXY", format!("http://127.0.0.1:{proxy}")),
         "http" => ("ALL_PROXY", format!("http://127.0.0.1:{proxy}")),
