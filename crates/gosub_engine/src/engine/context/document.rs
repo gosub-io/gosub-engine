@@ -123,10 +123,6 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     /// The active backend's per-tile rasterizer and how to drive it, shared with the tab.
     pub(super) rasterizer: Option<Arc<dyn Rasterable + Send + Sync>>,
     pub(super) raster_strategy: RasterStrategy,
-    /// Set while this half renders an internal page whose one-shot renderer failed: that
-    /// renderer has nothing to repaint from, so a `:hover` change goes back to it as a full
-    /// render (style damage), which is also what tries it again.
-    pub(super) hover_rerenders: bool,
 
     /// Media store shared between the layout and rasterization stages, and with the tab: it
     /// outlives the document, so paint-only repaints still find previously loaded media.
@@ -205,10 +201,6 @@ pub(super) struct PageFacts {
     pub needs_render: bool,
     /// Autofocus candidates wait for a flush ([`DocumentState::flush_autofocus`]).
     pub autofocus_pending: bool,
-    /// The content damage moves boxes: an internal page falling back here goes back to its
-    /// renderer for it.
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    pub needs_geometry: bool,
 }
 
 /// What a [`Frame`] shows the page with.
@@ -261,9 +253,6 @@ pub(super) struct DocumentSetup {
     /// The last document's input state: double-click counting and the like go on.
     pub input: PageInput,
     pub fallback_font_system: FallbackFontSystem,
-    /// A `:hover` change renders the page again instead of repainting it; see
-    /// [`DocumentState::hover_rerenders`].
-    pub hover_rerenders: bool,
 }
 
 impl<C: RenderConfiguration> DocumentState<C> {
@@ -311,7 +300,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
             input: setup.input,
             autofocus: Default::default(),
             fallback_font_system: setup.fallback_font_system,
-            hover_rerenders: setup.hover_rerenders,
             rasterizer: setup.rasterizer,
             raster_strategy: setup.raster_strategy,
             media_store: setup.media_store,
@@ -676,11 +664,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         self.scroll_y = 0.0;
     }
 
-    #[cfg(test)]
-    pub fn viewport(&self) -> &Viewport {
-        &self.viewport
-    }
-
     /// The device description that `@media` conditions - and viewport-relative units - resolve
     /// against for this document; see [`media_environment`].
     pub(crate) fn media_environment(&self) -> MediaEnvironment {
@@ -731,16 +714,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// can instead.
     pub fn invalidate_render(&mut self) {
         self.damage.rebuild();
-    }
-
-    /// Drop what this half rendered: a renderer process renders the page again, and input
-    /// must not hit-test a layout that is no longer shown.
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    pub(super) fn drop_render(&mut self) {
-        self.pipeline_cache = None;
-        self.scene_cache = None;
-        self.zoom_tiles = None;
-        self.hover_rerenders = false;
     }
 
     /// The damage a viewport resize causes.
@@ -1294,8 +1267,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
             select_open: doc.is_some_and(|doc| self.interaction.open_select_in::<C>(doc).is_some()),
             needs_render: !self.damage.is_none() || self.raster_dirty,
             autofocus_pending: self.autofocus.pending(),
-            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-            needs_geometry: self.damage.level().needs_geometry(),
         }
     }
 
@@ -1591,16 +1562,10 @@ impl<C: RenderConfiguration> DocumentState<C> {
             }
             // Hover changes only paint (colour, background, outline): the boxes do not move,
             // so record paint-level damage over the old and new hovered elements and let the
-            // pipeline repaint just those tiles. A one-shot remote renderer has nothing to
-            // repaint from, so hover there renders again; the renderer skips tiles with
-            // unchanged content, so this stays cheap.
-            if self.hover_rerenders {
-                self.damage.escalate(DamageLevel::Style);
-            } else {
-                self.damage.escalate(DamageLevel::Paint);
-                self.damage.add_nodes(dirty_nodes);
-                self.record_element_damage([old_lei, new_lei]);
-            }
+            // pipeline repaint just those tiles.
+            self.damage.escalate(DamageLevel::Paint);
+            self.damage.add_nodes(dirty_nodes);
+            self.record_element_damage([old_lei, new_lei]);
         }
 
         visual_dirty

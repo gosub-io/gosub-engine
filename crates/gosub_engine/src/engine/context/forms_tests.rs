@@ -120,7 +120,7 @@ fn unrendered_page_at(url: &str, body_html: &str) -> Ctx {
     let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(&html);
     doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
     doc.url = Some(url::Url::parse(url).unwrap_or_else(|_| unreachable!()));
-    ctx.set_test_document(Arc::new(doc), None);
+    ctx.set_test_document(Arc::new(doc));
     ctx
 }
 
@@ -138,7 +138,7 @@ fn quirks_page(body_html: &str) -> Ctx {
     let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(&html);
     doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
     doc.url = Some(url::Url::parse("http://test.local/page.html").unwrap_or_else(|_| unreachable!()));
-    ctx.set_test_document(Arc::new(doc), None);
+    ctx.set_test_document(Arc::new(doc));
     render(&mut ctx);
     ctx
 }
@@ -3762,7 +3762,7 @@ mod on_thread {
 
         let next = page(r#"<input id="b" autofocus>"#);
         let node = by_id(&next, "b");
-        ctx.set_test_document(doc(&next), None);
+        ctx.set_test_document(doc(&next));
         // its facts, which say candidates wait, come with the answer to its set-up
         settle(&mut ctx).await;
         ctx.rebuild_pipeline_cache_if_needed();
@@ -3841,7 +3841,7 @@ mod on_thread {
         settle(&mut ctx).await;
 
         let doc = gosub_html5::html_compile::<DefaultRenderConfig>("<!DOCTYPE html><p>next</p>");
-        ctx.set_test_document(Arc::new(doc), None);
+        ctx.set_test_document(Arc::new(doc));
         assert_eq!(ctx.take_page_notes(), PageNotes::default());
     }
 }

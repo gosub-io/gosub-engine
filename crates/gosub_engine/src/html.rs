@@ -83,7 +83,9 @@ pub trait RenderConfiguration: ModuleConfiguration<Document = DocumentImpl<Self>
     type FontSystem: FontSystem + Default;
 
     /// A stage-6 tile rasterizer for a forked renderer process, or `None`
-    /// if forked renderers should stop after painting.
+    /// if forked renderers should stop after painting. The broker uses it too,
+    /// on the zone's font system, for the engine's own pages when the backend
+    /// has no rasterizer of its own: they are rendered there, not in a renderer.
     fn forked_tile_rasterizer(
         font_system: std::sync::Arc<parking_lot::Mutex<dyn gosub_interface::font_system::FontSystem>>,
     ) -> Option<Box<dyn gosub_render_pipeline::rasterizer::Rasterable + Send + Sync>> {

@@ -939,6 +939,30 @@ impl<C: RenderConfiguration> TabWorker<C> {
         });
     }
 
+    /// The rasterizer this tab draws tiles with, and how: the backend's own. A backend without
+    /// one gets the pages of a renderer process as tiles; the engine's own pages, rendered
+    /// here, then get the renderer's rasterizer, so they come out as tiles too.
+    fn tile_rasterizer(
+        &self,
+    ) -> Option<(
+        Box<dyn gosub_render_pipeline::rasterizer::Rasterable + Send + Sync>,
+        RasterStrategy,
+    )> {
+        let backend = &self.zone_context.render_backend;
+        let fonts = self.zone_context.font_system.clone();
+        // `create_rasterizer` is type-erased (the backend trait lives in `gosub_interface`,
+        // which can't name the pipeline's `Rasterable`); recover it here.
+        if let Some(rasterizer) =
+            gosub_render_pipeline::rasterizer::downcast_rasterizer(backend.create_rasterizer(fonts.clone()))
+        {
+            return Some((rasterizer, backend.raster_strategy()));
+        }
+        if !self.context.has_remote_renderer() {
+            return None;
+        }
+        C::forked_tile_rasterizer(fonts).map(|rasterizer| (rasterizer, RasterStrategy::ParallelCached))
+    }
+
     /// Whether this tab's full renders go out-of-process (fork server or
     /// exec-per-render). Decides both the routing and whether navigation
     /// captures the document source (the renderer re-parses it there).
@@ -1059,7 +1083,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 // scripts still running in the page this one replaces answer with an error
                 self.script_page += 1;
                 match (doc, source) {
-                    (Some(doc), source) => {
+                    (Some(doc), _) => {
                         // The thread the document was parsed on, which its scripts run on, or
                         // a new one when it was not parsed for this navigation's commit. The
                         // document half lives there, with the DOM its scripts change.
@@ -1067,7 +1091,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                             adopt_pending(&mut self.pending_script, nav_id).unwrap_or_else(|| self.new_script_thread());
                         self.script = Some(Arc::clone(&thread));
                         self.document_in_renderer = false;
-                        self.context.set_document(Arc::clone(&doc), source, thread);
+                        self.context.set_document(Arc::clone(&doc), thread);
                         self.context.set_document_referrer_policy(referrer_policy);
                         self.context.set_document_navigation(nav_id);
                         self.context.set_deferred_fonts(deferred_fonts);
@@ -2131,16 +2155,12 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
             TabCommand::MouseUp { x, y, button } => {
                 let (x, y) = self.layout_point(x, y);
-                // Ends a gesture where the page is; it answers with the capture released. A
-                // document half a resident renderer stands in for ends its own.
-                if self.forward_input(InputEvent::PointerUp {
+                // Ends a gesture where the page is; it answers with the capture released.
+                self.forward_input(InputEvent::PointerUp {
                     x: x as f64,
                     y: y as f64,
                     button,
-                }) == Some(InputTaken::Renderer)
-                {
-                    self.context.end_drag();
-                }
+                });
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
@@ -3436,9 +3456,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let max_document_bytes = self.zone_context.config_store.get_uint("net.document.max_bytes");
         let download_spool = self.download_spool_limits();
         let font_system = self.zone_context.font_system.clone();
-        // Capture the document source only when a renderer process may need it
-        // (it re-parses there); otherwise skip the copy.
-        let capture_source = self.remote_render_available();
+        // The source goes to the tab's renderer process when it has one, which parses it
+        // there; this process keeps no document for it.
+        let to_renderer = self.remote_render_available();
         let scripting = self.javascript_enabled();
         // for the document about to be loaded, not the one this tab shows
         let media_environment = gosub_css3::media_query::MediaEnvironment {
@@ -3521,8 +3541,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 download_spool.clone(),
                 font_system.clone(),
                 media_environment,
-                capture_source,
-                capture_source,
+                to_renderer,
                 scripting,
                 scripts,
                 image_decoder.clone(),
@@ -3659,7 +3678,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         self.pending_scroll = None;
         self.reset_scroll_for_navigation();
         self.cancel_current_nav();
-        self.load_document_source(source, url, intent);
+        self.load_document_source(source, url, intent, false);
     }
 
     /// Whether the scroll offset is the shown page's own: not while a navigation runs, a
@@ -3751,8 +3770,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
     }
 
+    /// An internal page, as the engine's page registry served it.
     fn load_html_document(&mut self, html: String, url: Url, history: HistoryIntent) {
-        self.load_document_source(HtmlSource::Text(html), url, history);
+        self.load_document_source(HtmlSource::Text(html), url, history, true);
     }
 
     /// Parse `html` as the document for `url` without touching the network, with `history`
@@ -3760,7 +3780,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// stand-in for an entry whose load failed) and `gosub://` internal pages (push, reload or
     /// traversal like any navigation). The caller has already reset scroll and cancelled the
     /// previous navigation.
-    fn load_document_source(&mut self, source: HtmlSource, url: Url, history: HistoryIntent) {
+    ///
+    /// `internal` is for a page the engine's registry served: it is parsed and rendered here.
+    /// Anything else goes to the tab's renderer process when it has one, whatever its URL:
+    /// `LoadHtml` content is the embedder's page, also at an `about:` address.
+    fn load_document_source(&mut self, source: HtmlSource, url: Url, history: HistoryIntent, internal: bool) {
         if let Err(e) = self.bind_storage_for(url.clone()) {
             self.send_event(EngineEvent::Navigation {
                 tab_id: self.tab_id,
@@ -3843,8 +3867,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let max_document_bytes = self.zone_context.config_store.get_uint("net.document.max_bytes");
         let download_spool = self.download_spool_limits();
         let font_system = self.zone_context.font_system.clone();
-        // Same rule as navigate(): keep the source only when a renderer process may re-parse it.
-        let capture_source = self.remote_render_available();
+        // The source goes to a renderer process, which parses it there; this process keeps no
+        // document for it.
+        let to_renderer = self.remote_render_available() && !internal;
         let scripting = self.javascript_enabled();
         let media_environment = gosub_css3::media_query::MediaEnvironment {
             scripting,
@@ -3853,11 +3878,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let scripts = Some(self.document_scripts(nav_id));
         // the size of an image a script asks about is read where layout decodes it
         let image_decoder = crate::engine::context::image_decoder_from(&self.zone_context.config_store);
-        // The engine's own pages are parsed here too: they are the ones allowed to
-        // fall back to in-process rendering, which needs a document. `LoadHtml`
-        // content is the embedder's page and goes to the renderer like any other.
-        let source_only = capture_source && !matches!(url.scheme(), "gosub" | "about");
-
         let span = tracing::info_span!(
             "tab_load_html",
             tab_id=%tab_id,
@@ -3940,8 +3960,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 download_spool.clone(),
                 font_system.clone(),
                 media_environment,
-                capture_source,
-                source_only,
+                to_renderer,
                 scripting,
                 scripts,
                 image_decoder.clone(),
@@ -4136,16 +4155,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
         let render_backend = self.zone_context.render_backend.clone();
 
-        // Install the active backend's rasterizer once (replaces the former per-backend cfg
-        // selection and the Vello-specific wgpu_resources extraction).
+        // Install the tab's rasterizer once (replaces the former per-backend cfg selection and
+        // the Vello-specific wgpu_resources extraction).
         if !self.context.has_rasterizer() {
-            // `create_rasterizer` is type-erased (the backend trait lives in `gosub_interface`,
-            // which can't name the pipeline's `Rasterable`); recover it here.
-            if let Some(rasterizer) = gosub_render_pipeline::rasterizer::downcast_rasterizer(
-                render_backend.create_rasterizer(self.zone_context.font_system.clone()),
-            ) {
-                self.context
-                    .set_rasterizer(rasterizer, render_backend.raster_strategy());
+            if let Some((rasterizer, strategy)) = self.tile_rasterizer() {
+                self.context.set_rasterizer(rasterizer, strategy);
             }
         }
 
@@ -4162,7 +4176,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         // Tiles are rasterized at the tab's raster scale, the size they are shown at.
         let remote_render = self.context.remote_render_active();
         if remote_render
-            || (render_backend.raster_strategy() != RasterStrategy::None && !render_backend.renders_to_gpu_texture())
+            || (self.context.raster_strategy() != RasterStrategy::None && !render_backend.renders_to_gpu_texture())
         {
             let frame_started = std::time::Instant::now();
 

@@ -767,7 +767,7 @@ mod tests {
             link_policy: Some(gosub_sonar::ReferrerPolicy::Origin),
             cursor: crate::engine::events::CursorShape::Pointer,
         };
-        let commands = vec![
+        vec![
             PageCommand::Viewport(screen),
             PageCommand::Scale(1.5),
             PageCommand::Media(crate::tab::MediaOverrides {
@@ -781,7 +781,7 @@ mod tests {
             PageCommand::TimingScope(Some(gosub_shared::timing::ScopeId(uuid::Uuid::from_u128(5)))),
             PageCommand::InvalidateRender,
             PageCommand::MediaLanded,
-            PageCommand::FontsLanded { shown: false, screen },
+            PageCommand::FontsLanded,
             PageCommand::Input(crate::fork_server::protocol::InputEvent::KeyDown {
                 key: "a".to_owned(),
                 modifiers: 1,
@@ -796,7 +796,7 @@ mod tests {
                 },
             },
             PageCommand::EndDrag,
-            PageCommand::Pointer(hover.clone()),
+            PageCommand::Pointer(hover),
             PageCommand::Render(RenderKind::List),
             PageCommand::Render(RenderKind::Scene),
             PageCommand::ZoomFill {
@@ -819,25 +819,7 @@ mod tests {
             },
             PageCommand::FlushAutofocus,
             PageCommand::Diagnostics,
-            PageCommand::ShareHover(hover),
-        ];
-        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-        let commands = [
-            commands,
-            vec![
-                PageCommand::TakeOver {
-                    hover_rerenders: true,
-                    screen,
-                    scroll: (0.0, 12.0),
-                },
-                PageCommand::HandBack {
-                    handover: 2,
-                    renders_at: 3,
-                },
-            ],
         ]
-        .concat();
-        commands
     }
 
     /// The variant of `command`, by a match the compiler checks: a new variant is added here, and
@@ -854,7 +836,7 @@ mod tests {
             PageCommand::TimingScope(_) => 7,
             PageCommand::InvalidateRender => 8,
             PageCommand::MediaLanded => 9,
-            PageCommand::FontsLanded { .. } => 10,
+            PageCommand::FontsLanded => 10,
             PageCommand::Input(_) => 11,
             PageCommand::Wheel { .. } => 12,
             PageCommand::EndDrag => 13,
@@ -865,11 +847,6 @@ mod tests {
             PageCommand::SameDocument { .. } => 18,
             PageCommand::FlushAutofocus => 19,
             PageCommand::Diagnostics => 20,
-            PageCommand::ShareHover(_) => 21,
-            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-            PageCommand::TakeOver { .. } => 22,
-            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-            PageCommand::HandBack { .. } => 23,
         }
     }
 
@@ -882,12 +859,7 @@ mod tests {
         let mut seen: Vec<_> = commands.iter().map(variant).collect();
         seen.sort_unstable();
         seen.dedup();
-        let variants = if cfg!(all(feature = "process-isolation", target_os = "linux")) {
-            24
-        } else {
-            22
-        };
-        assert_eq!(seen, (0..variants).collect::<Vec<_>>(), "each variant");
+        assert_eq!(seen, (0..21).collect::<Vec<_>>(), "each variant");
         for command in commands {
             assert_eq!(format!("{:?}", over_the_wire(&command)), format!("{command:?}"));
         }

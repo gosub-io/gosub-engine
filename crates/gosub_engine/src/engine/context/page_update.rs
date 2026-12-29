@@ -37,21 +37,6 @@ pub(super) enum PageUpdate {
     /// A wheel turn the page did not take (no dropdown or textarea under it): the page
     /// scrolls by it.
     WheelNotTaken(PageWheel),
-    /// Kept-back fonts that landed were registered; `shown` is whether the document half
-    /// showed the page when it was asked.
-    FontsLanded { shown: bool },
-    /// A new screen or display scale was taken.
-    Resized,
-    /// The document half handed the page back to the renderer: where it had it scrolled and
-    /// the damage it had not rendered. `handover` and `renders_at` are the tab's numbers for
-    /// the renderer, which keeps its own until it runs the same commands.
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    HandedBack {
-        handover: u64,
-        renders_at: u64,
-        scroll: (f64, f64),
-        owed: crate::engine::damage::DamageLevel,
-    },
 }
 
 /// How soon a change of the page is to be drawn.
@@ -122,32 +107,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             }
             PageUpdate::Autofocused(moved) => self.page_notes.focus_moved |= moved,
             PageUpdate::WheelNotTaken(wheel) => self.page_notes.wheel.push(wheel),
-            PageUpdate::FontsLanded { shown } => {
-                if !shown {
-                    // the page shown is the renderer's: it is laid out again there
-                    self.damage.rebuild();
-                }
-                self.repaint(Repaint::Later);
-            }
-            PageUpdate::Resized => self.drop_frame_if_gone(),
-            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-            PageUpdate::HandedBack {
-                handover,
-                renders_at,
-                scroll,
-                owed,
-            } => {
-                if self.handovers != handover {
-                    return;
-                }
-                if self.remote_epoch() == renders_at {
-                    self.damage.escalate(owed);
-                }
-                if scroll_current && scroll != (self.scroll_x, self.scroll_y) {
-                    (self.scroll_x, self.scroll_y) = scroll;
-                    self.scroll_dirty = true;
-                }
-            }
         }
     }
 
