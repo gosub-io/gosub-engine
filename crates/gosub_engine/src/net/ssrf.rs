@@ -36,7 +36,8 @@
 //! `ReachPolicy` is the only way to the engine's resolver (`gosub_dns`): it holds
 //! the resolver and looks nothing up itself, so every answer passes it, whichever
 //! layer of the resolver gave it. The resolver does not implement gosub-sonar's
-//! `DnsResolver`, so it cannot be handed to a fetcher without the policy.
+//! `DnsResolver`, so it cannot be handed to a fetcher without the policy. The fetchers' contexts
+//! hold it as well, to ask [`gosub_dns::blocks`], which looks nothing up.
 //!
 //! The other half is which space a document is in, and there the same rule
 //! holds: a document is judged by the address its response actually came from
@@ -165,8 +166,20 @@ pub fn literal_verdict(url: &Url, reach: AddressSpace) -> Option<String> {
 }
 
 /// [`literal_verdict`], and [`name_verdict`] for a name: with a proxy in between, no resolver
-/// of ours judges it.
-pub(crate) fn url_verdict(url: &Url, reach: AddressSpace, proxies: &ProxyNames) -> Option<String> {
+/// of ours judges it. For the same reason a name the user blocked is refused here, whatever the
+/// reach. Beyond that `Loopback` refuses nothing.
+pub(crate) fn url_verdict(
+    url: &Url,
+    reach: AddressSpace,
+    proxies: &ProxyNames,
+    dns: &dyn gosub_dns::Resolver,
+) -> Option<String> {
+    if let Some(host) = url.host_str().filter(|host| gosub_dns::blocks(dns, host)) {
+        return Some(format!("host {host} is blocked in dns.local.table"));
+    }
+    if reach == AddressSpace::Loopback {
+        return None;
+    }
     literal_verdict(url, reach).or_else(|| {
         let host = url.host_str()?;
         let why = name_verdict(host, reach, |name| proxies.0.contains(name))?;
@@ -301,6 +314,11 @@ impl ReachPolicy {
     /// The most private address space this policy lets a connection reach.
     pub fn reach(&self) -> AddressSpace {
         self.reach
+    }
+
+    /// Whether the user blocked `host`: told without a lookup.
+    pub fn blocks(&self, host: &str) -> bool {
+        gosub_dns::blocks(&*self.inner, host)
     }
 
     /// What `host` resolves to, when every address is within the reach.
@@ -665,7 +683,9 @@ mod tests {
     /// What the policy lets through for the proxy, a page may not ask for by that name.
     #[test]
     fn a_page_may_not_ask_for_the_proxy_s_name() {
-        let refused = |u: &str, proxy: &str| url_verdict(&url(u), AddressSpace::Public, &proxies(proxy)).is_some();
+        let refused = |u: &str, proxy: &str| {
+            url_verdict(&url(u), AddressSpace::Public, &proxies(proxy), &gosub_dns::System).is_some()
+        };
         for u in ["http://proxy.test/", "https://PROXY.test.:8443/x"] {
             assert!(refused(u, "http://proxy.test:3128"), "{u}");
         }
@@ -673,6 +693,35 @@ mod tests {
             assert!(!refused(u, "http://proxy.test:3128"), "{u}");
         }
         assert!(!refused("http://page.test/", "socks5h://localhost:9050"));
+    }
+
+    /// Blocks `ads.test`, and answers nothing: the verdict makes no lookup.
+    struct Blocks;
+
+    impl gosub_dns::Resolver for Blocks {
+        fn resolve(&self, name: &gosub_dns::Name, _: gosub_dns::Purpose) -> gosub_dns::Resolving {
+            panic!("{} was looked up", name.as_str())
+        }
+
+        fn blocks(&self, name: &gosub_dns::Name) -> bool {
+            name.as_str() == "ads.test"
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// A name the user blocked is refused to pages and to the user's own navigations, as its
+    /// lookup would be without a proxy.
+    #[test]
+    fn a_blocked_name_is_refused_whatever_the_reach() {
+        for reach in [AddressSpace::Public, AddressSpace::Local, AddressSpace::Loopback] {
+            let refused = |u: &str| url_verdict(&url(u), reach, &proxies("http://proxy.test:3128"), &Blocks);
+            for u in ["http://ads.test/", "https://ADS.test.:8443/x"] {
+                let why = refused(u).unwrap_or_default();
+                assert!(why.contains("dns.local.table"), "{u} {reach:?}: {why}");
+            }
+            assert_eq!(refused("http://page.test/"), None, "{reach:?}");
+        }
     }
 
     /// Wherever the proxy is, `localhost` would be its own machine. A second trailing dot makes
@@ -693,11 +742,11 @@ mod tests {
             ] {
                 for reach in [AddressSpace::Public, AddressSpace::Local] {
                     assert!(
-                        url_verdict(&url(u), reach, &proxies(proxy)).is_some(),
+                        url_verdict(&url(u), reach, &proxies(proxy), &gosub_dns::System).is_some(),
                         "{u} {proxy} {reach:?}"
                     );
                 }
-                let own = url_verdict(&url(u), AddressSpace::Loopback, &proxies(proxy));
+                let own = url_verdict(&url(u), AddressSpace::Loopback, &proxies(proxy), &gosub_dns::System);
                 assert_eq!(own, None, "{u} {proxy}");
             }
         }

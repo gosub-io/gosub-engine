@@ -244,6 +244,9 @@ impl IoRouter {
         dns_config: gosub_dns::DnsConfig,
         system_files: gosub_dns::SystemFiles,
     ) -> Self {
+        let prompt = Arc::clone(&engine_ctx.dns_fallback);
+        let note: crate::net::dns_chains::NotePending = Arc::new(move |host: &str| prompt.note_pending(host));
+        let dns = DnsChains::new(dns, note);
         let local_ctx = EngineNetContext {
             resource_tx: engine_ctx.resource_tx.clone(),
             event_tx: engine_ctx.event_tx.clone(),
@@ -252,16 +255,15 @@ impl IoRouter {
             tab_identities: Arc::clone(&engine_ctx.tab_identities),
             reach: AddressSpace::Loopback,
             proxies: ProxyNames::default(),
+            dns: dns.get(DnsCache::Off),
         };
         #[cfg(feature = "process-isolation")]
         let net_process = start_net_process(&engine_ctx, &dns_config);
-        let prompt = Arc::clone(&engine_ctx.dns_fallback);
-        let note: crate::net::dns_chains::NotePending = Arc::new(move |host: &str| prompt.note_pending(host));
 
         Self {
             zones: DashMap::new(),
             engine_ctx,
-            dns: DnsChains::new(dns, note),
+            dns,
             zone_dns: DashMap::new(),
             closed_zones: DashSet::new(),
             dns_config: parking_lot::Mutex::new(dns_config),
@@ -405,6 +407,7 @@ impl IoRouter {
                 tab_identities: Arc::clone(&self.engine_ctx.tab_identities),
                 reach,
                 proxies: ProxyNames::of(&cfg.proxy),
+                dns: Arc::clone(&dns),
             });
             Fetcher::new(reach_config(&cfg, reach, &dns), context)
                 .map(Arc::new)

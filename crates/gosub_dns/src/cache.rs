@@ -150,6 +150,10 @@ impl Resolver for Cache {
         Box::pin(running)
     }
 
+    fn blocks(&self, name: &Name) -> bool {
+        self.inner.upstream.blocks(name)
+    }
+
     fn flush(&self) {
         let running = {
             let mut state = self.inner.state.lock();
@@ -339,6 +343,10 @@ mod tests {
                 }
                 found
             })
+        }
+
+        fn blocks(&self, _name: &Name) -> bool {
+            false
         }
 
         fn flush(&self) {
@@ -643,6 +651,10 @@ mod tests {
                 assert!(!first, "the first lookup panics");
                 Ok(answer(None))
             })
+        }
+
+        fn blocks(&self, _name: &Name) -> bool {
+            false
         }
 
         fn flush(&self) {}

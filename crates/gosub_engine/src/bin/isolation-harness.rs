@@ -831,7 +831,8 @@ fn serve_proxy(body: &'static str) -> std::io::Result<(u16, Arc<parking_lot::Mut
 /// The proxy named in the environment, with the network process on, or off when the variant ends
 /// in `-in-process`. The names of the pages go to the proxy: the nameserver, which knows none of
 /// them, is not asked. Each page loads a stylesheet from another host, `css.test`, and tries for
-/// a server on `localhost`.
+/// a server on `localhost`. Before that, unless the proxy is unusable, http and gopher to a name
+/// blocked in `dns.local.table` are refused, and reach no proxy, server or nameserver.
 /// - `socks`: `ALL_PROXY` is a `socks5://` proxy, which carries http and gopher; a host in
 ///   `NO_PROXY` is reached directly, and a respawned process uses the proxy too;
 /// - `socks-localhost`: the proxy is given as `localhost`, and `localhost` is in `NO_PROXY`: the
@@ -921,7 +922,7 @@ fn engine_proxy() -> i32 {
             ("security.network_process", Setting::Bool(isolated)),
             // The engine loads the page's subresources itself, whatever this was built with.
             ("security.renderer_process", Setting::Bool(false)),
-            ("dns.local.table", Setting::Map(vec!["proxy.test=127.0.0.1".into()])),
+            ("dns.local.table", Setting::Map(vec!["proxy.test=127.0.0.1".into(), "blocked.test=".into()])),
             ("dns.mode", Setting::String("nameservers".into())),
             (
                 "dns.remote.nameservers",
@@ -971,6 +972,20 @@ fn engine_proxy() -> i32 {
             Ok(())
         };
         let result = async {
+            if !kind.starts_with("unusable") {
+                for url in [http_at("blocked.test"), gopher_at("blocked.test")] {
+                    match visit(url.clone()).await {
+                        Ok(()) => return Err(format!("{url} loaded, and its host is blocked")),
+                        Err(why) if !why.contains("blocked by URL policy") => {
+                            return Err(format!("{url} was not refused: {why}"))
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if direct() != (0, 0) || !asked.lock().is_empty() {
+                    return Err(format!("a blocked host was asked for: {asked:?}, {:?}", direct()));
+                }
+            }
             match kind.as_str() {
                 "http" | "http-named" | "http-user" => {
                     visit(http_at("page.test")).await?;

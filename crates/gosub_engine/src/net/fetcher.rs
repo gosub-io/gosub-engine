@@ -187,10 +187,14 @@ pub struct EngineNetContext {
     /// for: anything more private is refused at every hop (see
     /// [`crate::net::ssrf`]). A name is judged by the policy its lookup goes
     /// through ([`reach_config`]); this judges the IP literals, which are looked
-    /// up by no one. `Loopback`, which also serves navigations, refuses nothing.
+    /// up by no one. `Loopback`, which also serves navigations, refuses only names the
+    /// user blocked.
     pub reach: AddressSpace,
     /// The proxies this fetcher goes through, whose names a page may not ask for.
     pub proxies: ProxyNames,
+    /// The resolver of this fetcher, for the names the user blocked: a proxy knows nothing of
+    /// those.
+    pub dns: Arc<dyn gosub_dns::Resolver>,
 }
 
 /// The configuration of a fetcher that serves documents in `reach`: `cfg`
@@ -373,10 +377,7 @@ impl FetcherContext for EngineNetContext {
     }
 
     fn is_url_allowed(&self, url: &url::Url) -> bool {
-        if self.reach == AddressSpace::Loopback {
-            return true;
-        }
-        match crate::net::ssrf::url_verdict(url, self.reach, &self.proxies) {
+        match crate::net::ssrf::url_verdict(url, self.reach, &self.proxies, &*self.dns) {
             Some(reason) => {
                 log::info!("blocked {url}: {reason}");
                 false
@@ -739,6 +740,7 @@ mod fetcher_context_tests {
             tab_identities: identities,
             reach: AddressSpace::Loopback,
             proxies: ProxyNames::default(),
+            dns: Arc::new(gosub_dns::System),
         };
         let config = FetcherConfig {
             proxy: gosub_sonar::ProxyConfig::Disabled,

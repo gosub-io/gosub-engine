@@ -136,6 +136,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
             Arc::new(NetProcessContext {
                 reach,
                 proxies: ProxyNames::of(&config.proxy),
+                dns: dns.get(dns_cache),
                 link_tx: Arc::clone(&link_tx),
                 previews: Arc::clone(&previews),
                 vault: Arc::clone(&vault),
@@ -408,6 +409,8 @@ struct NetProcessContext {
     reach: AddressSpace,
     /// The proxies its fetchers go through, whose names a page may not ask for.
     proxies: ProxyNames,
+    /// Its fetchers' resolver, for the names the user blocked.
+    dns: Arc<dyn gosub_dns::Resolver>,
     link_tx: Arc<Mutex<gosub_ipc::EndpointTx>>,
     previews: Arc<Mutex<HashMap<RequestTag, usize>>>,
     vault: Arc<Mutex<Option<VaultLink>>>,
@@ -606,10 +609,7 @@ impl gosub_sonar::net::fetcher_context::FetcherContext for NetProcessContext {
     }
 
     fn is_url_allowed(&self, url: &Url) -> bool {
-        if self.reach == AddressSpace::Loopback {
-            return true;
-        }
-        match crate::net::ssrf::url_verdict(url, self.reach, &self.proxies) {
+        match crate::net::ssrf::url_verdict(url, self.reach, &self.proxies, &*self.dns) {
             Some(reason) => {
                 eprintln!("[net] blocked {url}: {reason}");
                 false

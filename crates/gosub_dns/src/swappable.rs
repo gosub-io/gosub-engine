@@ -36,6 +36,10 @@ impl Resolver for Swappable {
         })
     }
 
+    fn blocks(&self, name: &Name) -> bool {
+        self.current.read().blocks(name)
+    }
+
     fn flush(&self) {
         self.current.read().flush();
     }

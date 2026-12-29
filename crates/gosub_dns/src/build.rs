@@ -104,6 +104,10 @@ impl Resolver for Misconfigured {
         Box::pin(async move { Err(error) })
     }
 
+    fn blocks(&self, _name: &Name) -> bool {
+        false
+    }
+
     fn flush(&self) {}
 }
 

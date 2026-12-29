@@ -13,12 +13,13 @@
 //! proxy then resolves the host, so the engine never sees the address a name stands for and
 //! cannot hold it to the reach: where a name leads is the proxy's business, as it is for http
 //! through a proxy. What can still be judged is judged before anything goes to the proxy: an
-//! IP-literal host, `localhost` with its subdomains (RFC 6761), taken as loopback, and the
-//! proxy's own name. Other names that lead to this machine or the local network (`/etc/hosts`
-//! aliases, the proxy's own network) are not caught. Blocked ports are refused as for a direct
-//! connection. The proxy's own address is the user's choice and is not held to the reach: it is
-//! typically loopback (a local Tor on 127.0.0.1:9050). A proxied response has no peer to place
-//! it by ([`ssrf::space_of_response`]).
+//! IP-literal host, `localhost` with its subdomains (RFC 6761), taken as loopback, the proxy's
+//! own name, and a name blocked in `dns.local.table`, which needs no lookup. Other names that
+//! lead to this machine or the local network (`/etc/hosts` aliases, the proxy's own network)
+//! are not caught. Blocked ports are refused as for a direct connection. The proxy's own
+//! address is the user's choice and is not held to the reach: it is typically loopback (a local
+//! Tor on 127.0.0.1:9050). A proxied response has no peer to place it by
+//! ([`ssrf::space_of_response`]).
 //!
 //! [`ssrf::space_of_response`]: crate::net::ssrf::space_of_response
 
@@ -125,6 +126,10 @@ pub async fn resolve_with(
     }
     if let Some(proxy) = proxies.for_target(host, port).map_err(invalid)? {
         check_proxied(host, proxy, policy.reach(), url)?;
+        // As below for a direct connection: the proxy does not know what the user blocked.
+        if policy.blocks(host) {
+            return Err(blocked(BlockReason::UrlPolicy, url));
+        }
         return Ok(Destination::Proxied {
             at: locate(proxy, policy).await?,
             proxy: proxy.clone(),
@@ -716,6 +721,32 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, NetError::Timeout(_)), "{err:?}");
+    }
+
+    /// A name blocked in `dns.local.table` is refused before the proxy is looked up, let alone
+    /// asked, whatever the reach.
+    #[tokio::test]
+    async fn a_blocked_name_does_not_go_to_the_proxy() {
+        let config = gosub_dns::DnsConfig::from_settings(|key| match key {
+            "dns.local.enabled" => "true".to_string(),
+            "dns.local.table" => "ads.test=".to_string(),
+            _ => String::new(),
+        });
+        let dns = FakeDns::loopback(gosub_dns::Source::System);
+        let chain = gosub_dns::build_over(&config, dns.clone()).uncached;
+        let vars = [("ALL_PROXY", "socks5h://proxy.test:1080")];
+        let proxies = Proxies::from_env(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()));
+        for reach in [AddressSpace::Public, AddressSpace::Local, AddressSpace::Loopback] {
+            let policy = ReachPolicy::new(chain.clone(), reach);
+            for host in ["ads.test", "ADS.test."] {
+                let url = Url::parse(&format!("on70://{host}/")).unwrap();
+                let err = resolve_with(&On70, &url, host, 70, &policy, &proxies)
+                    .await
+                    .unwrap_err();
+                assert!(refused_by_policy(&err), "{host} {reach:?}: {err:?}");
+            }
+        }
+        assert!(dns.asked_for().is_empty(), "{:?}", dns.asked_for());
     }
 
     /// A lookup that waits for the user's answer on the DNS fallback fails in words the engine

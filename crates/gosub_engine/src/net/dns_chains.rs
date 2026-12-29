@@ -72,6 +72,10 @@ impl Resolver for Noting {
         })
     }
 
+    fn blocks(&self, name: &Name) -> bool {
+        self.chain.blocks(name)
+    }
+
     fn flush(&self) {
         self.chain.flush();
     }
