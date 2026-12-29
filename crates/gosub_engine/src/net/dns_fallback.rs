@@ -54,6 +54,9 @@ struct State {
     /// The last answer let every name through, and no question was put since: a name whose
     /// lookup noted itself only after that answer counts as allowed too.
     every_name: bool,
+    /// The token of the newest question whose answer set `every_name`. The answer to an older
+    /// one, still on its way to the resolvers meanwhile, leaves it alone.
+    every_name_by: u64,
     /// Groups whose answer is on its way to the resolvers, with the names asked about. Their
     /// names still wait until it is taken: a navigation started again before that would only
     /// fail again.
@@ -235,8 +238,11 @@ impl DnsFallbackPrompt {
         let only = (answer == DnsFallbackAnswer::ThisName && !every_name).then_some(host.as_str());
         let allow = answer != DnsFallbackAnswer::Deny;
         let retry = state.settle(&group, only, allow);
-        state.every_name = every_name;
-        if state.every_name {
+        if token > state.every_name_by {
+            state.every_name_by = token;
+            state.every_name = every_name;
+        }
+        if every_name {
             // The names allowed before are allowed anew.
             state.allowed.values_mut().for_each(HashSet::clear);
         }
@@ -711,6 +717,61 @@ mod tests {
         assert!(retried(&mut rx).await);
         assert!(!retried(&mut rx).await);
         assert!(prompt.state.lock().applying.is_empty());
+    }
+
+    /// The proxy's name is allowed while the answer for a page is still on its way: a page that
+    /// fails after both is started again, whatever its name. A no that comes later ends that.
+    #[tokio::test]
+    async fn an_older_answer_does_not_undo_the_one_for_the_proxy() {
+        let (prompt, events, _rx) = enabled();
+        prompt.add_proxies(&["proxy.test".to_string()]);
+        let prompt = Arc::new(prompt);
+        let nested = {
+            let (prompt, events) = (Arc::downgrade(&prompt), events.clone());
+            Meanwhile(move || {
+                let prompt = prompt.upgrade().unwrap();
+                assert_eq!(prompt.question(&events).unwrap().host, "proxy.test");
+                answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+            })
+        };
+        assert!(prompt.ask(question("page.test"), Box::new(nested), &events).is_ok());
+        ask(&prompt, "proxy.test", &events);
+        answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+
+        let (late, late_tx, mut late_rx) = tab();
+        assert!(prompt.note_failed(late, &waiting("late.test"), late_tx.downgrade()));
+        assert!(retried(&mut late_rx).await);
+
+        ask(&prompt, "other.test", &events);
+        answer_out(&prompt, DnsFallbackAnswer::Deny, &events);
+        let (denied, denied_tx, _denied_rx) = tab();
+        assert!(!prompt.note_failed(denied, &waiting("denied.test"), denied_tx.downgrade()));
+    }
+
+    /// An allow for every name that arrives after a newer answer still allows the names from
+    /// before anew: a tab started again for one of them is started again once more.
+    #[tokio::test]
+    async fn an_allow_that_arrives_late_still_counts_anew() {
+        let (prompt, events, _rx) = enabled();
+        let prompt = Arc::new(prompt);
+        let (a, a_tx, mut a_rx) = tab();
+        ask(&prompt, "a.test", &events);
+        answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+        assert!(prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
+        assert!(retried(&mut a_rx).await);
+
+        let nested = {
+            let (prompt, events) = (Arc::downgrade(&prompt), events.clone());
+            Meanwhile(move || {
+                let prompt = prompt.upgrade().unwrap();
+                ask(&prompt, "other.test", &events);
+                answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+            })
+        };
+        assert!(prompt.ask(question("page.test"), Box::new(nested), &events).is_ok());
+        answer_out(&prompt, DnsFallbackAnswer::UntilRecovered, &events);
+        assert!(prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
+        assert!(retried(&mut a_rx).await);
     }
 
     /// Only a failure of the lookup of a waiting name counts: another error on that host does
