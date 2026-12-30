@@ -1215,6 +1215,71 @@ impl AskFallback for AtOnce {
     fn withdrawn(&self) {}
 }
 
+/// Answers once the test says so.
+struct Held(tokio::sync::watch::Receiver<bool>);
+
+impl Resolver for Held {
+    fn resolve(&self, _name: &Name, _purpose: Purpose) -> Resolving {
+        let mut go = self.0.clone();
+        Box::pin(async move {
+            let _ = go.wait_for(|go| *go).await;
+            Ok(crate::fixed(vec![ANSWER], crate::Source::System))
+        })
+    }
+
+    fn blocks(&self, _name: &Name) -> bool {
+        false
+    }
+
+    fn flush(&self) {}
+}
+
+/// A name the server is slow on, tried again as the proxy's address was found meanwhile: the
+/// answer another name got during the first try still shows the server is there. The proxy's
+/// address is held back until that answer is in, so the second try comes after it.
+#[tokio::test]
+async fn a_slow_name_that_is_tried_again_is_not_an_outage() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (ca, tls) = certificates(&["dns.test"], true);
+    let asked = Asked::default();
+    let log = Arc::clone(&asked);
+    tokio::spawn(serve_doh(listener, tls, move |query| {
+        let reply = reply(query, &log)?;
+        let slow = log.lock().last().is_some_and(|name| name == "slow.test");
+        (!slow).then_some((200, reply))
+    }));
+    let proxies = Arc::new(Covering {
+        proxy: proxy(
+            "proxy.test",
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            Behaviour::Unreachable,
+        ),
+        except: Some(Ipv4Addr::LOCALHOST.into()),
+    });
+    let config = secure_config(true, "127.0.0.1,192.0.2.53", "off", port, ca);
+    let (go, held) = tokio::sync::watch::channel(false);
+    let chains = build_asking_with(&config, None, Some(proxies), Arc::new(Held(held)));
+    let tries = || asked.lock().iter().filter(|name| *name == "slow.test").count();
+
+    let slow = lookup(&*chains.cached, "slow.test", Purpose::Page);
+    let other = async {
+        while tries() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let answer = lookup(&*chains.cached, "a.test", Purpose::Page).await;
+        let first = tries();
+        go.send(true).unwrap();
+        (answer.map(|a| a.source), first)
+    };
+    let (slow, (other, first)) = tokio::join!(slow, other);
+    assert_eq!(other, Ok(crate::Source::Doh));
+    assert!(slow.is_err());
+    assert!(first > 0 && tries() > first, "not tried again: {first}, {}", tries());
+    let next = lookup(&*chains.cached, "next.test", Purpose::Page).await;
+    assert_eq!(next.map(|a| a.source), Ok(crate::Source::Doh));
+}
+
 /// With a proxy variable that names no usable proxy nothing is asked, and the reason is given.
 #[tokio::test]
 async fn an_unusable_proxy_fails_the_lookup() {
