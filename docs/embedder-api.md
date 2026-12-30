@@ -54,6 +54,8 @@ Several of these steps only work in one order, and the signatures do not say so.
 
 8.  `engine.shutdown()` drains in-flight requests and flushes cookie and storage state.
 
+A shell that can ask the user calls `set_dns_fallback_prompt(true).await`, before or after `start()`. Until then `dns.remote.fallback = ask` acts as `off`: no `DnsFallbackAsked` is sent and lookups fail while the DoH or DoT server cannot be used.
+
 ------------------------------------------------------------------------
 
 ## Commands in: `TabCommand`
@@ -125,6 +127,8 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | `FavIconChanged { favicon }` | Raw bytes as served (ICO/PNG/SVG); decode them yourself. Emitted once per committed navigation, and not at all when there is no reachable icon, so keep your placeholder. |
 | `PageScaleChanged { layout_width, layout_height, scale, min_scale, max_scale, user_scalable }` | The page is laid out at another size than the screen you set, and shown at `scale`. Only with [mobile viewport](#mobile-viewport) handling on. |
 | `VisualViewportChanged { scale, offset_x, offset_y, width, height }` | A pinch zoom or a pan while zoomed in moved the part of the page on screen. See [mobile viewport](#mobile-viewport). |
+| **DNS** | |
+| `DnsFallbackAsked(DnsFallbackQuestion { token, server, host, reason, proxy })` | Only with `dns.remote.fallback = ask` and `set_dns_fallback_prompt(true)`. The DoH or DoT server `server` cannot be used (`reason`: unreachable, or its certificate was rejected, which deserves a warning): may the system's resolver look names up, unencrypted? `proxy` says that resolver would go past the proxy in use. Lookups fail until the answer; answer with `engine.answer_dns_fallback(token, answer)`: `UntilRecovered` (every name), `ThisName` (`host` only; another name asks again) or `Deny` (every name not allowed on its own before), each for this `reason` until the server answers again. An answer whose `token` is not the question out is ignored. An allow is in force when the call returns, and each navigation that failed waiting for it starts again (a form submission is not sent again). One question at a time for the engine. Nothing takes a question back when the server recovers; the next question comes when it is needed. |
 | **Downloads** | |
 | `DownloadRequested { offer, url, suggested_filename, ... }` | The navigation was cancelled and the page stayed. Answer with `StartDownload` or `RenderDownload` carrying `offer`, or ignore it. The body is already spooled to a temp file (up to `net.download.max_spool_bytes`, and `net.download.max_total_spool_bytes` for every tab's pending offers together; a body over either fails, at the headers when it says its length, else when accepted). Ignoring the event does not release it: the tab keeps an offer until it is accepted or rendered, until newer offers evict it (8 per tab, oldest first), or until the tab closes. Missed it to `Lagged`? `tab.pending_downloads()` lists what is still there. |
 | `DownloadProgress` / `DownloadFinished` / `DownloadFailed { id, ... }` | Correlated by the `DownloadId` you minted. `DownloadProgress` only appears for downloads the engine had to fetch (save-link-as) - an accepted offer is already on disk and finishes at once. `DownloadFailed` may leave a partial file. |
@@ -191,7 +195,7 @@ Events arrive on three independent broadcast channels. They differ in volume, an
 | Carries | `EngineEvent` - lifecycle, navigation, downloads, input feedback, crashes | `ResourceUpdate { tab_id, event }` | `ConsoleMessage { tab_id, level, text, origin }` |
 | Volume | A handful per navigation | Network rate: one `Progress` per chunk, per subresource | Script rate: one per `console.*` call, unbounded for a page that logs in a loop |
 | Buffer | 512 | 4096 | 4096 |
-| Missing one | Can matter - `TabCrashed` and `DownloadRequested` are on here; `tab.pending_downloads()` recovers the latter | `Progress` loss is harmless; a missed `Finished`/`Failed`/`Cancelled` leaves that resource's state unknown, so treat a lag as "re-derive from the next event" | The oldest console lines are gone; nothing else is |
+| Missing one | Can matter - `TabCrashed`, `DownloadRequested` and `DnsFallbackAsked` are on here; `tab.pending_downloads()` recovers the second. A missed `DnsFallbackAsked` is read back with `engine.dns_fallback_question()`, which gives the question out with its token | `Progress` loss is harmless; a missed `Finished`/`Failed`/`Cancelled` leaves that resource's state unknown, so treat a lag as "re-derive from the next event" | The oldest console lines are gone; nothing else is |
 
 On a shared bus, a page pulling a hundred subresources, or a script logging in a loop, can push a `TabCrashed` out of the buffer before a busy shell reads it. Keeping them apart also means a shell that shows no per-resource detail or console never subscribes to those channels.
 

@@ -13,7 +13,7 @@
 //! # use std::sync::Arc;
 //! # use tokio::sync::mpsc;
 //! use gosub_render_pipeline::render::Viewport;
-//! use gosub_engine::zone::{ZoneConfig, ZoneServices};
+//! use gosub_engine::zone::{DnsCache, ZoneConfig, ZoneServices};
 //! use gosub_engine::storage::{StorageService, InMemoryLocalStore, InMemorySessionStore, PartitionPolicy};
 //! use gosub_engine::cookies::{DefaultCookieJar};
 //!
@@ -27,6 +27,7 @@
 //!     cookie_jar: Some(DefaultCookieJar::new().into()),
 //!     partition_policy: PartitionPolicy::None,
 //!     places: None,
+//!     dns_cache: DnsCache::Shared,
 //! };
 //!
 //! let zone_cfg = ZoneConfig::default();
@@ -42,7 +43,7 @@
 //! ```no_run
 //! # use std::sync::Arc;
 //! # use tokio::sync::mpsc;
-//! use gosub_engine::zone::{ZoneConfig, ZoneServices};
+//! use gosub_engine::zone::{DnsCache, ZoneConfig, ZoneServices};
 //! use gosub_engine::storage::{StorageService, InMemoryLocalStore, InMemorySessionStore, PartitionPolicy};
 //! use gosub_engine::cookies::{SqliteCookieStore};
 //!
@@ -58,6 +59,7 @@
 //!     cookie_jar: None, // engine will wrap with PersistentCookieJar per zone
 //!     partition_policy: PartitionPolicy::None,
 //!     places: None,
+//!     dns_cache: DnsCache::Shared,
 //! };
 //!
 //! let zone_cfg = ZoneConfig::default();

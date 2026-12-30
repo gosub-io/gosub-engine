@@ -417,6 +417,7 @@ impl Css3<'_> {
                     break;
                 }
                 TokenType::Comma => {
+                    // Nor is the space on either side of a comma a descendant combinator.
                     space = false;
                     skip_space = true;
 

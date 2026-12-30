@@ -15,6 +15,7 @@ use crate::tokenizer::NumberKind;
 use crate::value_pool::ValuePool;
 use gosub_interface::css3::{CssDropped, CssDroppedKind, CssOrigin};
 use gosub_shared::errors::{CssError, CssResult};
+use gosub_shared::memory::{HeapSize as _, Walk};
 use std::num::IntErrorKind;
 use std::sync::Arc;
 
@@ -102,7 +103,11 @@ fn is_valid_forgiving_argument(parts: &[CssSelectorPart]) -> bool {
 /// Converts the arguments of `:is()` or `:where()`, leaving out the invalid ones: the list is
 /// forgiving, so they drop alone, and they count toward neither matching nor specificity. Each
 /// member converts on its own, so one that fails here (`:nth-of-type(1 of .x)`) drops alone too.
-fn convert_forgiving_selector_list(arguments: Vec<CssNode>, cx: &SelectorContext) -> Vec<Vec<CssSelectorPart>> {
+fn convert_forgiving_selector_list(
+    arguments: Vec<CssNode>,
+    cx: &SelectorContext,
+    parent: Option<&ParentRule>,
+) -> Vec<Vec<CssSelectorPart>> {
     let mut list = vec![];
     for argument in arguments {
         let members = match argument.node_type {
@@ -110,7 +115,7 @@ fn convert_forgiving_selector_list(arguments: Vec<CssNode>, cx: &SelectorContext
             other => vec![CssNode::new(other, argument.location)],
         };
         for member in members {
-            if let Ok(converted) = convert_selector_list(vec![member], false, cx) {
+            if let Ok(converted) = convert_selector_list(vec![member], false, cx, parent) {
                 list.extend(
                     converted
                         .into_iter()
@@ -209,6 +214,7 @@ fn convert_selector_list(
     arguments: Vec<CssNode>,
     relative: bool,
     cx: &SelectorContext,
+    parent: Option<&ParentRule>,
 ) -> CssResult<Vec<Vec<CssSelectorPart>>> {
     let mut out = FlatSelectors::default();
     for argument in arguments {
@@ -216,7 +222,7 @@ fn convert_selector_list(
             NodeType::SelectorList { selectors } => selectors,
             // A single selector with no comma parses as a bare `Selector`.
             NodeType::Selector { children } => {
-                convert_selector_children(children, &mut out, relative, cx)?;
+                convert_selector_children(children, &mut out, relative, cx, parent)?;
                 continue;
             }
             _ => continue,
@@ -224,7 +230,7 @@ fn convert_selector_list(
         // Each selector of the list is a complex selector of its own.
         for selector in selectors {
             if let NodeType::Selector { children } = selector.node_type {
-                convert_selector_children(children, &mut out, relative, cx)?;
+                convert_selector_children(children, &mut out, relative, cx, parent)?;
             }
         }
     }
@@ -234,7 +240,12 @@ fn convert_selector_list(
 
 /// Converts the argument of an `:nth-*()` pseudo-class: `An+B` (or a bare integer), and for
 /// `:nth-child()` and `:nth-last-child()` an optional `of S`.
-fn convert_nth(kind: NthKind, arguments: Vec<CssNode>, cx: &SelectorContext) -> CssResult<NthSelector> {
+fn convert_nth(
+    kind: NthKind,
+    arguments: Vec<CssNode>,
+    cx: &SelectorContext,
+    parent: Option<&ParentRule>,
+) -> CssResult<NthSelector> {
     let Some(NodeType::Nth { nth, selector }) = arguments.into_iter().next().map(|node| node.node_type) else {
         return Err(CssError::new(&format!(":{}() without an argument", kind.name())));
     };
@@ -261,7 +272,7 @@ fn convert_nth(kind: NthKind, arguments: Vec<CssNode>, cx: &SelectorContext) -> 
     let of = match selector {
         Some(_) if kind.of_type() => return Err(CssError::new(&format!(":{}() takes no `of`", kind.name()))),
         Some(selector) => {
-            let list = convert_selector_list(vec![*selector], false, cx)?;
+            let list = convert_selector_list(vec![*selector], false, cx, parent)?;
             if holds_pseudo_element(&list) {
                 return Err(CssError::new(&format!(":{}() of a pseudo-element", kind.name())));
             }
@@ -655,11 +666,14 @@ impl FlatSelectors {
 
 /// Convert the children of one `Selector` AST node into complex selectors, appended to `out`. A
 /// comma ends one and starts the next. An error when any of them is invalid.
+///
+/// `parent` is the style rule the selector is nested in, which is what `&` stands for.
 fn convert_selector_children(
     children: Vec<CssNode>,
     out: &mut FlatSelectors,
     relative: bool,
     cx: &SelectorContext,
+    parent: Option<&ParentRule>,
 ) -> CssResult<()> {
     // One part per node but the commas, so the list is sized here rather than doubled into
     // place: `CssSelector` keeps this vector as it is given it, and the slots a doubling claimed
@@ -726,21 +740,25 @@ fn convert_selector_children(
                 // nothing.
                 if let NodeType::Function { name, arguments } = value.node_type {
                     if name.eq_ignore_ascii_case("not") {
-                        let list = convert_selector_list(arguments, false, cx)?;
+                        let list = convert_selector_list(arguments, false, cx, parent)?;
                         if holds_pseudo_element(&list) {
                             return Err(CssError::new("Invalid selector: :not() of a pseudo-element"));
                         }
                         CssSelectorPart::Not(list)
                     } else if let Some(kind) = NthKind::from_name(&name) {
-                        CssSelectorPart::Nth(Box::new(convert_nth(kind, arguments, cx)?))
+                        CssSelectorPart::Nth(Box::new(convert_nth(kind, arguments, cx, parent)?))
                     } else if name.eq_ignore_ascii_case("lang") {
                         CssSelectorPart::Lang(convert_lang_ranges(arguments)?)
                     } else if name.eq_ignore_ascii_case("is") || name.eq_ignore_ascii_case("matches") {
-                        CssSelectorPart::Is(convert_forgiving_selector_list(arguments, cx))
+                        CssSelectorPart::Is(convert_forgiving_selector_list(arguments, cx, parent))
                     } else if name.eq_ignore_ascii_case("where") {
-                        CssSelectorPart::Where(convert_forgiving_selector_list(arguments, cx))
+                        CssSelectorPart::Where(convert_forgiving_selector_list(arguments, cx, parent))
                     } else if name.eq_ignore_ascii_case("has") {
-                        let list = convert_selector_list(arguments, true, cx)?;
+                        // Rebuilding the parent costs a copy of it, so only for an argument that uses it.
+                        let uses_parent = arguments.iter().any(|argument| count_nesting(argument) > 0);
+                        let inside = parent.filter(|_| uses_parent).map(ParentRule::inside_has);
+                        let parent = inside.as_ref().or(parent);
+                        let list = convert_selector_list(arguments, true, cx, parent)?;
                         // Neither a pseudo-element nor another `:has()` may be inside one
                         // (Selectors L4 §4.5).
                         if holds_pseudo_element(&list) || list.iter().any(|complex| holds_has(complex)) {
@@ -752,7 +770,9 @@ fn convert_selector_children(
                     } else if name.eq_ignore_ascii_case("host") {
                         // `:host(<selector>)` - the condition is matched against the host
                         // element itself, so it has to stay structured like `:not()`'s.
-                        CssSelectorPart::Host(Some(one_compound(convert_selector_list(arguments, false, cx)?)?))
+                        CssSelectorPart::Host(Some(one_compound(convert_selector_list(
+                            arguments, false, cx, parent,
+                        )?)?))
                     } else {
                         // Any other functional pseudo-class keeps its serialized form, which is
                         // what the matcher's name-based arms expect.
@@ -778,7 +798,7 @@ fn convert_selector_children(
                 // pseudo-element is still matched by name alone.
                 match arguments {
                     Some(args) if value.eq_ignore_ascii_case("slotted") => {
-                        CssSelectorPart::Slotted(one_compound(convert_selector_list(vec![*args], false, cx)?)?)
+                        CssSelectorPart::Slotted(one_compound(convert_selector_list(vec![*args], false, cx, parent)?)?)
                     }
                     _ => CssSelectorPart::PseudoElement(value),
                 }
@@ -820,6 +840,27 @@ fn convert_selector_children(
                     case_insensitive: flags.eq_ignore_ascii_case("i"),
                 }))
             }
+            NodeType::NestingSelector => match parent {
+                // A type selector comes first in its compound, so a parent that starts with one
+                // goes in an `:is()` where the `&` is not first: `.c&` under `div` is `.c:is(div)`.
+                Some(parent)
+                    if matches!(
+                        parent.reference.first(),
+                        Some(CssSelectorPart::Type(_) | CssSelectorPart::Universal)
+                    ) && out.parts[out.open..].last().is_some_and(
+                        |part| !matches!(part, CssSelectorPart::Combinator(c) if *c != Combinator::Namespace),
+                    ) =>
+                {
+                    CssSelectorPart::Is(vec![parent.reference.clone()])
+                }
+                Some(parent) => {
+                    out.parts.extend_from_slice(&parent.reference);
+                    continue;
+                }
+                // Outside every style rule `&` means `:scope`, which in a stylesheet is the root
+                // element, and it adds no specificity (css-nesting-1 §3).
+                None => CssSelectorPart::Where(vec![vec![CssSelectorPart::PseudoClass("root".into())]]),
+            },
             NodeType::Comma => {
                 out.close(relative, cx.user_agent)?;
                 continue;
@@ -839,13 +880,275 @@ fn convert_selector_children(
     out.close(relative, cx.user_agent)
 }
 
-/// Build one style rule from its prelude and block, or `None` when the rule is invalid.
+/// A style rule as the rules nested in it see it: the selector `&` stands for.
 ///
-/// Every way this returns `None` is a rule that contributes nothing and nothing more: an invalid
-/// selector list invalidates the style rule it belongs to and leaves the rest of the sheet
-/// standing (css-syntax-3 §9, selectors-4 §3.9). It used to abandon the whole stylesheet, so a
-/// single selector this converter has no arm for - a bare number, dimension or percentage in a
-/// compound, or the nesting selector `&` - cost a page every rule its sheet had.
+/// Nested rules are flattened while the sheet is built, so `.a { &:hover {} .b {} }` reaches the
+/// cascade as `.a:hover` and `.a .b` and nothing past the converter knows about nesting. `&` is
+/// defined as `:is(<the parent's selector list>)` (css-nesting-1 §3). A parent with one complex
+/// selector is written out instead where that means the same: it has the same specificity, and
+/// the rule index and the ancestor filter can read a class that is not wrapped in `:is()`.
+struct ParentRule {
+    /// The parent's selector list, for declarations that follow a nested rule.
+    selector: CssSelector,
+    /// What `&` stands for at the start of a nested selector.
+    leading: Vec<CssSelectorPart>,
+    /// What `&` stands for everywhere else. It differs from `leading` when the parent has a
+    /// combinator: in `.x &` under `.a .b`, `.x` may sit above, below or on the `.a`.
+    reference: Vec<CssSelectorPart>,
+    /// How many bytes one use of the parent's selector copies.
+    weight: usize,
+}
+
+impl ParentRule {
+    fn new(selector: CssSelector) -> Self {
+        // `:is()` cannot represent a pseudo-element, and neither can `&`. A list left empty
+        // matches nothing, which is what a rule nested in `.a::before` should match.
+        let mut complexes: Vec<Vec<CssSelectorPart>> = selector
+            .complexes()
+            .filter(|complex| is_valid_forgiving_argument(complex))
+            .map(<[_]>::to_vec)
+            .collect();
+
+        let (leading, reference) = if selector.complex_count() == 1 && complexes.len() == 1 {
+            let own = complexes.remove(0);
+            let reference = if own.iter().any(|part| matches!(part, CssSelectorPart::Combinator(_))) {
+                vec![CssSelectorPart::Is(vec![own.clone()])]
+            } else {
+                own.clone()
+            };
+            (own, reference)
+        } else {
+            let list = vec![CssSelectorPart::Is(complexes)];
+            (list.clone(), list)
+        };
+        let mut walk = Walk::new();
+        selector.heap_size(&mut walk);
+        let weight = walk.owned();
+
+        Self {
+            selector,
+            leading,
+            reference,
+            weight,
+        }
+    }
+
+    /// The parent as `&` means it inside `:has()`. A `:has()` cannot hold another one, so a parent
+    /// selector with a `:has()` matches nothing there and has no specificity, as one with a
+    /// pseudo-element does everywhere (<https://github.com/w3c/csswg-drafts/issues/9600>).
+    fn inside_has(&self) -> Self {
+        Self::new(CssSelector::new(
+            self.selector.complexes().filter_map(without_has).collect(),
+        ))
+    }
+}
+
+/// `parts` with every selector that holds a `:has()` taken out of its `:is()` and `:where()`
+/// lists, or `None` when a `:has()` stands anywhere else, which leaves nothing to match.
+fn without_has(parts: &[CssSelectorPart]) -> Option<Vec<CssSelectorPart>> {
+    let forgiving = |list: &[Vec<CssSelectorPart>]| list.iter().filter_map(|complex| without_has(complex)).collect();
+    // One invalid selector invalidates a list that is not forgiving, but it may hold one that is.
+    let strict =
+        |list: &[Vec<CssSelectorPart>]| -> Option<Vec<_>> { list.iter().map(|complex| without_has(complex)).collect() };
+    parts
+        .iter()
+        .map(|part| {
+            Some(match part {
+                CssSelectorPart::Has(_) => return None,
+                CssSelectorPart::Is(list) => CssSelectorPart::Is(forgiving(list)),
+                CssSelectorPart::Where(list) => CssSelectorPart::Where(forgiving(list)),
+                CssSelectorPart::Not(list) => CssSelectorPart::Not(strict(list)?),
+                CssSelectorPart::Host(Some(list)) => CssSelectorPart::Host(Some(strict(list)?)),
+                CssSelectorPart::Nth(nth) => {
+                    let mut nth = nth.clone();
+                    if let Some(list) = &mut nth.of {
+                        *list = strict(list)?;
+                    }
+                    CssSelectorPart::Nth(nth)
+                }
+                _ => part.clone(),
+            })
+        })
+        .collect()
+}
+
+/// How many bytes nested style rules may still copy from their parents.
+///
+/// Every `&` copies the parent's selector, so `&& { && { ... } }` doubles it at each level and a
+/// few dozen bytes would ask for gigabytes. It is bytes that are counted and not parts, because a
+/// part can hold a name of any length. A rule past the budget is dropped.
+///
+/// Declarations that follow a nested rule copy the parent's selector too, for a rule of their own.
+/// They have an allowance of their own as well: their rule was accepted, so they are not to be lost
+/// because of what is nested in it or in the rules before it.
+///
+/// The budget grows with the source, so that what a page can ask for is bounded by what it sends,
+/// in however many sheets it sends it. Real sheets copy about as many bytes as they have, and one
+/// written to be as dense as possible, with a hundred rules nested in a list of sixty selectors,
+/// about 500 times as many.
+pub(crate) struct NestingBudget {
+    /// For the selectors of nested rules.
+    selectors: Allowance,
+    /// For the selectors of declarations that follow a nested rule.
+    declarations: Allowance,
+}
+
+impl NestingBudget {
+    /// For any sheet, however short.
+    const BASE: usize = 64 << 10;
+    /// For each byte of its source.
+    const PER_SOURCE_BYTE: usize = 1024;
+    /// For one sheet, however long.
+    const PER_SHEET: usize = 64 << 20;
+    /// A parent's selector up to this size is free for its declarations. They take at least as many
+    /// bytes to write as a short rule, and with a selector this small they cost no more than one.
+    const SMALL: usize = 512;
+
+    /// The budget of a sheet with `source_len` bytes of source.
+    pub(crate) fn new(source_len: usize) -> Self {
+        let sheet = source_len
+            .saturating_mul(Self::PER_SOURCE_BYTE)
+            .saturating_add(Self::BASE)
+            .min(Self::PER_SHEET);
+        let mut budget = Self {
+            selectors: Allowance { rule: 0, sheet },
+            declarations: Allowance { rule: 0, sheet },
+        };
+        budget.next_rule();
+        budget
+    }
+
+    /// Start the next outermost rule.
+    fn next_rule(&mut self) {
+        self.selectors.next_rule();
+        self.declarations.next_rule();
+    }
+
+    /// Take the `bytes` that a nested rule's selector copies.
+    fn charge_selector(&mut self, bytes: usize) -> CssResult<()> {
+        self.selectors.charge(bytes)
+    }
+
+    /// Take the `bytes` of a parent's selector for declarations that follow a nested rule.
+    fn charge_declarations(&mut self, bytes: usize) -> CssResult<()> {
+        if bytes <= Self::SMALL {
+            return Ok(());
+        }
+        self.declarations.charge(bytes)
+    }
+}
+
+/// One part of a [`NestingBudget`], in bytes.
+struct Allowance {
+    /// What the outermost style rule being converted has left.
+    rule: usize,
+    /// What the whole sheet has left.
+    sheet: usize,
+}
+
+impl Allowance {
+    /// For what is nested in one outermost rule.
+    const PER_RULE: usize = 8 << 20;
+
+    /// Start the next outermost rule. It gets half of what the sheet has left at most, so that one
+    /// runaway rule does not take the rules after it along.
+    fn next_rule(&mut self) {
+        self.rule = Self::PER_RULE.min(self.sheet / 2);
+    }
+
+    /// Take `bytes`, or fail and take nothing when there are not that many.
+    fn charge(&mut self, bytes: usize) -> CssResult<()> {
+        if bytes > self.rule.min(self.sheet) {
+            return Err(CssError::new("Nested selectors expand to too much"));
+        }
+        self.rule -= bytes;
+        self.sheet -= bytes;
+        Ok(())
+    }
+}
+
+/// How many times `&` occurs in a selector node, at any depth: `:not(&)` contains it too.
+fn count_nesting(node: &CssNode) -> usize {
+    let in_all = |nodes: &[CssNode]| nodes.iter().map(count_nesting).sum();
+    match &node.node_type {
+        NodeType::NestingSelector => 1,
+        NodeType::Selector { children } => in_all(children),
+        NodeType::SelectorList { selectors } => in_all(selectors),
+        NodeType::PseudoClassSelector { value } => count_nesting(value),
+        NodeType::Function { arguments, .. } => in_all(arguments),
+        NodeType::PseudoElementSelector { arguments, .. } => arguments.as_deref().map_or(0, count_nesting),
+        NodeType::Nth { selector, .. } => selector.as_deref().map_or(0, count_nesting),
+        _ => 0,
+    }
+}
+
+/// The selector list of a rule nested in `parent`, as [`convert_selectors`] gives a top-level
+/// one.
+fn convert_nested_selectors(
+    selectors: Vec<CssNode>,
+    parent: &ParentRule,
+    cx: &SelectorContext,
+    budget: &mut NestingBudget,
+) -> CssResult<Option<CssSelector>> {
+    let mut parts = FlatSelectors::default();
+    for node in selectors {
+        let NodeType::Selector { children } = node.node_type else {
+            continue;
+        };
+        convert_nested_selector(children, parent, cx, budget, &mut parts)?;
+    }
+    Ok(parts.into_selector())
+}
+
+/// Convert the selector list of a rule nested in `parent`, one complex selector at a time.
+///
+/// Each is a relative selector (css-nesting-1 §3.1): one that starts with a combinator, or that
+/// has no `&` anywhere, gets the parent in front of it, so `> .b` is `& > .b` and `.b` is `& .b`.
+/// The parts are checked once the parent is in, as a top-level selector's are: a type selector
+/// or `*` comes first in its compound, and `&` does not change that, so `div&` is valid and
+/// `&div` is not (css-nesting-1 §3).
+fn convert_nested_selector(
+    children: Vec<CssNode>,
+    parent: &ParentRule,
+    cx: &SelectorContext,
+    budget: &mut NestingBudget,
+    out: &mut FlatSelectors,
+) -> CssResult<()> {
+    let mut complexes = vec![vec![]];
+    for node in children {
+        if matches!(node.node_type, NodeType::Comma) {
+            complexes.push(vec![]);
+        } else if let Some(complex) = complexes.last_mut() {
+            complex.push(node);
+        }
+    }
+
+    for mut complex in complexes {
+        // `.b,,.c` or a prelude with nothing in it, which invalidates the list as it does at the
+        // top level.
+        let Some(first) = complex.first() else {
+            return Err(CssError::new("Invalid selector: empty selector"));
+        };
+
+        let uses: usize = complex.iter().map(count_nesting).sum();
+        let explicit = matches!(first.node_type, NodeType::NestingSelector);
+        let relative = matches!(first.node_type, NodeType::Combinator { .. });
+        let implied = relative || uses == 0;
+        budget.charge_selector(parent.weight.saturating_mul(uses + usize::from(implied)))?;
+
+        if explicit || implied {
+            out.parts.extend_from_slice(&parent.leading);
+        }
+        if explicit {
+            complex.remove(0);
+        } else if implied && !relative {
+            out.parts.push(CssSelectorPart::Combinator(Combinator::Descendant));
+        }
+        convert_selector_children(complex, out, false, cx, Some(parent))?;
+    }
+    Ok(())
+}
+
 /// A location's line as the `u32` a [`CssDropped`] carries.
 fn line_of(location: &gosub_shared::byte_stream::Location) -> u32 {
     u32::try_from(location.line).unwrap_or(u32::MAX)
@@ -873,141 +1176,183 @@ pub(crate) fn convert_selectors(selectors: Vec<CssNode>, cx: &SelectorContext) -
         let NodeType::Selector { children } = node.node_type else {
             continue;
         };
-        convert_selector_children(children, &mut parts, false, cx)?;
+        convert_selector_children(children, &mut parts, false, cx, None)?;
     }
     Ok(parts.into_selector())
 }
 
-#[allow(clippy::too_many_arguments, reason = "one fact per argument")]
+/// Add one style rule to the sheet from its prelude and block, and the rules nested in it after
+/// it. An invalid rule adds nothing. Whether the rule itself was added.
+///
+/// It adds nothing and does nothing more: an invalid selector list invalidates the style rule it
+/// belongs to and leaves the rest of the sheet standing (css-syntax-3 §9, selectors-4 §3.9). It
+/// used to abandon the whole stylesheet, so a single selector this converter has no arm for - a
+/// bare number, dimension or percentage in a compound - cost a page every rule its sheet had.
 fn collect_rule(
-    pool: &mut ValuePool,
-    dropped: &mut Vec<CssDropped>,
-    cx: &SelectorContext,
+    sheet: &mut SheetParts<'_>,
     line: u32,
     prelude: Option<Box<CssNode>>,
     block: Option<Box<CssNode>>,
-    media: Option<&MediaConditions>,
-    layer: Option<u32>,
-) -> Option<CssRule> {
+    scope: Scope<'_>,
+) -> bool {
     // The parser gives every style rule a selector list; a rule without one would match nothing.
-    let NodeType::SelectorList { selectors } = prelude?.node_type else {
-        return None;
+    let Some(NodeType::SelectorList { selectors }) = prelude.map(|node| node.node_type) else {
+        return false;
     };
 
-    let selector = match convert_selectors(selectors, cx) {
-        Ok(selector) => selector?,
+    let selector = match scope.parent {
+        Some(parent) => convert_nested_selectors(selectors, parent, sheet.selectors, sheet.nesting_budget),
+        None => convert_selectors(selectors, sheet.selectors),
+    };
+    let selector = match selector {
+        Ok(selector) => selector,
         Err(err) => {
             // One member of a selector list being invalid invalidates the whole list, and so
             // this rule - but only this rule.
             log::debug!("Rule dropped: {err}");
-            drop_here(dropped, CssDroppedKind::InvalidSelector, err.to_string(), line);
+            drop_here(sheet.dropped, CssDroppedKind::InvalidSelector, err.to_string(), line);
+            return false;
+        }
+    };
+    // A selector list with no selector at all would match nothing.
+    let Some(selector) = selector else {
+        return false;
+    };
+
+    let mut rule = CssRule::new(selector, vec![], scope.media.cloned(), scope.layer);
+    rule.line = line;
+
+    let children = match block.map(|block| block.node_type) {
+        Some(NodeType::Block { children }) => children,
+        Some(_) => return false,
+        None => vec![],
+    };
+    // An upper bound, and a close one: a rule's block is declarations and little else. The
+    // alternative is doubling up to 85,136 slots for 37,706 declarations across a sheet.
+    let declarations = children.iter().take_while(|child| is_declaration(child)).count();
+    rule.declarations_mut().reserve_exact(declarations);
+
+    let mut children = children.into_iter();
+    let nested = loop {
+        match children.next() {
+            Some(child) if is_declaration(&child) => {
+                if let Some(declaration) = convert_declaration(sheet.pool, sheet.dropped, child) {
+                    rule.declarations_mut().push(declaration);
+                }
+            }
+            other => break other,
+        }
+    };
+
+    let Some(nested) = nested else {
+        sheet.rules.push(rule);
+        return true;
+    };
+    // The rule goes in before the ones nested in it: they come later in the order of appearance.
+    let parent = ParentRule::new(rule.selector.clone());
+    sheet.rules.push(rule);
+    let scope = Scope {
+        parent: Some(&parent),
+        ..scope
+    };
+    collect_rules(sheet, std::iter::once(nested).chain(children), scope);
+    true
+}
+
+fn is_declaration(node: &CssNode) -> bool {
+    matches!(node.node_type, NodeType::Declaration { .. })
+}
+
+/// Build one declaration, or `None` when it is invalid or `node` is not a declaration.
+fn convert_declaration(pool: &mut ValuePool, dropped: &mut Vec<CssDropped>, node: CssNode) -> Option<CssDeclaration> {
+    let at = line_of(&node.location);
+    let NodeType::Declaration {
+        property,
+        value,
+        important,
+    } = node.node_type
+    else {
+        return None;
+    };
+
+    // A math expression with an ill-spaced `+` or `-` makes the whole declaration
+    // invalid, so it is checked before any value is converted. Dropping only the
+    // offending value would leave `margin: 1px min(1px+ 2px, 9px)` behind as
+    // `margin: 1px`, which is not what the author wrote and not what the cascade
+    // should see.
+    if value.iter().any(|node| !math_spacing_is_valid(node, false)) {
+        drop_here(dropped, CssDroppedKind::InvalidValue, property, at);
+        return None;
+    }
+    // Likewise a bracketed line-name list that is not one: brackets that do not pair
+    // up (`random-item(auto, ])`), or a name css-grid excludes (`[auto]`, `[span]`).
+    if !line_names_are_valid(&value) {
+        drop_here(dropped, CssDroppedKind::InvalidValue, property, at);
+        return None;
+    }
+
+    // Only a custom property can arrive with no value at all (`--x:;`, which the parser
+    // lets through), and for one that is a value: it substitutes to nothing.
+    if value.is_empty() && !property.starts_with("--") {
+        drop_here(dropped, CssDroppedKind::InvalidValue, property, at);
+        return None;
+    }
+
+    // A value already pooled is found from its nodes, so a repeat builds nothing. A lone
+    // prefixed `display` keyword is looked up as the keyword it aliases.
+    let alias = match value.as_slice() {
+        [node] if property.eq_ignore_ascii_case("display") => match &node.node_type {
+            // A quoted `"-webkit-box"` is a string, not the keyword.
+            NodeType::Ident { value } => display_alias(value),
+            _ => None,
+        },
+        _ => None,
+    };
+    let value = pool.get_or_build(value, alias, |value| {
+        // Convert the nodes into CSS Values. A component value that does not convert
+        // makes the declaration invalid (css-syntax-3 §9), so it is dropped whole: keeping
+        // the tokens that did convert would leave `margin: 1px <unconvertible>` behind as
+        // `margin: 1px`, which is not what the author wrote. A single component value, the
+        // common case, is converted on its own rather than through a list of one.
+        let value = match <[CssNode; 1]>::try_from(value) {
+            Ok([node]) => CssValue::parse_ast_node(node),
+            Err(nodes) => {
+                let mut values = Vec::with_capacity(nodes.len());
+                nodes
+                    .into_iter()
+                    .try_for_each(|node| CssValue::parse_ast_node(node).map(|value| values.push(value)))
+                    .map(|()| CssValue::List(values))
+            }
+        }?;
+        // The four prefixed `display` keywords the Compatibility Standard requires are
+        // the standard values they alias. Resolved here so that every reader of a
+        // stylesheet - the cascade and the CSSOM alike - sees the value they mean.
+        Ok::<_, CssError>(resolve_display_alias(&property, value))
+    });
+    // One allocation per *distinct* value in the sheet, shared from here on by every rule
+    // that writes it and every element those rules match.
+    let value = match value {
+        Ok(value) => value,
+        Err(err) => {
+            log::debug!("Declaration dropped, {property}: {err}");
+            drop_here(dropped, CssDroppedKind::InvalidValue, property, at);
             return None;
         }
     };
 
-    let mut rule = CssRule::new(selector, vec![], media.cloned(), layer);
-    rule.line = line;
-
-    if let Some(declaration) = block {
-        let NodeType::Block { children } = declaration.node_type else {
-            return None;
-        };
-        // An upper bound, and a close one: a rule's block is declarations and little else. The
-        // alternative is doubling up to 85,136 slots for 37,706 declarations across a sheet.
-        rule.declarations_mut().reserve_exact(children.len());
-        for declaration in children {
-            let at = line_of(&declaration.location);
-            let NodeType::Declaration {
-                property,
-                value,
-                important,
-            } = declaration.node_type
-            else {
-                continue;
-            };
-
-            // A math expression with an ill-spaced `+` or `-` makes the whole declaration
-            // invalid, so it is checked before any value is converted. Dropping only the
-            // offending value would leave `margin: 1px min(1px+ 2px, 9px)` behind as
-            // `margin: 1px`, which is not what the author wrote and not what the cascade
-            // should see.
-            if value.iter().any(|node| !math_spacing_is_valid(node, false)) {
-                drop_here(dropped, CssDroppedKind::InvalidValue, property, at);
-                continue;
-            }
-            // Likewise a bracketed line-name list that is not one: brackets that do not pair
-            // up (`random-item(auto, ])`), or a name css-grid excludes (`[auto]`, `[span]`).
-            if !line_names_are_valid(&value) {
-                drop_here(dropped, CssDroppedKind::InvalidValue, property, at);
-                continue;
-            }
-
-            // Only a custom property can arrive with no value at all (`--x:;`, which the parser
-            // lets through), and for one that is a value: it substitutes to nothing.
-            if value.is_empty() && !property.starts_with("--") {
-                drop_here(dropped, CssDroppedKind::InvalidValue, property, at);
-                continue;
-            }
-
-            // A value already pooled is found from its nodes, so a repeat builds nothing. A lone
-            // prefixed `display` keyword is looked up as the keyword it aliases.
-            let alias = match value.as_slice() {
-                [node] if property.eq_ignore_ascii_case("display") => match &node.node_type {
-                    // A quoted `"-webkit-box"` is a string, not the keyword.
-                    NodeType::Ident { value } => display_alias(value),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let value = pool.get_or_build(value, alias, |value| {
-                // Convert the nodes into CSS Values. A component value that does not convert
-                // makes the declaration invalid (css-syntax-3 §9), so it is dropped whole: keeping
-                // the tokens that did convert would leave `margin: 1px <unconvertible>` behind as
-                // `margin: 1px`, which is not what the author wrote. A single component value, the
-                // common case, is converted on its own rather than through a list of one.
-                let value = match <[CssNode; 1]>::try_from(value) {
-                    Ok([node]) => CssValue::parse_ast_node(node),
-                    Err(nodes) => {
-                        let mut values = Vec::with_capacity(nodes.len());
-                        nodes
-                            .into_iter()
-                            .try_for_each(|node| CssValue::parse_ast_node(node).map(|value| values.push(value)))
-                            .map(|()| CssValue::List(values))
-                    }
-                }?;
-                // The four prefixed `display` keywords the Compatibility Standard requires are
-                // the standard values they alias. Resolved here so that every reader of a
-                // stylesheet - the cascade and the CSSOM alike - sees the value they mean.
-                Ok::<_, CssError>(resolve_display_alias(&property, value))
-            });
-            // One allocation per *distinct* value in the sheet, shared from here on by every rule
-            // that writes it and every element those rules match.
-            let value = match value {
-                Ok(value) => value,
-                Err(err) => {
-                    log::debug!("Declaration dropped, {property}: {err}");
-                    drop_here(dropped, CssDroppedKind::InvalidValue, property, at);
-                    continue;
-                }
-            };
-
-            let property: crate::stylesheet::PropertyName = property.as_str().into();
-            // A property with no definition is dropped by the expansion; said here, where the
-            // line is known and every rule is seen, not only those an element uses.
-            if !property.is_custom() && property.id().is_none() {
-                drop_here(dropped, CssDroppedKind::UnknownProperty, property.as_str(), at);
-            }
-            rule.declarations_mut().push(CssDeclaration {
-                // Resolved to an id here, once, rather than by name on every rule expansion
-                // and every element a pending declaration reaches.
-                property,
-                value,
-                important,
-            });
-        }
+    let property: crate::stylesheet::PropertyName = property.as_str().into();
+    // A property with no definition is dropped by the expansion; said here, where the
+    // line is known and every rule is seen, not only those an element uses.
+    if !property.is_custom() && property.id().is_none() {
+        drop_here(dropped, CssDroppedKind::UnknownProperty, property.as_str(), at);
     }
-
-    Some(rule)
+    Some(CssDeclaration {
+        // Resolved to an id here, once, rather than by name on every rule expansion
+        // and every element a pending declaration reaches.
+        property,
+        value,
+        important,
+    })
 }
 
 /// The prefixed `display` values the Compatibility Standard requires every engine to support,
@@ -1138,8 +1483,8 @@ fn register_layer(layers: &mut Vec<String>, name: &str) -> u32 {
 }
 
 /// What converting a sheet's nodes accumulates, gathered so the walk carries one thing rather
-/// than six. The media conditions and the current layer are not here: they are scoped to the branch
-/// being walked rather than to the sheet.
+/// than nine. The media conditions, the current layer and the parent rule are not here: they are
+/// scoped to the branch being walked rather than to the sheet, so they are in [`Scope`].
 struct SheetParts<'a> {
     pool: &'a mut ValuePool,
     dropped: &'a mut Vec<CssDropped>,
@@ -1149,40 +1494,83 @@ struct SheetParts<'a> {
     property_rules: &'a mut Vec<PropertyRule>,
     layers: &'a mut Vec<String>,
     selectors: &'a mut SelectorContext,
+    nesting_budget: &'a mut NestingBudget,
 }
 
-/// Walk a stylesheet's top-level nodes, flattening at-rules into a single rule list.
+/// What encloses the node being walked. A top-level node is in none of these.
+#[derive(Clone, Copy, Default)]
+struct Scope<'a> {
+    /// The `@media` conditions, outermost first.
+    media: Option<&'a MediaConditions>,
+    /// The cascade layer, as an index into [`SheetParts::layers`].
+    layer: Option<u32>,
+    /// The style rule, when the node is nested in one.
+    parent: Option<&'a ParentRule>,
+}
+
+/// Walk a list of nodes, flattening at-rules and nested rules into a single rule list.
 ///
-/// `media` is the `@media` conditions currently in scope, outermost first; every rule collected
-/// under them shares the list, and it is evaluated against the live
-/// [`MediaEnvironment`](crate::media_query::MediaEnvironment) at match time rather than here.
-fn collect_rules(sheet: &mut SheetParts<'_>, nodes: Vec<CssNode>, media: Option<&MediaConditions>, layer: Option<u32>) {
+/// Every rule collected under the `@media` conditions in `scope` shares the list of them, and it
+/// is evaluated against the live [`MediaEnvironment`](crate::media_query::MediaEnvironment) at
+/// match time rather than here.
+///
+/// Inside a style rule the list can hold declarations: those after a nested rule, or directly in
+/// a nested `@media`. Each run of them is a rule of its own with the parent's selector, in the
+/// place it was written, so it wins over the nested rules before it (css-nesting-1 §4.1).
+fn collect_rules(sheet: &mut SheetParts<'_>, nodes: impl IntoIterator<Item = CssNode>, scope: Scope<'_>) {
+    let mut run: Option<CssRule> = None;
     for node in nodes {
-        collect_node(sheet, node, media, layer);
+        let Some(parent) = scope.parent.filter(|_| is_declaration(&node)) else {
+            sheet.rules.extend(run.take());
+            collect_node(sheet, node, scope);
+            continue;
+        };
+
+        let line = line_of(&node.location);
+        let Some(declaration) = convert_declaration(sheet.pool, sheet.dropped, node) else {
+            continue;
+        };
+        if run.is_none() {
+            if let Err(err) = sheet.nesting_budget.charge_declarations(parent.weight) {
+                drop_here(sheet.dropped, CssDroppedKind::InvalidSelector, err.to_string(), line);
+                continue;
+            }
+        }
+        run.get_or_insert_with(|| {
+            let mut rule = CssRule::new(parent.selector.clone(), vec![], scope.media.cloned(), scope.layer);
+            rule.line = line;
+            rule
+        })
+        .declarations_mut()
+        .push(declaration);
     }
+    sheet.rules.extend(run);
 }
 
 /// One node of [`collect_rules`]; called directly for a top-level node, which comes alone.
-fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaConditions>, layer: Option<u32>) {
+fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, scope: Scope<'_>) {
     let line = line_of(&node.location);
+    let Scope { media, layer, parent } = scope;
     // Whether this node is a rule that has to follow every `@namespace` rule. One that is
     // dropped as invalid does not count, as it is ignored (css-syntax-3 §5.4.1, css-namespaces-3
     // §2.1).
     let ends_namespaces = match node.node_type {
         NodeType::Rule { prelude, block } => {
-            let rule = collect_rule(
-                sheet.pool,
+            if parent.is_none() {
+                sheet.nesting_budget.next_rule();
+            }
+            collect_rule(sheet, line, prelude, block, scope)
+        }
+        // Only the conditional group rules and `@layer` blocks nest in a style rule
+        // (css-nesting-1 §3.2). An `@import` or `@font-face` there is invalid.
+        NodeType::AtRule { name, block, .. } if parent.is_some() && !(block.is_some() && nests_in_a_rule(&name)) => {
+            drop_here(
                 sheet.dropped,
-                sheet.selectors,
+                CssDroppedKind::UnsupportedAtRule,
+                format!("@{name}"),
                 line,
-                prelude,
-                block,
-                media,
-                layer,
             );
-            let kept = rule.is_some();
-            sheet.rules.extend(rule);
-            kept
+            false
         }
         NodeType::AtRule {
             name,
@@ -1200,7 +1588,11 @@ fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaC
                     .flat_map(|outer| outer.iter().cloned())
                     .chain(std::iter::once(Arc::new(list)))
                     .collect();
-                collect_rules(sheet, children, Some(&inner), layer);
+                let scope = Scope {
+                    media: Some(&inner),
+                    ..scope
+                };
+                collect_rules(sheet, children, scope);
             }
             true
         }
@@ -1243,7 +1635,7 @@ fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaC
                     // one flattens away exactly like `@layer`.
                     if SupportsCondition::parse(condition).matches() {
                         if let NodeType::Block { children } = block.node_type {
-                            collect_rules(sheet, children, media, layer);
+                            collect_rules(sheet, children, scope);
                         }
                     }
                     true
@@ -1263,16 +1655,25 @@ fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaC
             // A nested `@layer b` inside `@layer a` is the layer `a.b`.
             let outer = layer.and_then(|index| sheet.layers.get(index as usize)).cloned();
             let declared = prelude.as_deref().map_or_else(Vec::new, layer_names);
-            // At most one name may be given when there is a block; an anonymous layer is
-            // its own layer every time, and cannot be reopened, so it gets a name no
-            // author-written `@layer` can collide with.
-            let name = match declared.first() {
-                Some(name) => qualify_layer(outer.as_deref(), name),
-                None => format!("%anonymous-{}", sheet.layers.len()),
-            };
-            let inner = register_layer(sheet.layers, &name);
+            // At most one name may be given when there is a block.
+            if declared.len() > 1 {
+                drop_here(sheet.dropped, CssDroppedKind::UnsupportedAtRule, "@layer", line);
+                return;
+            }
+            // An anonymous layer is its own layer every time, and cannot be reopened, so it gets
+            // a name no author-written `@layer` can collide with. It sits inside `outer` all the
+            // same.
+            let name = declared
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| format!("%anonymous-{}", sheet.layers.len()));
+            let inner = register_layer(sheet.layers, &qualify_layer(outer.as_deref(), &name));
             if let NodeType::Block { children } = block.node_type {
-                collect_rules(sheet, children, media, Some(inner));
+                let scope = Scope {
+                    layer: Some(inner),
+                    ..scope
+                };
+                collect_rules(sheet, children, scope);
             }
             true
         }
@@ -1403,6 +1804,13 @@ fn namespace_declaration(prelude: &CssNode) -> Option<(Option<CompactString>, Co
         NodeType::Url { url } | NodeType::String { value: url } => Some((prefix, url.clone())),
         _ => None,
     }
+}
+
+/// Whether this at-rule can hold style rules and declarations inside a style rule.
+fn nests_in_a_rule(name: &str) -> bool {
+    ["media", "supports", "layer"]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
 }
 
 /// Build a [`PropertyRule`] from an `@property` rule, or `None` when the rule is invalid
@@ -1675,14 +2083,15 @@ fn collect_src_entries(value: &CssValue, out: &mut Vec<SrcEntry>) {
 /// The streaming counterpart of [`convert_ast_to_stylesheet`]: the parser hands over each rule
 /// as it finishes it, the rule's nodes are converted here, and the caller drops them before the
 /// next rule is parsed. `rules` accumulates across calls, which is what keeps `@import`'s "only
-/// before any style rule" check honest, and so do `layers` and the `@namespace` prefixes in
-/// `selectors`. A top-level node starts outside every `@media`.
+/// before any style rule" check honest, and so do `layers`, the `@namespace` prefixes in
+/// `selectors` and `nesting_budget`. A top-level node starts outside every `@media`.
 pub(crate) fn convert_node_into(
     node: CssNode,
     sheet: &mut CssStylesheet,
     layers: &mut Vec<String>,
     pool: &mut ValuePool,
     selectors: &mut SelectorContext,
+    nesting_budget: &mut NestingBudget,
 ) {
     let mut parts = SheetParts {
         pool,
@@ -1693,8 +2102,9 @@ pub(crate) fn convert_node_into(
         property_rules: &mut sheet.property_rules,
         layers,
         selectors,
+        nesting_budget,
     };
-    collect_node(&mut parts, node, None, None);
+    collect_node(&mut parts, node, Scope::default());
 }
 
 /// Whether any declaration in the sheet uses a viewport-relative unit; see
@@ -1716,6 +2126,8 @@ pub fn convert_ast_to_stylesheet(css_ast: CssNode, origin: CssOrigin, url: &str)
 
     let mut layers = Vec::new();
     let mut pool = ValuePool::default();
+    // The tree does not say how long its source was, so nested rules get the least there is.
+    let mut nesting_budget = NestingBudget::new(0);
     let mut parts = SheetParts {
         pool: &mut pool,
         dropped: &mut sheet.dropped,
@@ -1725,8 +2137,9 @@ pub fn convert_ast_to_stylesheet(css_ast: CssNode, origin: CssOrigin, url: &str)
         property_rules: &mut sheet.property_rules,
         layers: &mut layers,
         selectors: &mut SelectorContext::new(origin),
+        nesting_budget: &mut nesting_budget,
     };
-    collect_rules(&mut parts, children, None, None);
+    collect_rules(&mut parts, children, Scope::default());
     sheet.layers = layers;
     // Recorded once here rather than asked per resize: a sheet using `vw`/`vh` must be
     // restyled whenever the viewport changes, while one that does not can keep its cached
@@ -3606,5 +4019,657 @@ mod tests {
                 CssValue::String("black".into())
             ])
         );
+    }
+
+    /// The nesting tests' stylesheet, parsed the way a page's is.
+    fn nested(css: &str) -> CssStylesheet {
+        Css3::parse_str(
+            css,
+            ParserConfig {
+                ignore_errors: true,
+                ..Default::default()
+            },
+            CssOrigin::Author,
+            "test.css",
+        )
+        .unwrap()
+    }
+
+    /// Selector parts as the text that would produce them.
+    fn text(parts: &[CssSelectorPart]) -> String {
+        let list = |name: &str, list: &[Vec<CssSelectorPart>]| {
+            let members: Vec<String> = list.iter().map(|complex| text(complex)).collect();
+            format!(":{name}({})", members.join(", "))
+        };
+        parts
+            .iter()
+            .map(|part| match part {
+                CssSelectorPart::Universal => "*".to_string(),
+                CssSelectorPart::Type(name) => name.to_string(),
+                CssSelectorPart::Class(name) => format!(".{name}"),
+                CssSelectorPart::Id(name) => format!("#{name}"),
+                CssSelectorPart::PseudoClass(name) => format!(":{name}"),
+                CssSelectorPart::PseudoElement(name) => format!("::{name}"),
+                CssSelectorPart::Combinator(Combinator::Descendant) => " ".to_string(),
+                CssSelectorPart::Combinator(Combinator::Child) => " > ".to_string(),
+                CssSelectorPart::Combinator(Combinator::NextSibling) => " + ".to_string(),
+                CssSelectorPart::Combinator(Combinator::SubsequentSibling) => " ~ ".to_string(),
+                CssSelectorPart::Is(members) => list("is", members),
+                CssSelectorPart::Where(members) => list("where", members),
+                CssSelectorPart::Not(members) => list("not", members),
+                CssSelectorPart::Has(members) => list("has", members),
+                CssSelectorPart::Host(None) => ":host".to_string(),
+                CssSelectorPart::Attribute(attribute) => format!("[{}]", attribute.name),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// Every rule as `selector { property ... }`, in order, leaving out the ones with no
+    /// declarations.
+    fn flattened(css: &str) -> Vec<String> {
+        nested(css)
+            .rules
+            .iter()
+            .filter(|rule| !rule.declarations().is_empty())
+            .map(|rule| {
+                let selectors: Vec<String> = rule.selector.complexes().map(text).collect();
+                let properties: Vec<&str> = rule.declarations().iter().map(|d| d.property.as_str()).collect();
+                format!("{} {{ {} }}", selectors.join(", "), properties.join(" "))
+            })
+            .collect()
+    }
+
+    /// The selector a rule nested in `parent` ends up with.
+    fn nested_selector(parent: &str, selector: &str) -> String {
+        let rules = flattened(&format!("{parent} {{ {selector} {{ top: 0 }} }}"));
+        assert_eq!(rules.len(), 1, "{parent} {{ {selector} }}: {rules:?}");
+        rules[0].trim_end_matches(" { top }").to_string()
+    }
+
+    /// <https://github.com/gosub-io/gosub-engine/issues/1403>
+    #[test]
+    fn nested_rules_reach_the_stylesheet() {
+        assert_eq!(
+            flattened(".card { color: red; & .title { top: 0 } &:hover { left: 0 } .body { width: 0 } }"),
+            [
+                ".card { color }",
+                ".card .title { top }",
+                ".card:hover { left }",
+                ".card .body { width }",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_nesting_selector_stands_for_the_parent() {
+        for (parent, selector, expected) in [
+            (".a", "&", ".a"),
+            (".a", "&.b", ".a.b"),
+            (".a", "div&", "div.a"),
+            (".a", "& > .b", ".a > .b"),
+            (".a", ".b &", ".b .a"),
+            (".a", "& + &", ".a + .a"),
+            (".a", "&&", ".a.a"),
+            (".a", ":not(&)", ":not(.a)"),
+            (".a", ".b:has(&)", ".b:has( .a)"),
+            (".a", ":is(&, .b) .c", ":is(.a, .b) .c"),
+            // A `:has()` cannot hold another one, so a parent with one matches nothing in there.
+            (".a:has(b)", ".c:has(&)", ".c:has( :is())"),
+            (".a:has(b), .d", ".c:has(> &)", ".c:has( > .d)"),
+            (":is(.a:has(b), .d) .e", ".c:has(&)", ".c:has( :is(:is(.d) .e))"),
+            (".a:not(:has(b))", ".c:has(&)", ".c:has( :is())"),
+            (".a:not(:is(:has(b), .d))", ".c:has(&)", ".c:has( .a:not(:is(.d)))"),
+            (".a:not(.e, :has(b))", ".c:has(&)", ".c:has( :is())"),
+            (".a:has(b)", "&:has(.c)", ".a:has( b):has( .c)"),
+            // A combinator in the parent only stays put at the start of the selector.
+            (".a .b", "&.c", ".a .b.c"),
+            (".a .b", ".c &", ".c :is(.a .b)"),
+            (".a > .b", "& + &", ".a > .b + :is(.a > .b)"),
+            (".a .b", ":not(&)", ":not(:is(.a .b))"),
+            // A list is matched as one, so it stays one.
+            (".a, .b", "&.c", ":is(.a, .b).c"),
+            (".a , .b", "&.c", ":is(.a, .b).c"),
+            (".a, .b", ".c &", ".c :is(.a, .b)"),
+            (":host", "& .a", ":host .a"),
+        ] {
+            assert_eq!(nested_selector(parent, selector), expected, "{parent} {{ {selector} }}");
+        }
+    }
+
+    #[test]
+    fn a_relative_nested_selector_implies_the_parent() {
+        for (parent, selector, expected) in [
+            (".a", ".b", ".a .b"),
+            (".a", "b", ".a b"),
+            (".a", "> .b", ".a > .b"),
+            (".a", "+ .b", ".a + .b"),
+            (".a", "~ .b", ".a ~ .b"),
+            (".a", ".b, .c", ".a .b, .a .c"),
+            (".a", ".b , > .c", ".a .b, .a > .c"),
+            (".a", ".b, .c &", ".a .b, .c .a"),
+            // It starts with a combinator, so the parent goes in front whether or not `&` follows.
+            (".a", "> .b &", ".a > .b .a"),
+            // `&` inside a functional pseudo-class counts as one.
+            (".a", ".b:not(&)", ".b:not(.a)"),
+            (".a .b", "> .c", ".a .b > .c"),
+            (".a, .b", ".c", ":is(.a, .b) .c"),
+            (":host", ".a", ":host .a"),
+        ] {
+            assert_eq!(nested_selector(parent, selector), expected, "{parent} {{ {selector} }}");
+        }
+    }
+
+    #[test]
+    fn nested_rules_nest() {
+        assert_eq!(
+            flattened(".a { .b { top: 0; &:hover { left: 0; > i { width: 0 } } } } .z { top: 0 }"),
+            [
+                ".a .b { top }",
+                ".a .b:hover { left }",
+                ".a .b:hover > i { width }",
+                ".z { top }",
+            ]
+        );
+    }
+
+    /// `&` is as specific as the most specific selector in the parent's list, as `:is()` is.
+    #[test]
+    fn a_nested_rule_takes_the_specificity_of_its_parent() {
+        let specificity = |css: &str| {
+            let sheet = nested(css);
+            let last = sheet.rules.last().unwrap();
+            let found = last.selector.complex().next().unwrap().1;
+            found
+        };
+        assert_eq!(specificity("#a, .b { .c { top: 0 } }"), specificity("#a .c { top: 0 }"));
+        assert_eq!(
+            specificity(".a .b { &.c { top: 0 } }"),
+            specificity(".a .b.c { top: 0 }")
+        );
+        assert_eq!(
+            specificity(".a .b { .c & { top: 0 } }"),
+            specificity(".c .a .b { top: 0 }")
+        );
+        // What `&` cannot stand for counts for nothing, as in a written `:is()`
+        // (<https://github.com/w3c/csswg-drafts/issues/9600>).
+        assert_eq!(
+            specificity("#a::before, .b { .c { top: 0 } }"),
+            specificity(".b .c { top: 0 }")
+        );
+    }
+
+    /// Outside every rule `&` is the root element, at no specificity.
+    #[test]
+    fn a_top_level_nesting_selector_is_the_root() {
+        assert_eq!(
+            flattened("& { top: 0 } & .a { left: 0 }"),
+            [":where(:root) { top }", ":where(:root) .a { left }"]
+        );
+        let sheet = nested("& { top: 0 }");
+        assert_eq!(
+            sheet.rules[0].selector.complex().next().unwrap().1,
+            crate::stylesheet::Specificity::from(&[CssSelectorPart::Universal][..])
+        );
+    }
+
+    /// Declarations after a nested rule stay after it, so they win a tie against it. They keep
+    /// the parent's selector as it is written, not as `&`: in `.a, #b` the `.a` stays a class.
+    #[test]
+    fn declarations_after_a_nested_rule_keep_their_place() {
+        assert_eq!(
+            flattened(".a, #b { top: 0; & { left: 0 } width: 0; height: 0; .c { top: 0 } left: 0 }"),
+            [
+                ".a, #b { top }",
+                ":is(.a, #b) { left }",
+                ".a, #b { width height }",
+                ":is(.a, #b) .c { top }",
+                ".a, #b { left }",
+            ]
+        );
+    }
+
+    #[test]
+    fn conditional_group_rules_nest() {
+        let css = ".a { top: 0;
+            @media print { left: 0; .b { width: 0 } @media (color) { height: 0 } }
+            @supports (display: block) { width: 0; &:hover { height: 0 } }
+            @supports (nonsense: 1) { left: 0 }
+            right: 0; }";
+        assert_eq!(
+            flattened(css),
+            [
+                ".a { top }",
+                ".a { left }",
+                ".a .b { width }",
+                ".a { height }",
+                ".a { width }",
+                ".a:hover { height }",
+                ".a { right }",
+            ]
+        );
+        let conditions: Vec<usize> = nested(css)
+            .rules
+            .iter()
+            .map(|rule| rule.media.as_ref().map_or(0, |media| media.len()))
+            .collect();
+        assert_eq!(conditions, [0, 1, 1, 2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn layers_nest() {
+        let sheet = nested("@layer x { .a { @layer y { top: 0; .b { left: 0 } } width: 0 } }");
+        let layers: Vec<(&str, String)> = sheet
+            .rules
+            .iter()
+            .filter(|rule| !rule.declarations().is_empty())
+            .map(|rule| {
+                (
+                    sheet.layers[rule.layer.unwrap() as usize].as_str(),
+                    text(rule.selector.complex_at(0)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            layers,
+            [
+                ("x.y", ".a".to_string()),
+                ("x.y", ".a .b".to_string()),
+                ("x", ".a".to_string())
+            ]
+        );
+
+        // A layer without a name is inside the one around it as well.
+        let sheet = nested("@layer x { .a { @layer { top: 0 } width: 0 } } @layer { .b { @layer { top: 0 } } }");
+        let layers: Vec<&str> = sheet
+            .rules
+            .iter()
+            .filter(|rule| !rule.declarations().is_empty())
+            .map(|rule| sheet.layers[rule.layer.unwrap() as usize].as_str())
+            .collect();
+        assert_eq!(layers, ["x.%anonymous-1", "x", "%anonymous-2.%anonymous-3"]);
+    }
+
+    /// A block takes one layer name at most, so with two the at-rule is invalid. A statement takes
+    /// as many as it likes.
+    #[test]
+    fn a_layer_block_with_two_names_is_dropped() {
+        use gosub_interface::css3::{CssDroppedKind, CssStylesheet as _};
+        let css = "@layer x, y { .a { top: 0 } }\n.b { @layer x, y { top: 0 } left: 0 }";
+        assert_eq!(flattened(css), [".b { left }"]);
+        let sheet = nested(css);
+        assert!(sheet.layers.is_empty(), "{:?}", sheet.layers);
+        let dropped: Vec<_> = sheet
+            .dropped()
+            .into_iter()
+            .map(|d| (d.kind, d.subject, d.line))
+            .collect();
+        let layer = |line| (CssDroppedKind::UnsupportedAtRule, "@layer".to_string(), line);
+        assert_eq!(dropped, [layer(1), layer(2)]);
+
+        assert_eq!(nested("@layer x, y;").layers, ["x", "y"]);
+    }
+
+    /// `&` cannot stand for a pseudo-element, so a rule nested in one matches nothing, but the
+    /// declarations of an `@media` nested in it are the pseudo-element's own.
+    #[test]
+    fn a_pseudo_element_parent_keeps_its_nested_declarations_only() {
+        assert_eq!(
+            flattened(".a::before { top: 0; & { left: 0 } @media print { width: 0 } }"),
+            [".a::before { top }", ":is() { left }", ".a::before { width }"]
+        );
+        assert_eq!(nested_selector(".a::before, .b", "&"), ":is(.b)");
+        assert_eq!(nested_selector(".a", "&::before"), ".a::before");
+    }
+
+    #[test]
+    fn an_invalid_nested_rule_is_dropped_alone() {
+        use gosub_interface::css3::{CssDroppedKind as K, CssStylesheet as _};
+        let css = ".a { top: 0;\n.p-0.5 { left: 0 }\n.b > { left: 0 }\n@font-face { src: url(x) }\n@import 'x.css';\n.c { width: 0 } }\n.d { top: 0 }";
+        assert_eq!(flattened(css), [".a { top }", ".a .c { width }", ".d { top }"]);
+
+        let sheet = nested(css);
+        assert!(sheet.imports.is_empty() && sheet.font_faces.is_empty());
+        let dropped: Vec<(K, u32)> = sheet.dropped().into_iter().map(|d| (d.kind, d.line)).collect();
+        assert_eq!(
+            dropped,
+            [
+                (K::InvalidSelector, 2),
+                (K::InvalidSelector, 3),
+                (K::UnsupportedAtRule, 4),
+                (K::UnsupportedAtRule, 5),
+            ]
+        );
+    }
+
+    /// A type selector comes first in its compound, and `&` is no exception.
+    #[test]
+    fn a_type_selector_after_the_nesting_selector_is_invalid() {
+        for selector in [
+            "&div",
+            "&*",
+            "&.b*",
+            "&[x]div",
+            ".b&div",
+            "&&div",
+            "> &div",
+            ".c &div",
+            ".c, &div",
+            ":not(&div)",
+            ":not(.c, &div)",
+            ":has(&div)",
+            ":nth-child(1 of &div)",
+            "&|div",
+            "&svg|a",
+        ] {
+            // The prefix is declared, so that `&svg|a` fails for the `&` alone.
+            let css =
+                format!("@namespace svg url(http://www.w3.org/2000/svg); .a {{ {selector} {{ top: 0 }} left: 0 }}");
+            assert_eq!(flattened(&css), [".a { left }"], "{selector}");
+        }
+        assert_eq!(flattened("&div { top: 0 } .a { left: 0 }"), [".a { left }"]);
+
+        for (selector, expected) in [
+            ("div&", "div.a"),
+            ("*&", "*.a"),
+            ("& div", ".a div"),
+            ("& > *", ".a > *"),
+            ("&, div", ".a, .a div"),
+            // Only the invalid selector is dropped from a list that forgives one. The `&` in it still
+            // counts, so the parent is not put in front.
+            (":is(&div, .c)", ":is(.c)"),
+        ] {
+            assert_eq!(nested_selector(".a", selector), expected, "{selector}");
+        }
+        assert_eq!(
+            flattened("@namespace svg url(http://www.w3.org/2000/svg); .a { & svg|a { top: 0 } }").len(),
+            1
+        );
+    }
+
+    /// A parent that starts with a type selector keeps it first in its compound.
+    #[test]
+    fn a_parent_type_selector_stays_first_in_its_compound() {
+        for (parent, selector, expected) in [
+            ("div", ".c&", ".c:is(div)"),
+            ("div.a", "[x]&", "[x]:is(div.a)"),
+            ("div", "span&", "span:is(div)"),
+            ("*", ".c&", ".c:is(*)"),
+            ("div", "&.c", "div.c"),
+            ("div", ".c &", ".c div"),
+            ("div", ".c > &.d", ".c > div.d"),
+        ] {
+            assert_eq!(nested_selector(parent, selector), expected, "{parent} {{ {selector} }}");
+        }
+    }
+
+    /// The space after an attribute selector is a descendant combinator like any other.
+    #[test]
+    fn the_space_after_an_attribute_selector_is_a_combinator() {
+        for (selector, expected) in [
+            ("&[x] div", ".a[x] div"),
+            ("&[x]/**/ div", ".a[x] div"),
+            ("&[x] .b", ".a[x] .b"),
+            ("&[x].b", ".a[x].b"),
+            ("&[x] > div", ".a[x] > div"),
+            ("[x] &", "[x] .a"),
+            ("&[x] , &[y] div", ".a[x], .a[y] div"),
+            (":not([x] div)", ".a :not([x] div)"),
+            (":not([x] , .b )", ".a :not([x], .b)"),
+            (":is([x] , [y] )", ".a :is([x], [y])"),
+        ] {
+            assert_eq!(nested_selector(".a", selector), expected, "{selector}");
+        }
+        assert_eq!(
+            flattened("[x] div { top: 0 } [x] , .b { left: 0 } [x] { width: 0 }"),
+            ["[x] div { top }", "[x], .b { left }", "[x] { width }"]
+        );
+    }
+
+    /// The space around a comma or in front of a selector is not a descendant combinator.
+    #[test]
+    fn the_space_around_a_selector_is_not_a_combinator() {
+        assert_eq!(
+            flattened(".a , .b { top: 0 } .a /**/ , /**/ .b { top: 0 } :not(.a , .b) { top: 0 }"),
+            [".a, .b { top }", ".a, .b { top }", ":not(.a, .b) { top }"]
+        );
+        assert_eq!(
+            flattened(".a { /**/ .b { top: 0 } ;; .c { top: 0 } @media all { } /**/ .d , & { top: 0 } left: 0; .e { top: 0 } }"),
+            [
+                ".a .b { top }",
+                ".a .c { top }",
+                ".a .d, .a { top }",
+                ".a { left }",
+                ".a .e { top }",
+            ]
+        );
+    }
+
+    /// A combinator stands between two compounds, so two in a row are invalid.
+    #[test]
+    fn consecutive_combinators_are_invalid() {
+        for selector in [
+            "> > .b",
+            "& > > .b",
+            ".b > > .c",
+            ".b + ~ .c",
+            ".b >> .c",
+            ".b > /**/ > .c",
+            ".c, > > .b",
+            ":not(.b > > .c)",
+            ":has(> > .c)",
+            ":nth-child(1 of .b > > .c)",
+        ] {
+            let css = format!(".a {{ {selector} {{ top: 0 }} left: 0 }}");
+            assert_eq!(flattened(&css), [".a { left }"], "{selector}");
+        }
+        assert_eq!(flattened(".a > > .b { top: 0 } .a { left: 0 }"), [".a { left }"]);
+
+        for (selector, expected) in [
+            ("> .b", ".a > .b"),
+            (">.b>.c", ".a > .b > .c"),
+            (" + .b , > .c ", ".a + .b, .a > .c"),
+            (".b /**/ > /**/ .c", ".a .b > .c"),
+            (":has( > .b)", ".a :has( > .b)"),
+            (":is(.b > > .c, .d)", ".a :is(.d)"),
+        ] {
+            assert_eq!(nested_selector(".a", selector), expected, "{selector}");
+        }
+    }
+
+    /// A combinator needs a compound after it, in an argument and in a parent too.
+    #[test]
+    fn a_selector_cannot_end_with_a_combinator() {
+        for selector in [
+            "& >",
+            ".b >",
+            ".b >, .c",
+            ".c, .b +",
+            ">",
+            ":not(& >)",
+            ":not(.b >, .c)",
+            ":not(.c, .b ~)",
+            ":has(& >)",
+            ":has(>)",
+            ":nth-child(1 of .b >)",
+            ".b:not(.c:not(.d >))",
+        ] {
+            let css = format!(".a {{ {selector} {{ top: 0 }} left: 0 }}");
+            assert_eq!(flattened(&css), [".a { left }"], "{selector}");
+        }
+
+        // An invalid parent takes along what is nested in it.
+        for parent in [".a >", ".a >, .c", ".c, .a +", ":not(.a >)"] {
+            let css = format!("{parent} {{ left: 0; .b {{ width: 200px }} }} .z {{ top: 0 }}");
+            assert_eq!(flattened(&css), [".z { top }"], "{parent}");
+        }
+
+        for (selector, expected) in [
+            (":has(> &)", ":has( > .a)"),
+            (":has(> .b, + &)", ":has( > .b,  + .a)"),
+            (":is(.b >, .c)", ".a :is(.c)"),
+        ] {
+            assert_eq!(nested_selector(".a", selector), expected, "{selector}");
+        }
+    }
+
+    /// One empty selector in a list makes the whole list invalid.
+    #[test]
+    fn a_selector_list_cannot_have_an_empty_selector() {
+        for selector in [
+            ".b,",
+            ", .b",
+            ".b,, .c",
+            ".b, /**/, .c",
+            ",",
+            "&,",
+            ":not(.b,)",
+            ":not(, .b)",
+            ":not(.b,, .c)",
+        ] {
+            let css = format!(".a {{ {selector} {{ top: 0 }} left: 0 }}");
+            assert_eq!(flattened(&css), [".a { left }"], "{selector}");
+        }
+
+        for parent in [".a,", ", .a", ".a,, .c"] {
+            let css = format!("{parent} {{ left: 0; .b {{ top: 0 }} }} .z {{ top: 0 }}");
+            assert_eq!(flattened(&css), [".z { top }"], "{parent}");
+        }
+
+        for (selector, expected) in [
+            (".b, .c", ".a .b, .a .c"),
+            (".b /**/ , /**/ .c", ".a .b, .a .c"),
+            (":is(.b,)", ".a :is(.b)"),
+            (":where(, .b,, .c)", ".a :where(.b, .c)"),
+        ] {
+            assert_eq!(nested_selector(".a", selector), expected, "{selector}");
+        }
+    }
+
+    /// Rules nested in an invalid rule go with it.
+    #[test]
+    fn an_invalid_parent_takes_its_nested_rules_with_it() {
+        assert_eq!(flattened(".p-0.5 { .b { top: 0 } } .c { top: 0 }"), [".c { top }"]);
+    }
+
+    /// The memory the selectors of a sheet take.
+    fn selector_bytes(sheet: &CssStylesheet) -> usize {
+        use gosub_shared::memory::{HeapSize as _, Walk};
+        let mut walk = Walk::new();
+        for rule in &sheet.rules {
+            rule.selector.heap_size(&mut walk);
+        }
+        walk.owned()
+    }
+
+    /// What the selectors of `css` may take at most: its limit, and as much again for what each
+    /// rule adds to the parent it copies.
+    fn nesting_limit(css: &str) -> usize {
+        2 * super::NestingBudget::new(css.len()).selectors.sheet
+    }
+
+    /// Each `&&` doubles the parent, so forty levels would be a million million parts. The levels
+    /// that fit are kept, and the next outermost rule starts over.
+    #[test]
+    fn nesting_selectors_cannot_expand_without_bound() {
+        use gosub_interface::css3::{CssDroppedKind, CssStylesheet as _};
+        let bomb = format!(".a{{{}top:0{}}}", "&&{top:0;".repeat(40), "}".repeat(40));
+        let css = format!("{bomb} .b {{ .c {{ top: 0 }} }}");
+        let sheet = nested(&css);
+
+        let bytes = selector_bytes(&sheet);
+        assert!(bytes < nesting_limit(&css), "{bytes} bytes");
+        assert!(sheet
+            .dropped()
+            .iter()
+            .any(|d| d.kind == CssDroppedKind::InvalidSelector));
+        assert_eq!(text(sheet.rules.last().unwrap().selector.complex_at(0)), ".b .c");
+    }
+
+    /// A name is copied along with the part that holds it, so a long one reaches the limit in fewer
+    /// levels.
+    #[test]
+    fn long_names_count_toward_the_limit() {
+        let name = "n".repeat(1024);
+        for parent in [format!(".{name}"), format!("[title={name}]"), format!(":is(.{name})")] {
+            let css = format!("{parent}{{{}top:0{}}}", "&&{".repeat(16), "}".repeat(16));
+            let sheet = nested(&css);
+            let bytes = selector_bytes(&sheet);
+            assert!(bytes < nesting_limit(&css), "{bytes} bytes");
+            assert!(sheet.rules.len() > 5, "{} rules", sheet.rules.len());
+        }
+    }
+
+    /// The levels that fit are kept for every outermost rule, so a sheet of such rules has a limit
+    /// of its own. What is not nested is not charged to it.
+    #[test]
+    fn many_expanding_rules_share_one_limit() {
+        let bomb = format!(".a{{{}top:0{}}}", "&&{".repeat(16), "}".repeat(16));
+        let css = format!("{} .b {{ .c {{ top: 0 }} }} .d {{ top: 0 }}", bomb.repeat(100));
+        let sheet = nested(&css);
+
+        let bytes = selector_bytes(&sheet);
+        assert!(bytes < nesting_limit(&css), "{bytes} bytes");
+        assert_eq!(text(sheet.rules.last().unwrap().selector.complex_at(0)), ".d");
+    }
+
+    /// A page can hold any number of sheets, so a short one is not given what a long one is.
+    #[test]
+    fn a_short_sheet_cannot_expand_to_much() {
+        let css = format!(".a{{{}top:0{}}}", "&&{".repeat(16), "}".repeat(16)).repeat(15);
+        assert!(css.len() < 1100);
+        let bytes = selector_bytes(&nested(&css));
+        assert!(bytes < 3 << 20, "{bytes} bytes");
+    }
+
+    /// Whatever is nested before them, in their own rule or in an earlier one, declarations that
+    /// follow a nested rule are kept: the rule they are in was.
+    #[test]
+    fn declarations_after_nested_rules_are_kept_past_the_limit() {
+        let levels = 16;
+        let bomb = format!(".a{{{}top:0{}left:0}}", "&&{".repeat(levels), "}top:0;".repeat(levels));
+        let list: Vec<String> = (0..20).map(|i| format!(".z{i}")).collect();
+        let css = format!(
+            "{} .y {{ .c {{ top: 0 }} color: red }} {} {{ .c {{ top: 0 }} color: red }}",
+            bomb.repeat(100),
+            list.join(", ")
+        );
+        let sheet = nested(&css);
+        let bytes = selector_bytes(&sheet);
+        assert!(bytes < 2 * nesting_limit(&css), "{bytes} bytes");
+
+        let kept = |selector: &str, property: &str| {
+            let has = |rule: &&CssRule| {
+                text(rule.selector.complex_at(0)) == selector
+                    && rule.declarations().iter().any(|d| d.property.to_string() == property)
+            };
+            sheet.rules.iter().filter(has).count()
+        };
+        assert_eq!(kept(".a", "left"), 100);
+        assert_eq!(kept(".y", "color"), 1);
+        assert_eq!(kept(".z0", "color"), 1);
+    }
+
+    /// They copy the parent's selector each time, so a long one many times over has a limit too.
+    #[test]
+    fn declarations_cannot_copy_a_long_selector_without_bound() {
+        let list: Vec<String> = (0..2000).map(|i| format!(".a{i}")).collect();
+        let css = format!("{} {{ {} }}", list.join(","), "@media all{top:0}".repeat(2000));
+        let sheet = nested(&css);
+        let bytes = selector_bytes(&sheet);
+        assert!(bytes < nesting_limit(&css), "{bytes} bytes");
+        assert!(sheet.rules.len() > 10, "{} rules", sheet.rules.len());
+    }
+
+    /// The densest sheet a person might write: many rules nested in a long list. All of it is kept.
+    #[test]
+    fn a_dense_sheet_stays_within_its_limit() {
+        let list: Vec<String> = (0..60).map(|i| format!(".prose h{i} > a")).collect();
+        let css = format!(
+            "{} {{ {} }}",
+            list.join(", "),
+            "&:hover { top: 0; &::before { left: 0 } }".repeat(50)
+        );
+        assert_eq!(flattened(&css).len(), 100);
     }
 }

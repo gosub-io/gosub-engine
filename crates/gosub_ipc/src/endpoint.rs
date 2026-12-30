@@ -147,6 +147,16 @@ impl EndpointRx {
         }
     }
 
+    /// Close the socket both ways, for the sending half split off it too: the peer reads
+    /// end-of-file and its sends fail. Dropping this half alone does not close it, as the
+    /// sending half holds the same socket.
+    #[cfg(all(feature = "multi-process", unix))]
+    pub fn shutdown(&self) {
+        if let EndpointRx::Socket(stream) = self {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     /// Whether the peer is still there, without consuming anything: a Unix
     /// socket whose peer closed reads as end-of-file. `true` for a local
     /// channel (its peer is this process) and when the answer is unknown.

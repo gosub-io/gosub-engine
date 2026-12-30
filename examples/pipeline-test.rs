@@ -15,7 +15,6 @@ use std::time::Duration;
 use gosub_engine::events::{EngineEvent, NavigationEvent, ResourceEvent, ResourceUpdate};
 use gosub_engine::{
     cookies::DefaultCookieJar,
-    storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService},
     zone::{ZoneConfig, ZoneServices},
     DefaultRenderConfig, EngineConfig, EngineError, GosubEngine,
 };
@@ -146,14 +145,8 @@ async fn run() -> Result<(), EngineError> {
     let mut resources = engine.subscribe_resource_events();
 
     let zone_services = ZoneServices {
-        storage: Arc::new(StorageService::new(
-            Arc::new(InMemoryLocalStore::new()),
-            Arc::new(InMemorySessionStore::new()),
-        )),
-        cookie_store: None,
         cookie_jar: Some(DefaultCookieJar::new().into()),
-        partition_policy: PartitionPolicy::None,
-        places: None,
+        ..ZoneServices::default()
     };
     let mut zone = engine
         .zone_builder()

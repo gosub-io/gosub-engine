@@ -197,7 +197,9 @@ impl Css3<'_> {
                     if let Some(at_rule_node) = self.parse_at_rule(mode == BlockParseMode::StyleBlock)? {
                         children.push(at_rule_node);
                     }
-                    semicolon_seperated = false;
+                    // An at-rule ends itself, with its block or its `;`, so the declaration or
+                    // nested rule after it needs no separator.
+                    semicolon_seperated = true;
                     continue;
                 }
                 TokenType::Semicolon => {
@@ -355,6 +357,23 @@ mod tests {
             media_levels(&parse_recovering(&nested_media(50_000))),
             MAX_RECURSION_DEPTH
         );
+    }
+
+    /// An at-rule ends itself, so what follows it in a style block needs no `;` in between.
+    #[test]
+    fn a_declaration_after_a_nested_at_rule_is_kept() {
+        for at_rule in ["@media print { top: 0 }", "@layer x { top: 0 }", "@layer x;"] {
+            let ast = parse_strict(&format!(".a {{ {at_rule} color: red; {at_rule} .b {{ width: 0 }} }}"))
+                .expect("valid css")
+                .expect("expected an AST");
+            assert!(ast.contains("property: color"), "{at_rule}:\n{ast}");
+            assert!(ast.contains("[ClassSelector] b"), "{at_rule}:\n{ast}");
+            assert_eq!(
+                ast.contains("property: top"),
+                at_rule.contains("top"),
+                "{at_rule}:\n{ast}"
+            );
+        }
     }
 
     #[test]

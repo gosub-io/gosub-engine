@@ -336,7 +336,9 @@ jobs:
     name: native (${{ matrix.os }})
     # full runs only
     if: github.event_name != 'pull_request' || github.base_ref == 'main'
-    runs-on: ${{ matrix.os }}
+    # The RUNNER_MAP variable can send an os to another runner, for instance
+    # {"macos-latest": "blacksmith-6vcpu-macos-latest"}. Without an entry it runs on GitHub's.
+    runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')[matrix.os] || matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false

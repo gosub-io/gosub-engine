@@ -495,6 +495,14 @@ pub fn preload_lazy_libraries() {
     imp::preload_lazy_libraries();
 }
 
+/// Load the modules the system resolver would otherwise `dlopen` on the first
+/// lookup, which the net lockdown cannot allow. Sends nothing. Call before
+/// [`scope_net_filesystem`]. A no-op off Linux.
+pub fn preload_resolver() {
+    #[cfg(all(feature = "multi-process", target_os = "linux"))]
+    imp::preload_resolver();
+}
+
 /// Record where this process's argv lives, so [`set_process_title`] can
 /// rewrite it later without a syscall. Must run before lockdown (it reads
 /// `/proc`); forked children inherit the capture. A no-op off Linux, so

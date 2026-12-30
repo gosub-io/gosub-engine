@@ -27,6 +27,21 @@ fn run_with_backend(scenario: &str, backend: &str) -> std::process::Output {
         .expect("spawn isolation-harness")
 }
 
+/// Runs the harness with `args` and fails with what it printed unless it succeeds.
+fn expect_ok(args: &[&str]) {
+    let out = Command::new(harness())
+        .args(args)
+        .output()
+        .expect("spawn isolation-harness");
+    assert!(
+        out.status.success(),
+        "isolation-harness {} failed:\n{}\n{}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// The boundary itself: a request crosses into a separate, sandboxed process and
 /// the response comes back byte-for-byte.
 ///
@@ -92,7 +107,7 @@ fn expect_net_settings(variant: &str) {
     let out = run_with_backend("engine-net-settings", variant);
     assert!(
         out.status.success(),
-        "the net.* settings did not reach the network process ({variant}):\n{}",
+        "the settings did not reach the network process ({variant}):\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -103,6 +118,13 @@ fn expect_net_settings(variant: &str) {
 #[test]
 fn the_network_process_sends_the_compat_user_agent() {
     expect_net_settings("default");
+}
+
+/// The network process resolves names from dns.local.table.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_process_answers_from_the_override_table() {
+    expect_net_settings("dns-override");
 }
 
 /// `net.user_agent` set to "" is the same as unset.
@@ -139,6 +161,13 @@ fn a_gopher_navigation_is_served_from_the_network_process() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// The network process resolves a gopher host from dns.local.table.
+#[cfg(feature = "gopher")]
+#[test]
+fn a_gopher_navigation_resolves_from_the_override_table() {
+    expect_ok(&["engine-gopher-override"]);
 }
 
 /// A tab's security state with the network process fetching: an http page, a failed
@@ -408,6 +437,332 @@ fn the_network_process_survives_hostname_resolution() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Starting the network process sends no DNS query: it loads the resolver's modules without
+/// a lookup, which would go out unencrypted also when the user chose DoH or DoT.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_network_process_starts_without_a_dns_query() {
+    expect_ok(&["quiet-start"]);
+}
+
+/// http and gopher go through the SOCKS proxy the environment names, which the network process
+/// cannot see itself, and the proxy gets the host's name to resolve, unless the user blocked it.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_network_process_goes_through_the_socks_proxy() {
+    expect_ok(&["engine-proxy", "socks"]);
+}
+
+/// The same in process: `socks5://` leaves the names to the proxy here too.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_engine_leaves_names_to_the_socks_proxy() {
+    expect_ok(&["engine-proxy", "socks-in-process"]);
+}
+
+/// A proxy given by a name that leads to this machine carries what a public page loads too, and
+/// does not let the page get to another server by that name.
+#[cfg(feature = "gopher")]
+#[test]
+fn a_proxy_given_by_a_local_name_carries_subresources() {
+    expect_ok(&["engine-proxy", "socks-localhost"]);
+    expect_ok(&["engine-proxy", "socks-short-address"]);
+    expect_ok(&["engine-proxy", "http-named"]);
+}
+
+/// The same in process.
+#[cfg(feature = "gopher")]
+#[test]
+fn a_proxy_given_by_a_local_name_carries_subresources_in_process() {
+    expect_ok(&["engine-proxy", "socks-localhost-in-process"]);
+}
+
+/// An http proxy carries http only: gopher connects directly.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_network_process_goes_through_the_http_proxy() {
+    expect_ok(&["engine-proxy", "http"]);
+    expect_ok(&["engine-proxy", "http-user"]);
+}
+
+/// A proxy variable that names no usable proxy fails what the proxy would have carried,
+/// rather than letting it go out directly, and the network process stays.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_network_process_does_not_go_around_an_unusable_proxy() {
+    expect_ok(&["engine-proxy", "unusable"]);
+    expect_ok(&["engine-proxy", "unusable-host"]);
+    expect_ok(&["engine-proxy", "unusable-http"]);
+    expect_ok(&["engine-proxy", "unusable-placeholder"]);
+}
+
+/// The same in process, where gopher does not wait for the http(s) fetchers.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_engine_does_not_go_around_an_unusable_proxy() {
+    expect_ok(&["engine-proxy", "unusable-in-process"]);
+    expect_ok(&["engine-proxy", "unusable-host-in-process"]);
+    expect_ok(&["engine-proxy", "unusable-http-in-process"]);
+    expect_ok(&["engine-proxy", "unusable-placeholder-in-process"]);
+}
+
+/// The sandboxed network process asks a nameserver itself, over UDP.
+#[test]
+fn the_network_process_asks_a_nameserver_over_udp() {
+    expect_ok(&["nameservers", "udp"]);
+}
+
+/// A truncated answer is asked again over TCP, from inside the sandbox.
+#[test]
+fn the_network_process_asks_a_nameserver_over_tcp_after_a_truncated_answer() {
+    expect_ok(&["nameservers", "tcp"]);
+}
+
+/// The hosts file comes from the broker: the child answers from contents it could not have
+/// read itself, and the nameserver is not asked.
+#[test]
+fn the_network_process_answers_from_the_hosts_file_the_broker_sent() {
+    expect_ok(&["nameservers", "hosts"]);
+}
+
+/// A name moved in the DNS settings is looked up again by the running network process, and
+/// the connection pooled to its old address is not reused.
+#[test]
+fn the_network_process_follows_a_name_moved_in_the_dns_settings() {
+    expect_ok(&["dns-live", "moved"]);
+}
+
+/// A name blocked in the DNS settings fails in the running network process.
+#[test]
+fn the_network_process_stops_loading_a_name_blocked_in_the_dns_settings() {
+    expect_ok(&["dns-live", "blocked"]);
+}
+
+/// A `dns.*` change made through the settings store reaches the running network process: an
+/// http and a gopher navigation follow a moved name, and clearing the DNS cache leaves it
+/// working.
+#[cfg(feature = "gopher")]
+#[test]
+fn a_dns_settings_change_reaches_the_network_process() {
+    expect_ok(&["engine-dns-live"]);
+}
+
+/// With the network process on, a zone without the DNS cache asks the nameserver every time
+/// and leaves nothing for a zone with it; `clear_dns_cache` empties the network process's.
+#[test]
+fn the_network_process_caches_lookups_only_for_zones_with_the_dns_cache() {
+    expect_ok(&["engine-dns-cache", "net"]);
+}
+
+/// The same in process.
+#[test]
+fn the_engine_caches_lookups_only_for_zones_with_the_dns_cache() {
+    expect_ok(&["engine-dns-cache", "in-process"]);
+}
+
+/// A `dns.*` change made while the engine starts, before the I/O thread listens for changes,
+/// is not lost.
+#[cfg(feature = "gopher")]
+#[test]
+fn a_dns_settings_change_made_while_the_engine_starts_applies() {
+    expect_ok(&["engine-dns-live", "early"]);
+}
+
+/// `dns.remote.fallback = ask` with the network process on: its resolver's question reaches
+/// the embedder and says a proxy is in use, the name it failed on reaches the engine, a
+/// question its replaced resolver no longer waits for is taken back, and the allow goes back.
+#[test]
+fn the_network_process_asks_before_falling_back() {
+    expect_ok(&["engine-dns-ask"]);
+}
+
+/// A respawned network process resolves by the DNS settings last sent, not those it was
+/// first started with.
+#[test]
+fn a_respawned_network_process_keeps_the_changed_dns_settings() {
+    expect_ok(&["dns-live", "respawn"]);
+}
+
+/// A DoH server on loopback, for `dns.test`, in a thread of its own: it answers every A
+/// query with 127.0.0.1 and every other query with no records. Gives its port, the CA that
+/// signed its certificate (DER) and the names it was asked.
+fn doh_server() -> (u16, Vec<u8>, std::sync::Arc<parking_lot::Mutex<Vec<String>>>) {
+    use std::sync::Arc;
+
+    // localhost too, for a page fetched from it over HTTPS.
+    let (ca, config) = gosub_dns::test_server::certificates(&["dns.test", "localhost"], true);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the DoH server");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().expect("local address").port();
+    let asked: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+    let log = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+            gosub_dns::test_server::serve_doh(listener, config, move |query| {
+                let (name, reply) = dns_reply(query)?;
+                log.lock().push(name);
+                Some((200, reply))
+            })
+            .await;
+        });
+    });
+    (port, ca, asked)
+}
+
+/// The name asked in `query`, and the answer: 127.0.0.1 for an A query, no records for any
+/// other.
+fn dns_reply(query: &[u8]) -> Option<(String, Vec<u8>)> {
+    let mut labels = Vec::new();
+    let mut at = 12;
+    loop {
+        let len = usize::from(*query.get(at)?);
+        at += 1;
+        if len == 0 {
+            break;
+        }
+        labels.push(String::from_utf8_lossy(query.get(at..at + len)?).into_owned());
+        at += len;
+    }
+    let question = query.get(12..at + 4)?;
+    let is_a = query.get(at..at + 2)? == [0, 1];
+    let mut reply = query.get(..2)?.to_vec();
+    // A response to a recursive query, recursion available, no error; one question.
+    reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(is_a), 0, 0, 0, 0]);
+    reply.extend_from_slice(question);
+    if is_a {
+        // The name by pointer to the question, A, IN, TTL 60, 127.0.0.1.
+        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+    }
+    Some((labels.join("."), reply))
+}
+
+/// `doh` mode inside the sandbox: the network process asks a DoH server over HTTPS, checks
+/// its certificate against the test's CA alone, and loads the page. The platform's verifier is
+/// `the_network_process_checks_a_doh_certificate_with_the_platform_verifier`'s.
+#[test]
+fn the_network_process_asks_a_doh_server() {
+    let (port, ca, asked) = doh_server();
+    let ca: String = ca.iter().map(|byte| format!("{byte:02x}")).collect();
+    expect_ok(&["doh", &port.to_string(), &ca]);
+    assert!(asked.lock().iter().any(|name| name == "doh.test"), "{:?}", asked.lock());
+}
+
+/// [`doh_server`] over TLS instead.
+fn dot_server() -> (u16, Vec<u8>, std::sync::Arc<parking_lot::Mutex<Vec<String>>>) {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (ca, config) = gosub_dns::test_server::certificates(&["dns.test"], false);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the DoT server");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().expect("local address").port();
+    let asked: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+    let log = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+            let acceptor = tokio_rustls::TlsAcceptor::from(config);
+            while let Ok((stream, _)) = listener.accept().await {
+                let (acceptor, log) = (acceptor.clone(), Arc::clone(&log));
+                tokio::spawn(async move {
+                    let Ok(mut stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    while let Ok(len) = stream.read_u16().await {
+                        let mut query = vec![0; usize::from(len)];
+                        if stream.read_exact(&mut query).await.is_err() {
+                            return;
+                        }
+                        let Some((name, reply)) = dns_reply(&query) else {
+                            return;
+                        };
+                        log.lock().push(name);
+                        let mut framed = (reply.len() as u16).to_be_bytes().to_vec();
+                        framed.extend(reply);
+                        if stream.write_all(&framed).await.is_err() || stream.flush().await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    });
+    (port, ca, asked)
+}
+
+fn expect_dns_through_proxy(mode: &str, proxy: &str, names: &[&str]) {
+    let (port, ca, asked) = if mode == "doh" { doh_server() } else { dot_server() };
+    let ca: String = ca.iter().map(|byte| format!("{byte:02x}")).collect();
+    expect_ok(&["dns-proxy", mode, proxy, &port.to_string(), &ca]);
+    let mut asked = asked.lock().clone();
+    asked.sort();
+    asked.dedup();
+    assert_eq!(asked, names, "{mode}, {proxy}");
+}
+
+/// DoH from inside the sandbox goes through the proxy the broker names, which gets the
+/// server's address and not the names.
+#[test]
+fn the_network_process_asks_a_doh_server_through_the_proxy() {
+    expect_dns_through_proxy("doh", "socks", &["page.test"]);
+    expect_dns_through_proxy("doh", "http", &["page.test"]);
+}
+
+/// The same for DoT.
+#[test]
+fn the_network_process_asks_a_dot_server_through_the_proxy() {
+    expect_dns_through_proxy("dot", "socks", &["page.test"]);
+    expect_dns_through_proxy("dot", "http", &["page.test"]);
+}
+
+/// A proxy given by a name only the DoH server knows: the name is looked up directly, and
+/// pages load through the proxy.
+#[test]
+fn the_network_process_finds_the_proxy_by_name_over_doh() {
+    expect_dns_through_proxy("doh", "named", &["page.test", "proxy.test"]);
+}
+
+/// Plain DNS goes over TCP through the proxy, never over UDP, and still does after a settings
+/// change.
+#[test]
+fn the_network_process_asks_a_nameserver_through_the_proxy() {
+    expect_ok(&["engine-dns-proxy", "net"]);
+}
+
+/// The same in process.
+#[test]
+fn the_engine_asks_a_nameserver_through_the_proxy() {
+    expect_ok(&["engine-dns-proxy", "in-process"]);
+}
+
+fn expect_untrusted(variant: &str) {
+    let (port, _, asked) = doh_server();
+    expect_ok(&["untrusted", variant, &port.to_string()]);
+    assert!(asked.lock().is_empty(), "{:?}", asked.lock());
+}
+
+/// The platform's verifier checks a DoH server's certificate inside the sandbox: one that no
+/// trust store has is refused. On macOS Security.framework needs trustd for that.
+#[test]
+fn the_network_process_checks_a_doh_certificate_with_the_platform_verifier() {
+    expect_untrusted("doh");
+}
+
+/// The same for a page over HTTPS.
+#[test]
+fn the_network_process_checks_an_https_certificate_with_the_platform_verifier() {
+    expect_untrusted("https");
 }
 
 /// A *spawned* child must run under the restricted token, not fall back to

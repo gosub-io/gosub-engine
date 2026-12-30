@@ -14,7 +14,7 @@
 //! use std::sync::Arc;
 //! use gosub_engine::GosubEngine;
 //! use gosub_render_pipeline::render::backends::null::NullBackend;
-//! use gosub_engine::zone::{ZoneConfig, ZoneServices};
+//! use gosub_engine::zone::{DnsCache, ZoneConfig, ZoneServices};
 //! use gosub_engine::storage::{StorageService, InMemoryLocalStore, InMemorySessionStore, PartitionPolicy};
 //!
 //! # async fn demo() -> anyhow::Result<()> {
@@ -41,6 +41,7 @@
 //!     cookie_jar: None, // or Some(DefaultCookieJar::new().into()) for ephemeral cookies
 //!     partition_policy: PartitionPolicy::None,
 //!     places: None,
+//!     dns_cache: DnsCache::Shared,
 //! };
 //!
 //! let _zone = engine_handle.zone_builder().services(services).create()?;
