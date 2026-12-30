@@ -9,6 +9,9 @@
 //!     answered `ENOSYS`,
 //!   - `openat("/proc/self/maps")` when an isolate is created and when a script runs (glibc
 //!     looking up the stack bounds); refused with `EACCES`, V8 has a fallback,
+//!   - `openat("/sys/devices/system/cpu/cpu0/tsc_freq_khz")` when an isolate is created
+//!     (abseil, since V8 158), and on other than x86 then `.../cpufreq/cpuinfo_max_freq`;
+//!     refused with `EACCES`, abseil has a fallback,
 //!   - the time zone the first time a script needs it; settled before the lockdown by
 //!     `gosub_sandbox::prime_time_zone`,
 //!   - about 48 GiB of address space, reserved at startup and not committed.

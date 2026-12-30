@@ -384,7 +384,7 @@ mod tests {
             crate::v8::without_flags(&options.flags, &crate::v8::flags_set_after_the_host(&options))
         };
         // directly, through another flag, and by an alias (`--opt` is `--turbofan`)
-        let flags = "--maglev --no-sparkplug --osr_from_maglev --opt --expose-gc";
+        let flags = "--maglev --no-sparkplug --osr_from_maglev=1 --opt --expose-gc";
         assert_eq!(without(true, false, flags), "--expose-gc");
         assert_eq!(without(false, true, flags), flags);
         let flags = "--concurrent-recompilation --concurrent_marking --nosingle-threaded-gc --expose-gc";
