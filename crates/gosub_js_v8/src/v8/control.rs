@@ -20,7 +20,7 @@ pub struct V8Options {
     /// from them and turns all three off. With `jitless` or `single_threaded`, it also drops
     /// `--jitless` or `--single-threaded` and every flag that one implies (`--maglev`,
     /// `--concurrent-marking`, ...). A flag whose own implications go against those two
-    /// (`--stress-maglev`) is kept, and can still make V8 refuse to start.
+    /// (`--stress-concurrent-inlining-attach-code`) is kept, and can still make V8 refuse to start.
     pub flags: Vec<String>,
 }
 
@@ -249,6 +249,8 @@ static BUFFERS: v8::RustAllocatorVtable<Buffers> = v8::RustAllocatorVtable {
     allocate_uninitialized: allocate_uninitialized_buffer,
     free: free_buffer,
     drop: drop_buffers,
+    // V8's own maximum; `allocate` applies the cap
+    max_allocation_size: None,
 };
 
 unsafe extern "C" fn allocate_buffer(buffers: &Buffers, len: usize) -> *mut c_void {

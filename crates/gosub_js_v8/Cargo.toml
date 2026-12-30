@@ -9,7 +9,7 @@ description = "V8 bindings for Gosub"
 [dependencies]
 log = { workspace = true }
 gosub_js = { version = "0.1.0", registry = "gosub", path = "../gosub_js" }
-v8 = "152.2.0"
+v8 = "158.1.0"
 getrandom = { workspace = true }
 
 [dev-dependencies]

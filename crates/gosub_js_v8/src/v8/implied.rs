@@ -9,9 +9,10 @@
 //! (`V8Engine::initialize_with`).
 //!
 //! A host flag whose own implications go against `--jitless` or `--single-threaded`
-//! (`--stress-maglev` turns `--maglev` on) is not among these, and still conflicts.
+//! (`--stress-concurrent-inlining-attach-code` turns `--turbofan` on) is not among these, and still
+//! conflicts.
 //!
-//! Taken from V8 152.2.0 `src/flags/flag-definitions.h`, over every build configuration the
+//! Taken from V8 158.1.0 `src/flags/flag-definitions.h`, over every build configuration the
 //! header has: a few hold only in some (`--wasm-jitless`, and `--experimental` through it,
 //! follow from `--jitless` only where V8 is built with DrumBrake or for tvOS). A test computes
 //! the same lists from the header of the v8 crate in use, so a V8 update that changes them
@@ -41,6 +42,7 @@ pub(super) const fn flag(name: &'static str) -> Flag {
 /// The flags `--jitless` sets, and their aliases (`--opt` is `--turbofan`).
 pub(super) const JITLESS: &[Flag] = &[
     flag("additive-safe-int-feedback"),
+    flag("always-osr-from-maglev"),
     flag("always-sparkplug"),
     flag("concurrent-sparkplug"),
     // through `--wasm-jitless`, an experimental feature where it is implied
@@ -48,14 +50,21 @@ pub(super) const JITLESS: &[Flag] = &[
     flag("function-context-cells"),
     flag("interpreted-frames-native-stack"),
     flag("maglev"),
+    flag("maglev-as-top-tier"),
+    flag("maglev-future"),
     flag("opt"),
-    flag("osr-from-maglev"),
+    // a bitset since V8 158; `--turbofan` off sets it to 0
+    Flag {
+        name: "osr-from-maglev",
+        kind: Kind::Int,
+    },
     flag("regexp-assemble-from-bytecode"),
     flag("regexp-interpret-all"),
     flag("regexp-jit-all"),
     flag("regexp-tier-up"),
     flag("script-context-cells"),
     flag("sparkplug"),
+    flag("stress-maglev"),
     flag("track-field-types"),
     flag("turbofan"),
     flag("turbolev"),
@@ -359,7 +368,10 @@ mod tests {
                     continue;
                 }
                 // these set no other flag
-                if matches!(kind.as_str(), "GENERIC_IMPLICATION" | "MIN_VALUE_IMPLICATION") {
+                if matches!(
+                    kind.as_str(),
+                    "GENERIC_IMPLICATION" | "MIN_VALUE_IMPLICATION" | "MAX_VALUE_IMPLICATION"
+                ) {
                     continue;
                 }
                 // a condition is a flag, or `!flag`; other expressions name no flag here

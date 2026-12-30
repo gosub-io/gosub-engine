@@ -15,9 +15,10 @@ fn flags_jitless_implies_from_the_host_do_not_abort() {
         jitless: true,
         single_threaded: false,
         flags: vec![
-            // directly, through another flag (`--turbofan` off turns `--osr-from-maglev` off),
-            // and by an alias (`--opt` is `--turbofan`)
-            "--flag-processing-mode=abort-on-error --maglev --sparkplug --osr-from-maglev --opt".to_owned(),
+            // directly, through another flag (`--turbofan` off sets `--osr-from-maglev` to 0),
+            // by an alias (`--opt` is `--turbofan`), and one V8 158 added (`--stress-maglev`)
+            "--flag-processing-mode=abort-on-error --maglev --sparkplug --osr-from-maglev=1 --opt --stress-maglev"
+                .to_owned(),
         ],
     }));
     let mut realm = <V8 as Runtime>::Realm::new(&RealmOptions::default()).unwrap();

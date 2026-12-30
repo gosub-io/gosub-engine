@@ -187,7 +187,7 @@ the one exception is `stat` by path, which a role without files gets back as
 `EPERM` so a library's `exists()` probe on page input is a missing file and
 not a dead renderer, while `fstat` on its own descriptors keeps working in
 every spelling libc and std use; a script engine's probes - `pkey_alloc`, and
-opening `/proc/self/maps` or `/etc/localtime` - are answered with an error it
+opening `/proc/self/maps`, `/etc/localtime` or the CPU frequency in `/sys` - are answered with an error it
 has a fallback for, see [javascript.md](javascript.md). The filter's default is a trap rather than a
 kill so the signal can be reported; a compromised child can install its own
 handler and survive the signal, but the refused syscall still never runs),
