@@ -223,6 +223,15 @@ fn secure(remote: &Remote, doh: bool, probe_every: Duration) -> (Secure, Arc<Fak
 /// [`secure`], with `bootstrap` looking the server's name up.
 fn secure_over(remote: &Remote, doh: bool, bootstrap: Arc<dyn Resolver>, probe_every: Duration) -> (Secure, Arc<Fake>) {
     let fallback = Fake::new(SYSTEM_IP);
-    let secure = Secure::with(remote, doh, fallback.clone(), bootstrap, probe_every, None, false).unwrap();
+    let secure = Secure::with(
+        remote,
+        doh,
+        fallback.clone(),
+        bootstrap,
+        probe_every,
+        None,
+        ProxyUse::default(),
+    )
+    .unwrap();
     (secure, fallback)
 }

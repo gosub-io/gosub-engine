@@ -50,7 +50,7 @@ pub enum FallbackAnswer {
 /// An answer holds for the reason it was given for: an allow while the server could not be
 /// reached does not cover a certificate it then shows and that is rejected.
 #[derive(Default)]
-pub(super) struct Consent {
+pub(crate) struct Consent {
     /// The number of the question that is out.
     pub(super) asking: Option<u64>,
     /// Questions put so far, to number them.

@@ -29,6 +29,19 @@ pub(crate) fn proxy_in_use(var: impl Fn(&str) -> Option<String>) -> bool {
     ProxyVars::read(var).names_one()
 }
 
+/// The proxies of `vars` for the resolver. The unit tests' servers are on this machine, not
+/// behind its proxy.
+pub(crate) fn dns_proxies(vars: &ProxyVars) -> Option<Arc<dyn gosub_dns::Proxies>> {
+    vars.for_dns().filter(|_| cfg!(not(test)))
+}
+
+/// [`dns_proxies`] for a resolver that asks through the engine's prompt, which hears their
+/// names.
+pub(crate) fn prompted_proxies(engine_ctx: &EngineContext, vars: &ProxyVars) -> Option<Arc<dyn gosub_dns::Proxies>> {
+    engine_ctx.dns_fallback.add_proxies(&vars.dns_proxy_hosts());
+    dns_proxies(vars)
+}
+
 /// What a resolver in this process puts the fallback question through.
 pub(crate) fn asker(engine_ctx: &EngineContext) -> Arc<dyn gosub_dns::AskFallback> {
     engine_ctx.dns_fallback.asker(engine_ctx.event_tx.clone())

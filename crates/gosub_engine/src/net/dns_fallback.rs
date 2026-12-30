@@ -25,6 +25,9 @@ const MOST_PENDING: usize = 256;
 pub(crate) struct DnsFallbackPrompt {
     /// The embedder answers the question ([`GosubEngine::set_dns_fallback_prompt`](crate::GosubEngine::set_dns_fallback_prompt)).
     enabled: AtomicBool,
+    /// The names of the proxies DNS queries may go through. While the question is about one of
+    /// them, the lookup of any other name may wait for its answer.
+    proxies: Mutex<HashSet<String>>,
     state: Mutex<State>,
 }
 
@@ -48,13 +51,24 @@ struct State {
     /// whose failure on one comes in after the answer is started again at once, once: a
     /// lookup that still waits does not start it over and over. The next allow counts anew.
     allowed: HashMap<String, HashSet<TabId>>,
-    /// The last answer was for every name, and no question was put since: a name whose
+    /// The last answer let every name through, and no question was put since: a name whose
     /// lookup noted itself only after that answer counts as allowed too.
     every_name: bool,
+    /// The token of the newest question whose answer set `every_name`. The answer to an older
+    /// one, still on its way to the resolvers meanwhile, leaves it alone.
+    every_name_by: u64,
     /// Groups whose answer is on its way to the resolvers, with the names asked about. Their
     /// names still wait until it is taken: a navigation started again before that would only
     /// fail again.
-    applying: Vec<(Group, Vec<String>)>,
+    applying: Vec<Applying>,
+}
+
+/// An answer on its way to the resolvers.
+struct Applying {
+    /// Of the question answered.
+    token: u64,
+    group: Group,
+    names: Vec<String>,
 }
 
 /// A navigation that failed waiting for the answer.
@@ -129,6 +143,19 @@ pub struct DnsFallbackQuestion {
 }
 
 impl DnsFallbackPrompt {
+    /// Adds the hosts of the proxies the DNS queries of a new resolver may go through. Those of
+    /// the one before stay: the network process keeps the proxies it was started with.
+    pub(crate) fn add_proxies(&self, hosts: &[String]) {
+        self.proxies
+            .lock()
+            .extend(hosts.iter().filter_map(|host| name_of(host)));
+    }
+
+    /// Whether `name` is that of such a proxy.
+    pub(crate) fn is_proxy(&self, name: &str) -> bool {
+        self.proxies.lock().contains(name)
+    }
+
     pub(crate) fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::SeqCst);
     }
@@ -171,7 +198,8 @@ impl DnsFallbackPrompt {
     /// the others out that ask the same (same server and reason, and for `ThisName` the same
     /// name); the rest are told one by one. An answer to a question that is no longer out is
     /// dropped. An allow starts the navigations that failed waiting for it again: every one,
-    /// or for one name those that failed on it. The resolvers have the answer before that.
+    /// or for one name those that failed on it; for a proxy's name also every one, as their
+    /// lookups go through the proxy. The resolvers have the answer before that.
     pub(crate) fn answer(&self, token: u64, answer: DnsFallbackAnswer, events: &EventChannel) {
         let mut state = self.state.lock();
         state.drop_unwanted(events);
@@ -182,6 +210,8 @@ impl DnsFallbackPrompt {
         let told = state.open.remove(0);
         let group = told.group();
         let host = told.question.host.clone();
+        let every_name = answer == DnsFallbackAnswer::UntilRecovered
+            || (answer == DnsFallbackAnswer::ThisName && self.is_proxy(&told.name()));
         let same = |open: &Open| {
             open.group() == group && (answer != DnsFallbackAnswer::ThisName || open.question.host == host)
         };
@@ -189,7 +219,11 @@ impl DnsFallbackPrompt {
         answered.insert(0, told);
         state.open = open;
         let hosts: Vec<String> = answered.iter().map(Open::name).collect();
-        state.applying.push((group.clone(), hosts.clone()));
+        state.applying.push(Applying {
+            token,
+            group: group.clone(),
+            names: hosts.clone(),
+        });
         if !state.open.is_empty() {
             state.tell(events);
         }
@@ -200,14 +234,15 @@ impl DnsFallbackPrompt {
         }
         // The resolvers have the answer: what waited for it may go now.
         let mut state = self.state.lock();
-        if let Some(at) = state.applying.iter().position(|(applying, _)| *applying == group) {
-            state.applying.remove(at);
-        }
-        let only = (answer == DnsFallbackAnswer::ThisName).then_some(host.as_str());
+        state.applying.retain(|applying| applying.token != token);
+        let only = (answer == DnsFallbackAnswer::ThisName && !every_name).then_some(host.as_str());
         let allow = answer != DnsFallbackAnswer::Deny;
         let retry = state.settle(&group, only, allow);
-        state.every_name = answer == DnsFallbackAnswer::UntilRecovered;
-        if state.every_name {
+        if token > state.every_name_by {
+            state.every_name_by = token;
+            state.every_name = every_name;
+        }
+        if every_name {
             // The names allowed before are allowed anew.
             state.allowed.values_mut().for_each(HashSet::clear);
         }
@@ -229,7 +264,7 @@ impl DnsFallbackPrompt {
         let Some(name) = name_of(host) else { return };
         let mut state = self.state.lock();
         let mut groups: Vec<Group> = state.open.iter().map(Open::group).collect();
-        groups.extend(state.applying.iter().map(|(group, _)| group.clone()));
+        groups.extend(state.applying.iter().map(|applying| applying.group.clone()));
         if groups.is_empty() || (state.pending.len() >= MOST_PENDING && !state.pending.contains_key(&name)) {
             return;
         }
@@ -256,7 +291,7 @@ impl DnsFallbackPrompt {
         // out by then, waits there for an answer that is not its own. Not with a question out
         // about the name itself, or its answer on the way: that allow was for an earlier outage.
         let asked = state.open.iter().any(|open| open.name() == name)
-            || state.applying.iter().any(|(_, names)| names.contains(&name));
+            || state.applying.iter().any(|applying| applying.names.contains(&name));
         if !asked
             && state
                 .allowed
@@ -309,7 +344,7 @@ impl State {
         for open in &gone {
             let group = open.group();
             if !self.open.iter().any(|open| open.group() == group)
-                && !self.applying.iter().any(|(applying, _)| *applying == group)
+                && !self.applying.iter().any(|applying| applying.group == group)
             {
                 self.settle(&group, None, false);
             }
@@ -321,11 +356,20 @@ impl State {
 
     /// `group` no longer holds back its names, or only the name `only`. A name nothing holds
     /// back any more lets its failed navigations go; returned to start again with `allow`,
-    /// and the name kept in `allowed`.
+    /// and the name kept in `allowed`. A name with a question of its own out, or the
+    /// answer to it on its way, waits for that.
     fn settle(&mut self, group: &Group, only: Option<&str>, allow: bool) -> Vec<Failed> {
         let mut freed = HashSet::new();
+        let mut asked: Vec<String> = self
+            .open
+            .iter()
+            .filter(|open| open.group() == *group)
+            .map(Open::name)
+            .collect();
+        let applying = self.applying.iter().filter(|applying| applying.group == *group);
+        asked.extend(applying.flat_map(|applying| applying.names.iter().cloned()));
         self.pending.retain(|name, waits| {
-            if only.is_some_and(|only| only != name) {
+            if only.is_some_and(|only| only != name) || asked.contains(name) {
                 return true;
             }
             waits.retain(|waits| waits != group);
@@ -601,6 +645,133 @@ mod tests {
             };
             assert_eq!(got, want, "{answer:?}");
         }
+    }
+
+    /// "This name" for a proxy's name lets the pages through whose lookups go through that
+    /// proxy: they start again, also one whose failure comes in after the answer. Not a page
+    /// with a question of its own out, and not on a no.
+    #[tokio::test]
+    async fn an_allow_for_a_proxys_name_starts_every_page_again() {
+        let (events, _rx) = broadcast::channel(8);
+        for answer in [DnsFallbackAnswer::ThisName, DnsFallbackAnswer::Deny] {
+            let prompt = DnsFallbackPrompt::default();
+            prompt.add_proxies(&["Proxy.Test".to_string(), "192.0.2.1".to_string()]);
+            prompt.add_proxies(&["later.test".to_string()]);
+            prompt.set_enabled(true);
+            ask(&prompt, "proxy.test", &events);
+            ask(&prompt, "asked.test", &events);
+            prompt.note_pending("page.test");
+            prompt.note_pending("asked.test");
+            let (page, page_tx, mut page_rx) = tab();
+            let (asked, asked_tx, mut asked_rx) = tab();
+            let (late, late_tx, mut late_rx) = tab();
+            assert!(prompt.note_failed(page, &waiting("page.test"), page_tx.downgrade()));
+            assert!(prompt.note_failed(asked, &waiting("asked.test"), asked_tx.downgrade()));
+            answer_out(&prompt, answer, &events);
+            let allowed = answer == DnsFallbackAnswer::ThisName;
+            assert_eq!(retried(&mut page_rx).await, allowed, "{answer:?}");
+            assert!(!retried(&mut asked_rx).await, "{answer:?}");
+            assert_eq!(
+                prompt.note_failed(late, &waiting("late.test"), late_tx.downgrade()),
+                allowed
+            );
+            assert_eq!(retried(&mut late_rx).await, allowed, "{answer:?}");
+        }
+    }
+
+    /// Does `then` while the resolver takes the answer.
+    struct Meanwhile<F>(F);
+
+    impl<F: FnOnce() + Send> Reply for Meanwhile<F> {
+        fn wanted(&self) -> bool {
+            true
+        }
+
+        fn answer(self: Box<Self>, _answer: DnsFallbackAnswer) {
+            (self.0)();
+        }
+    }
+
+    /// The proxy's name is allowed while the answer for a page is on its way to its resolver:
+    /// the page starts again once that is there, not before, and once.
+    #[tokio::test]
+    async fn a_page_waits_for_its_own_answer_to_arrive() {
+        let (prompt, events, _rx) = enabled();
+        prompt.add_proxies(&["proxy.test".to_string()]);
+        let prompt = Arc::new(prompt);
+        let waiting_then = Arc::new(Mutex::new(None));
+        let meanwhile = {
+            let (prompt, events, seen) = (Arc::clone(&prompt), events.clone(), Arc::clone(&waiting_then));
+            Meanwhile(move || {
+                answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+                *seen.lock() = Some(prompt.waiting_tabs());
+            })
+        };
+        assert!(prompt.ask(question("page.test"), Box::new(meanwhile), &events).is_ok());
+        ask(&prompt, "proxy.test", &events);
+        prompt.note_pending("page.test");
+        let (page, tx, mut rx) = tab();
+        assert!(prompt.note_failed(page, &waiting("page.test"), tx.downgrade()));
+        answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+        assert_eq!(*waiting_then.lock(), Some(1), "started before its answer arrived");
+        assert!(retried(&mut rx).await);
+        assert!(!retried(&mut rx).await);
+        assert!(prompt.state.lock().applying.is_empty());
+    }
+
+    /// The proxy's name is allowed while the answer for a page is still on its way: a page that
+    /// fails after both is started again, whatever its name. A no that comes later ends that.
+    #[tokio::test]
+    async fn an_older_answer_does_not_undo_the_one_for_the_proxy() {
+        let (prompt, events, _rx) = enabled();
+        prompt.add_proxies(&["proxy.test".to_string()]);
+        let prompt = Arc::new(prompt);
+        let nested = {
+            let (prompt, events) = (Arc::downgrade(&prompt), events.clone());
+            Meanwhile(move || {
+                let prompt = prompt.upgrade().unwrap();
+                assert_eq!(prompt.question(&events).unwrap().host, "proxy.test");
+                answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+            })
+        };
+        assert!(prompt.ask(question("page.test"), Box::new(nested), &events).is_ok());
+        ask(&prompt, "proxy.test", &events);
+        answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+
+        let (late, late_tx, mut late_rx) = tab();
+        assert!(prompt.note_failed(late, &waiting("late.test"), late_tx.downgrade()));
+        assert!(retried(&mut late_rx).await);
+
+        ask(&prompt, "other.test", &events);
+        answer_out(&prompt, DnsFallbackAnswer::Deny, &events);
+        let (denied, denied_tx, _denied_rx) = tab();
+        assert!(!prompt.note_failed(denied, &waiting("denied.test"), denied_tx.downgrade()));
+    }
+
+    /// An allow for every name that arrives after a newer answer still allows the names from
+    /// before anew: a tab started again for one of them is started again once more.
+    #[tokio::test]
+    async fn an_allow_that_arrives_late_still_counts_anew() {
+        let (prompt, events, _rx) = enabled();
+        let prompt = Arc::new(prompt);
+        let (a, a_tx, mut a_rx) = tab();
+        ask(&prompt, "a.test", &events);
+        answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+        assert!(prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
+        assert!(retried(&mut a_rx).await);
+
+        let nested = {
+            let (prompt, events) = (Arc::downgrade(&prompt), events.clone());
+            Meanwhile(move || {
+                let prompt = prompt.upgrade().unwrap();
+                ask(&prompt, "other.test", &events);
+                answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+            })
+        };
+        assert!(prompt.ask(question("page.test"), Box::new(nested), &events).is_ok());
+        answer_out(&prompt, DnsFallbackAnswer::UntilRecovered, &events);
+        assert!(prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
+        assert!(retried(&mut a_rx).await);
     }
 
     /// Only a failure of the lookup of a waiting name counts: another error on that host does

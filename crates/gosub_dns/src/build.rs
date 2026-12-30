@@ -4,12 +4,14 @@ use crate::cache::Cache;
 use crate::config::{DnsConfig, Mode, SettingError};
 use crate::hickory::Hickory;
 use crate::overrides::Overrides;
-use crate::secure::Secure;
-use crate::{AskFallback, Name, Purpose, ResolveError, Resolver, Resolving, System};
+use crate::proxy::{ByPurpose, Route};
+use crate::secure::{ProxyUse, Secure};
+use crate::{AskFallback, Name, Proxies, Purpose, ResolveError, Resolver, Resolving, System};
 use std::sync::Arc;
 
 /// The two resolvers [`build`] gives, over one upstream: they share its connections and its
-/// outage state, which hold no names.
+/// outage state, which hold no names. With proxies there is a second upstream, for the names
+/// of the proxies.
 #[derive(Clone)]
 pub struct Chains {
     /// Overrides, then the cache, then the upstream.
@@ -17,7 +19,8 @@ pub struct Chains {
     /// Overrides, then the upstream: nothing it looks up is kept, by this crate. In `system`
     /// mode the operating system may still keep it (systemd-resolved, nscd, the macOS
     /// resolver), and in `doh` and `dot` mode too while their server is unreachable, with a
-    /// silent fallback or once the user allowed the fallback.
+    /// silent fallback or once the user allowed the fallback. The addresses of a proxy the
+    /// queries go through are kept, as those of the DNS server are.
     pub uncached: Arc<dyn Resolver>,
 }
 
@@ -27,22 +30,68 @@ pub struct Chains {
 /// `localhost` still answer, as [`lookup`](crate::lookup) never asks a resolver for them. So do
 /// the overrides.
 pub fn build(config: &DnsConfig) -> Chains {
-    build_asking(config, None)
+    build_asking(config, None, None)
 }
 
 /// [`build`], with `ask` to put the question to the user when `dns.remote.fallback` is `ask`
-/// and [`DnsConfig::prompt`] is set. Without either, `ask` acts as `off`.
-pub fn build_asking(config: &DnsConfig, ask: Option<Arc<dyn AskFallback>>) -> Chains {
-    build_asking_with(config, ask, Arc::new(System))
+/// and [`DnsConfig::prompt`] is set. Without either, `ask` acts as `off`. The DNS servers are
+/// reached through `proxies` in every mode but `system`.
+pub fn build_asking(
+    config: &DnsConfig,
+    ask: Option<Arc<dyn AskFallback>>,
+    proxies: Option<Arc<dyn Proxies>>,
+) -> Chains {
+    build_asking_with(config, ask, proxies, Arc::new(System))
 }
 
 /// [`build_asking`], with `system` as the resolver a DoH or DoT lookup falls back to: for tests.
-pub fn build_asking_with(config: &DnsConfig, ask: Option<Arc<dyn AskFallback>>, system: Arc<dyn Resolver>) -> Chains {
+pub fn build_asking_with(
+    config: &DnsConfig,
+    ask: Option<Arc<dyn AskFallback>>,
+    proxies: Option<Arc<dyn Proxies>>,
+    system: Arc<dyn Resolver>,
+) -> Chains {
     for warning in config.warnings() {
         log::warn!("dns: {warning}");
     }
     let ask = ask.filter(|_| config.prompt);
-    build_over(config, upstream(config, ask, system))
+    let Some(proxies) = proxies.filter(|_| config.mode != Mode::System && config.errors().is_empty()) else {
+        let proxy = ProxyUse {
+            in_use: config.proxy,
+            ..ProxyUse::default()
+        };
+        return build_over(config, upstream(config, ask, proxy, system));
+    };
+    // The proxies' own names are looked up directly, by a resolver that shares nothing with
+    // the other one: a server that cannot be reached one way may well be the other way.
+    let names = Arc::default();
+    let proxy = |route| ProxyUse {
+        in_use: true,
+        route,
+        names: Arc::clone(&names),
+    };
+    let direct = upstream(config, ask.clone(), proxy(None), Arc::clone(&system));
+    let own = build_over(config, direct);
+    let server = config.remote.server.as_ref();
+    let route = Arc::new(Route::new(
+        proxies,
+        Arc::clone(&own.cached),
+        server.map(|server| server.name.clone()),
+        config.mode == Mode::Doh,
+    ));
+    let through = build_over(config, upstream(config, ask, proxy(Some(Arc::clone(&route))), system));
+    // Above the caches: an answer that came through the proxy is not one for the proxy's name.
+    let both = |through, direct| -> Arc<dyn Resolver> {
+        Arc::new(ByPurpose {
+            through,
+            direct,
+            route: Arc::clone(&route),
+        })
+    };
+    Chains {
+        cached: both(through.cached, Arc::clone(&own.cached)),
+        uncached: both(through.uncached, Arc::clone(&own.uncached)),
+    }
 }
 
 /// [`build`], with `upstream` in place of the one `config` names: for tests.
@@ -62,26 +111,29 @@ pub fn build_over(config: &DnsConfig, upstream: Arc<dyn Resolver>) -> Chains {
 }
 
 /// The resolver for names the overrides don't answer.
-fn upstream(config: &DnsConfig, ask: Option<Arc<dyn AskFallback>>, system: Arc<dyn Resolver>) -> Arc<dyn Resolver> {
+fn upstream(
+    config: &DnsConfig,
+    ask: Option<Arc<dyn AskFallback>>,
+    proxy: ProxyUse,
+    system: Arc<dyn Resolver>,
+) -> Arc<dyn Resolver> {
     if config.errors().is_empty() {
         return match config.mode {
             Mode::System => Arc::new(System),
-            Mode::Nameservers => match Hickory::new(&config.remote) {
+            Mode::Nameservers => match Hickory::new(&config.remote, proxy.route) {
                 Ok(hickory) => Arc::new(hickory),
                 Err(reason) => {
                     log::error!("dns: the nameservers cannot be used, names will not resolve: {reason}");
                     Arc::new(Misconfigured(reason))
                 }
             },
-            Mode::Doh | Mode::Dot => {
-                match Secure::new(&config.remote, config.mode == Mode::Doh, ask, config.proxy, system) {
-                    Ok(secure) => Arc::new(secure),
-                    Err(reason) => {
-                        log::error!("dns: the DNS server cannot be used, names will not resolve: {reason}");
-                        Arc::new(Misconfigured(reason))
-                    }
+            Mode::Doh | Mode::Dot => match Secure::new(&config.remote, config.mode == Mode::Doh, ask, proxy, system) {
+                Ok(secure) => Arc::new(secure),
+                Err(reason) => {
+                    log::error!("dns: the DNS server cannot be used, names will not resolve: {reason}");
+                    Arc::new(Misconfigured(reason))
                 }
-            }
+            },
         };
     }
     let reason = config
@@ -247,7 +299,12 @@ mod tests {
             config.proxy = proxy;
             let ask = Arc::new(Asker::default());
             let system: Arc<dyn Resolver> = Arc::new(Misconfigured("the system resolver was asked".into()));
-            let chains = build_asking_with(&config, asker.then(|| ask.clone() as Arc<dyn AskFallback>), system);
+            let chains = build_asking_with(
+                &config,
+                asker.then(|| ask.clone() as Arc<dyn AskFallback>),
+                None,
+                system,
+            );
             let result = lookup(&*chains.uncached, "a.test", Purpose::Page).await;
             if prompt && asker {
                 assert_eq!(result, Err(ResolveError::FallbackPending));

@@ -3,7 +3,7 @@ use crate::engine::events::IoCommand;
 use crate::engine::types::IoChannel;
 use crate::engine::EngineContext;
 use crate::net::dns_chains::DnsChains;
-use crate::net::dns_config::{asker, engine_dns_config, DnsReload, OneQueued};
+use crate::net::dns_config::{asker, engine_dns_config, prompted_proxies, DnsReload, OneQueued};
 use crate::net::fetcher::{fetcher_config_from, reach_config, EngineNetContext, Fetcher};
 #[cfg(feature = "process-isolation")]
 use crate::net::protocols::identities::ClientIdentity;
@@ -203,7 +203,8 @@ impl IoRouter {
     /// A router that reads the system's resolver files from `files`.
     pub(crate) fn with_system_files(engine_ctx: Arc<EngineContext>, files: gosub_dns::SystemFiles) -> Self {
         let config = engine_dns_config(&engine_ctx, &files);
-        let chains = gosub_dns::build_asking(&config, Some(asker(&engine_ctx)));
+        let proxies = prompted_proxies(&engine_ctx, &ProxyVars::from_env());
+        let chains = gosub_dns::build_asking(&config, Some(asker(&engine_ctx)), proxies);
         Self::build(engine_ctx, chains, config, files)
     }
 
@@ -212,7 +213,7 @@ impl IoRouter {
     pub(crate) fn with_system(engine_ctx: Arc<EngineContext>, system: Arc<dyn gosub_dns::Resolver>) -> Self {
         let files = gosub_dns::SystemFiles::default();
         let config = engine_dns_config(&engine_ctx, &files);
-        let chains = gosub_dns::build_asking_with(&config, Some(asker(&engine_ctx)), system);
+        let chains = gosub_dns::build_asking_with(&config, Some(asker(&engine_ctx)), None, system);
         Self::build(engine_ctx, chains, config, files)
     }
 
@@ -345,7 +346,8 @@ impl IoRouter {
         let built = tokio::task::spawn_blocking(move || {
             let config = engine_dns_config(&ctx, &files);
             (config != current).then(|| {
-                let resolver = gosub_dns::build_asking(&config, Some(asker(&ctx)));
+                let proxies = prompted_proxies(&ctx, &ProxyVars::from_env());
+                let resolver = gosub_dns::build_asking(&config, Some(asker(&ctx)), proxies);
                 (config, resolver)
             })
         })
@@ -1233,6 +1235,8 @@ fn spawn_io_thread_with(
                                     Ok(fetchers) => Some(fetchers),
                                     Err(e) => {
                                         log::error!("Failed to create fetcher for zone {zone_id}: {e}");
+                                        // As above: no fetch event ends it.
+                                        REF_REGISTRY.forget_request(req.req_id);
                                         let why = gosub_sonar::net::types::NetError::Other(Arc::new(e.into()));
                                         let _ = reply_tx.send(FetchResult::Error(why));
                                         continue;
@@ -2527,7 +2531,7 @@ mod tests {
             let var = |name: &str| (proxy && name == "HTTPS_PROXY").then(|| "http://proxy.test:3128".to_string());
             let config = engine_dns_config_with(&ctx, &gosub_dns::SystemFiles::default(), var);
             let system = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
-            let chains = gosub_dns::build_asking_with(&config, Some(asker(&ctx)), system);
+            let chains = gosub_dns::build_asking_with(&config, Some(asker(&ctx)), None, system);
             let failed = gosub_dns::lookup(&*chains.cached, "page.test", gosub_dns::Purpose::Page).await;
             assert_eq!(failed, Err(gosub_dns::ResolveError::FallbackPending));
             let told: Vec<bool> = std::iter::from_fn(|| events.try_recv().ok())
@@ -2675,6 +2679,49 @@ mod tests {
             assert_eq!(REF_REGISTRY.request_meta(req_id), None, "{url}");
             assert_eq!(REF_REGISTRY.request_navigation(req_id), None, "{url}");
         }
+        io.shutdown().await;
+    }
+
+    /// The prompt hears the names of the proxies a resolver gets, when it gets them.
+    #[tokio::test]
+    async fn the_prompt_knows_the_proxies_of_the_resolver() {
+        let ctx = test_engine_ctx();
+        for host in ["first.test", "later.test"] {
+            assert!(!ctx.dns_fallback.is_proxy(host), "{host}");
+            let vars = ProxyVars::read(|name| (name == "ALL_PROXY").then(|| format!("socks5://{host}:1080")));
+            let _ = prompted_proxies(&ctx, &vars);
+            assert!(ctx.dns_fallback.is_proxy(host), "{host}");
+        }
+        assert!(ctx.dns_fallback.is_proxy("first.test"));
+    }
+
+    /// Nothing stays registered of a request whose zone gets no fetchers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_without_fetchers_leaves_nothing_registered() {
+        use crate::engine::types::NavigationId;
+        use crate::net::types::{Initiator, ResourceKind};
+
+        let ctx = test_engine_ctx();
+        // Not a header value, so there is no client to be made.
+        let agent = gosub_config::settings::Setting::String("bad\nagent".into());
+        ctx.config_store.set("net.user_agent", agent).unwrap();
+        let io = spawn_io_thread(ctx);
+        let zone = ZoneId::new();
+        register(&io, zone, DnsCache::Off);
+        let nav = NavigationId::new();
+        let req = FetchRequest::builder(http::Method::GET, url::Url::parse("http://127.0.0.1:1/").unwrap())
+            .with_reference(REF_REGISTRY.to_net(RequestReference::Navigation(nav)))
+            .build();
+        let req_id = req.req_id;
+        REF_REGISTRY.register_request(req_id, ResourceKind::Document, Initiator::Navigation);
+        REF_REGISTRY.register_navigation(req_id, nav);
+        let (_handle, reply) = submit_to_io(zone, Some(crate::tab::TabId::new()), req, io.subscribe(), None)
+            .await
+            .unwrap();
+        let got = timeout(Duration::from_secs(10), reply).await;
+        assert!(matches!(got, Ok(Ok(FetchResult::Error(NetError::Other(_))))), "{got:?}");
+        assert_eq!(REF_REGISTRY.request_meta(req_id), None);
+        assert_eq!(REF_REGISTRY.request_navigation(req_id), None);
         io.shutdown().await;
     }
 

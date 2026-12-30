@@ -1,14 +1,15 @@
 //! One server asked over HTTPS or TLS, with hickory: `doh` and `dot` modes.
 //!
 //! While the server cannot be reached (an outage) lookups do not wait for it: they fail, go
-//! to the system's resolver if `dns.remote.fallback` is `silent`, or with `ask` fail while
-//! the user is asked whether the system's resolver may answer. A query that gets no
-//! answer is an outage only if the server answered nothing else since it was sent: one slow
-//! name is a timeout for that name, not for every name. Only an outage falls back. An answer
-//! with an error, a DoH error status and a rejected certificate do not: a filtering server
-//! may block a name that way, and someone in the middle could otherwise turn the encryption
-//! off by presenting a certificate of their own. Only `ask` asks then too, with a warning:
-//! a captive portal causes the same, and the user is the one who can tell.
+//! to the system's resolver if `dns.remote.fallback` is `silent` and no proxy is in use, or
+//! with `ask` fail while the user is asked whether the system's resolver may answer. A
+//! query that gets no answer is an outage only if the server answered nothing else since it
+//! was sent: one slow name is a timeout for that name, not for every name. Only an outage
+//! falls back. An answer with an error, a DoH error status and a rejected certificate do
+//! not: a filtering server may block a name that way, and someone in the middle could
+//! otherwise turn the encryption off by presenting a certificate of their own. Only `ask`
+//! asks then too, with a warning: a captive portal causes the same, and the user is the one
+//! who can tell.
 
 mod consent;
 #[cfg(test)]
@@ -17,6 +18,7 @@ mod verifier;
 
 use crate::config::{Fallback, Remote, Server};
 use crate::hickory::{ask, client, from_hosts, hosts, query_name, spawned, Client, Failure, OnReply};
+use crate::proxy::Route;
 use crate::{lookup, Answer, Name, Purpose, ResolveError, Resolver, Resolving, Source, System};
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::FutureExt;
@@ -27,7 +29,7 @@ use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::CertificateDer;
 use rustls::ClientConfig;
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,6 +49,24 @@ pub(crate) struct Secure {
     inner: Arc<Inner>,
 }
 
+/// A client, and the addresses of the server it asks.
+struct Connected {
+    client: Client,
+    servers: Vec<SocketAddr>,
+}
+
+/// What a [`Secure`] knows of the embedder's proxies.
+#[derive(Default)]
+pub(crate) struct ProxyUse {
+    /// A proxy is in use, whether it covers the server or not.
+    pub(crate) in_use: bool,
+    /// The way to the server; without it the connection is direct.
+    pub(crate) route: Option<Arc<Route>>,
+    /// What the user said about the proxies' names. Shared by the resolver that looks them up,
+    /// which has no route, and the one with the route.
+    pub(crate) names: Arc<Mutex<Consent>>,
+}
+
 /// A lookup of the server's name that failed.
 struct BuildFailure {
     at: Instant,
@@ -62,10 +82,11 @@ struct Inner {
     /// Tries after the first.
     retries: usize,
     tls: ClientConfig,
+    route: Option<Arc<Route>>,
     verifier: Arc<Recording>,
     hosts: Option<Arc<Hosts>>,
     /// Built from the bootstrap addresses, or once the server's name resolved.
-    client: Mutex<Option<Arc<Client>>>,
+    client: Mutex<Option<Arc<Connected>>>,
     /// Goes up with each flush, under the lock of `client`: a client whose server name lookup
     /// started before it is not kept, and a try from before it starts no outage.
     flushes: AtomicUsize,
@@ -87,6 +108,8 @@ struct Inner {
     /// Puts the question with `ask`; without it `ask` acts as `off`.
     ask: Option<Arc<Question>>,
     consent: Arc<Mutex<Consent>>,
+    /// [`ProxyUse::names`].
+    proxy_names: Arc<Mutex<Consent>>,
     /// Looks the server's own name up when no bootstrap address is given.
     bootstrap: Arc<dyn Resolver>,
     probe_every: Duration,
@@ -148,7 +171,7 @@ impl Secure {
         remote: &Remote,
         doh: bool,
         ask: Option<Arc<dyn AskFallback>>,
-        proxy: bool,
+        proxy: ProxyUse,
         fallback: Arc<dyn Resolver>,
     ) -> Result<Secure, String> {
         Secure::with(remote, doh, fallback, Arc::new(System), PROBE_EVERY, ask, proxy)
@@ -161,9 +184,13 @@ impl Secure {
         bootstrap: Arc<dyn Resolver>,
         probe_every: Duration,
         ask: Option<Arc<dyn AskFallback>>,
-        proxy: bool,
+        proxy: ProxyUse,
     ) -> Result<Secure, String> {
-        let server = remote.server.clone().ok_or("no DoH or DoT server is set")?;
+        let mut server = remote.server.clone().ok_or("no DoH or DoT server is set")?;
+        // The system's resolver would go past the proxy, and no one would know.
+        if proxy.in_use && server.fallback == Fallback::Silent {
+            server.fallback = Fallback::Off;
+        }
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let inner: Arc<dyn ServerCertVerifier> = if remote.test_roots.is_empty() {
             let platform = rustls_platform_verifier::Verifier::new(provider.clone())
@@ -195,7 +222,7 @@ impl Secure {
             Arc::new(Question {
                 ask,
                 server: server.name.clone(),
-                proxy,
+                proxy: proxy.in_use,
             })
         });
         let inner = Inner {
@@ -211,11 +238,16 @@ impl Secure {
             timeout: remote.timeout,
             retries: remote.retries,
             tls,
+            consent: match &proxy.route {
+                Some(_) => Arc::default(),
+                None => Arc::clone(&proxy.names),
+            },
+            proxy_names: proxy.names,
+            route: proxy.route,
             verifier,
             outage: Arc::default(),
             fallback,
             ask,
-            consent: Arc::default(),
             bootstrap,
             probe_every,
             #[cfg(test)]
@@ -339,11 +371,11 @@ impl Inner {
         result
     }
 
-    /// One try at the server. A failure that is not an answer from the server, with a
-    /// certificate rejected on the way, is a certificate failure, whatever hickory made of it.
-    /// An outage it finds is started here.
+    /// One try at the server, or two when the address of its proxy came too late for the first.
+    /// A failure that is not an answer from the server, with a certificate rejected on the way,
+    /// is a certificate failure, whatever hickory made of it. An outage it finds is started here.
     async fn ask(&self, query_name: hickory_resolver::proto::rr::Name) -> Result<Answer, Failure> {
-        let sent = Instant::now();
+        let mut sent = Instant::now();
         let flushes = self.flushes.load(Ordering::SeqCst);
         let client = match self.client().await {
             Ok(client) => client,
@@ -352,15 +384,35 @@ impl Inner {
                 return Err(Failure { outage, ..failure });
             }
         };
+        if let Some(route) = &self.route {
+            route.proxies_resolve(&client.servers).await?;
+            // The lookup of a proxy's name is not a try at the server.
+            sent = Instant::now();
+        }
         let rejected = self.verifier.rejected.load(Ordering::SeqCst);
         let source = if self.doh { Source::Doh } else { Source::Dot };
         // `dns.remote.timeout` is for each try, the connection and the TLS handshake included.
         let tries = u32::try_from(self.retries).unwrap_or(u32::MAX).saturating_add(1);
         let bound = self.timeout.saturating_mul(tries);
-        let failure = match ask(&client, query_name, source, Some(bound)).await {
+        let mut failure = match ask(&client.client, query_name.clone(), source, Some(bound)).await {
             Ok(answer) => return Ok(answer),
             Err(failure) => failure,
         };
+        if let Some(route) = self.route.as_ref().filter(|_| !failure.answered) {
+            match route.found_since(&client.servers, sent).await {
+                // The user is asked about the proxy's name, and not about this one as well.
+                Err(ResolveError::FallbackPending) => return Err(ResolveError::FallbackPending.into()),
+                Ok(true) => {
+                    sent = Instant::now();
+                    failure = match ask(&client.client, query_name, source, Some(bound)).await {
+                        Ok(answer) => return Ok(answer),
+                        Err(failure) => failure,
+                    };
+                }
+                Ok(false) => {}
+                Err(_) => self.deny_as_for_the_proxy(sent),
+            }
+        }
         if failure.answered {
             return Err(failure);
         }
@@ -383,8 +435,19 @@ impl Inner {
         Err(Failure { outage, ..failure })
     }
 
+    /// The name of the server's proxy did not resolve. When the user said no to the system's
+    /// resolver for it, that goes for the pages' names too: they are not asked again. Not after
+    /// a reply from the server since `sent`: that forgets what they said.
+    fn deny_as_for_the_proxy(&self, sent: Instant) {
+        let denied = self.proxy_names.lock().denied.clone();
+        let mut consent = self.consent.lock();
+        if !self.answered_since(Some(sent)) {
+            consent.denied.extend(denied);
+        }
+    }
+
     /// The client, built first if the server's name has to be looked up.
-    async fn client(&self) -> Result<Arc<Client>, Failure> {
+    async fn client(&self) -> Result<Arc<Connected>, Failure> {
         if let Some(client) = self.client.lock().clone() {
             return Ok(client);
         }
@@ -434,7 +497,7 @@ impl Inner {
         *client = new;
     }
 
-    fn client_for(&self, ips: &[IpAddr]) -> Client {
+    fn client_for(&self, ips: &[IpAddr]) -> Connected {
         let server_name: Arc<str> = Arc::from(self.server.name.as_str());
         let servers = ips.iter().map(|&ip| {
             let mut connection = if self.doh {
@@ -466,7 +529,7 @@ impl Inner {
                 question.ask.withdrawn();
             }
         });
-        client(
+        let client = client(
             servers,
             self.timeout,
             self.retries,
@@ -474,7 +537,12 @@ impl Inner {
                 config: self.tls.clone(),
             },
             on_reply,
-        )
+            self.route.clone(),
+        );
+        Connected {
+            client,
+            servers: ips.iter().map(|&ip| SocketAddr::new(ip, self.server.port)).collect(),
+        }
     }
 
     /// Starts an outage for a try sent at `sent` through `client` that got no answer, unless
@@ -482,7 +550,7 @@ impl Inner {
     /// Decided under the outage's lock, so an answer that ends it is not overtaken by an older
     /// verdict. After a flush since (`flushes` is the count at the start of the try) it is an
     /// outage for that try only.
-    fn started(&self, sent: Instant, flushes: usize, error: &ResolveError, client: Option<&Arc<Client>>) -> bool {
+    fn started(&self, sent: Instant, flushes: usize, error: &ResolveError, client: Option<&Arc<Connected>>) -> bool {
         let mut outage = self.outage.lock();
         if self.answered.lock().is_some_and(|at| at >= sent) {
             return false;
@@ -515,7 +583,7 @@ impl Inner {
     /// The server's addresses may be what stopped working, or a captive portal's: without
     /// bootstrap addresses its name is looked up again next time. Only for the client the try
     /// went through: another lookup may have built one for the new addresses since.
-    fn forget_addresses(&self, tried: &Arc<Client>) {
+    fn forget_addresses(&self, tried: &Arc<Connected>) {
         if !self.server.bootstrap.is_empty() {
             return;
         }

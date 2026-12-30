@@ -65,6 +65,7 @@ pub mod detail;
 pub(crate) mod dns_chains;
 pub(crate) mod dns_config;
 pub mod dns_fallback;
+pub(crate) mod dns_proxy;
 pub(crate) mod dns_watch;
 pub(crate) mod emitter;
 pub use data_url::decode as decode_data_url;

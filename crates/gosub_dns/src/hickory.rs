@@ -2,12 +2,12 @@
 //! `dot` share with it.
 
 use crate::config::Remote;
+use crate::proxy::{Route, Runtime};
 use crate::{Answer, Name, Purpose, ResolveError, Resolver, Resolving, Source};
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use futures_util::{FutureExt, StreamExt};
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverOpts};
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::xfer::{DnsExchange, DnsHandle, RetryDnsHandle};
 use hickory_resolver::net::{DnsError, NetError, NoRecords};
 use hickory_resolver::proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Edns, Query, ResponseCode};
@@ -30,14 +30,14 @@ pub(crate) type OnReply = Arc<dyn Fn() + Send + Sync>;
 /// TLS and HTTPS are padded.
 #[derive(Clone)]
 pub(crate) struct Heard {
-    runtime: TokioRuntimeProvider,
+    runtime: Runtime,
     on_reply: OnReply,
 }
 
 impl ConnectionProvider for Heard {
     type Conn = HeardConn;
     type FutureConn = BoxFuture<'static, Result<HeardConn, NetError>>;
-    type RuntimeProvider = TokioRuntimeProvider;
+    type RuntimeProvider = Runtime;
 
     fn new_connection(
         &self,
@@ -59,14 +59,14 @@ impl ConnectionProvider for Heard {
         .boxed())
     }
 
-    fn runtime_provider(&self) -> &TokioRuntimeProvider {
+    fn runtime_provider(&self) -> &Runtime {
         &self.runtime
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct HeardConn {
-    conn: DnsExchange<TokioRuntimeProvider>,
+    conn: DnsExchange<Runtime>,
     on_reply: OnReply,
     /// Pads each query, so its size does not give the name away.
     pad: bool,
@@ -74,7 +74,7 @@ pub(crate) struct HeardConn {
 
 impl DnsHandle for HeardConn {
     type Response = BoxStream<'static, Result<DnsResponse, NetError>>;
-    type Runtime = TokioRuntimeProvider;
+    type Runtime = Runtime;
 
     fn send(&self, mut request: DnsRequest) -> Self::Response {
         if self.pad {
@@ -113,26 +113,35 @@ fn pad(request: &mut DnsRequest) {
     }
 }
 
-/// Asks the nameservers itself, over UDP with TCP when an answer is truncated. hickory's
+/// Asks the nameservers itself, over UDP with TCP when an answer is truncated, or over TCP
+/// only when a proxy covers the server: no proxy the engine speaks to carries UDP. hickory's
 /// resolver is not used: it keeps a cache, and reads the hosts file from disk. Caching is a
 /// layer of its own, and the hosts file comes from the broker.
 pub(crate) struct Hickory {
     client: Mutex<Client>,
+    /// Which nameservers a proxy covered when the client was made.
+    covered: Mutex<Vec<bool>>,
     /// Makes a client for the same nameservers.
     renew: Box<dyn Fn() -> Client + Send + Sync>,
     hosts: Option<Arc<Hosts>>,
+    /// The nameservers, and the proxies that may cover them.
+    route: Option<(Arc<Route>, Vec<SocketAddr>)>,
     /// Query tasks that ran to the end.
     #[cfg(test)]
     finished: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Hickory {
-    pub(crate) fn new(remote: &Remote) -> Result<Hickory, String> {
-        let server = |addr: &SocketAddr| {
-            let mut udp = ConnectionConfig::udp();
-            udp.port = addr.port();
+    /// With `route`, through the proxy that covers each server.
+    pub(crate) fn new(remote: &Remote, route: Option<Arc<Route>>) -> Result<Hickory, String> {
+        let server = |addr: &SocketAddr, route: Option<&Route>| {
             let mut tcp = ConnectionConfig::tcp();
             tcp.port = addr.port();
+            if route.is_some_and(|route| covered(route, *addr)) {
+                return NameServerConfig::new(addr.ip(), true, vec![tcp]);
+            }
+            let mut udp = ConnectionConfig::udp();
+            udp.port = addr.port();
             NameServerConfig::new(addr.ip(), true, vec![udp, tcp])
         };
         // No TLS here: an empty root store, so the system's is not read (and not needed).
@@ -144,27 +153,43 @@ impl Hickory {
                 .with_no_client_auth();
         let nameservers = remote.nameservers.clone();
         let (timeout, retries) = (remote.timeout, remote.retries);
+        let covering = route.clone().map(|route| (route, nameservers.clone()));
         let renew = Box::new(move || {
             let tls = TlsConfig { config: config.clone() };
-            client(nameservers.iter().map(server), timeout, retries, tls, Arc::new(|| {}))
+            let servers = nameservers.iter().map(|addr| server(addr, route.as_deref()));
+            client(servers, timeout, retries, tls, Arc::new(|| {}), route.clone())
         });
         Ok(Hickory {
+            covered: Mutex::new(all_covered(covering.as_ref())),
             client: Mutex::new(renew()),
             renew,
             hosts: hosts(remote),
+            route: covering,
             #[cfg(test)]
             finished: Arc::default(),
         })
     }
 }
 
-/// A client for `servers`; `retries` are the tries after the first.
+/// Also when the covering proxy cannot be used: the connection then fails with why.
+fn covered(route: &Route, addr: SocketAddr) -> bool {
+    !matches!(route.covering(addr), Ok(None))
+}
+
+fn all_covered(route: Option<&(Arc<Route>, Vec<SocketAddr>)>) -> Vec<bool> {
+    route.map_or_else(Vec::new, |(route, servers)| {
+        servers.iter().map(|addr| covered(route, *addr)).collect()
+    })
+}
+
+/// A client for `servers`, through the proxies of `route`; `retries` are the tries after the first.
 pub(crate) fn client(
     servers: impl IntoIterator<Item = NameServerConfig>,
     timeout: Duration,
     retries: usize,
     tls: TlsConfig,
     on_reply: OnReply,
+    route: Option<Arc<Route>>,
 ) -> Client {
     // The other pool options keep hickory's defaults: two servers asked at once, the fastest
     // first (so the list's order does not count), random source ports. Retries are
@@ -173,7 +198,7 @@ pub(crate) fn client(
     options.timeout = timeout;
     let context = Arc::new(PoolContext::new(options, tls));
     let heard = Heard {
-        runtime: TokioRuntimeProvider::default(),
+        runtime: Runtime::new(route),
         on_reply,
     };
     let pool = NameServerPool::from_config(servers, context, heard);
@@ -196,8 +221,19 @@ pub(crate) fn hosts(remote: &Remote) -> Option<Arc<Hosts>> {
 
 impl Resolver for Hickory {
     fn resolve(&self, name: &Name, _purpose: Purpose) -> Resolving {
+        // An address is this machine's until the network changes: then the server is behind the
+        // proxy, or no longer, which takes another client.
+        // Under the lock until that is there: another lookup must not take the old one.
+        let mut covered = self.covered.lock();
+        let now = all_covered(self.route.as_ref());
+        if *covered != now {
+            *covered = now;
+            self.flush();
+        }
+        drop(covered);
         let client = self.client.lock().clone();
         let hosts = self.hosts.clone();
+        let route = self.route.clone();
         let name = name.as_str().to_string();
         #[cfg(test)]
         let finished = Arc::clone(&self.finished);
@@ -205,9 +241,18 @@ impl Resolver for Hickory {
             let answer = match query_name(&name) {
                 Ok(query_name) => match from_hosts(hosts.as_deref(), &query_name) {
                     Some(answer) => Ok(answer),
-                    None => ask(&client, query_name, Source::Nameserver, None)
-                        .await
-                        .map_err(|failure| failure.error),
+                    None => {
+                        let reachable = match &route {
+                            Some((route, servers)) => route.proxies_resolve(servers).await,
+                            None => Ok(()),
+                        };
+                        match reachable {
+                            Ok(()) => ask(&client, query_name, Source::Nameserver, None)
+                                .await
+                                .map_err(|failure| failure.error),
+                            Err(e) => Err(e),
+                        }
+                    }
                 },
                 Err(e) => Err(e),
             };
@@ -727,7 +772,7 @@ mod tests {
             nameservers: vec![SocketAddr::from(([127, 0, 0, 1], 53))],
             ..Remote::default()
         };
-        if let Err(e) = Hickory::new(&remote) {
+        if let Err(e) = Hickory::new(&remote, None) {
             panic!("{e}");
         }
     }
@@ -745,7 +790,7 @@ mod tests {
     #[tokio::test]
     async fn a_nameserver_answers_with_both_address_families() {
         let server = server(zone(&[("a.test", &["192.0.2.1", "2001:db8::1"], 300)])).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         let answer = lookup(&dns, "A.Test", Purpose::Page).await.unwrap();
         assert_eq!(
             ips(&answer),
@@ -764,7 +809,7 @@ mod tests {
     #[tokio::test]
     async fn valid_until_comes_from_the_record_ttl() {
         let server = server(zone(&[("short.test", &["192.0.2.1"], 7)])).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         let answer = lookup(&dns, "short.test", Purpose::Page).await.unwrap();
         let left = answer.valid_until.unwrap() - Instant::now();
         assert!(
@@ -779,7 +824,7 @@ mod tests {
         let mut zone = zone(&[("target.test", &["192.0.2.1", "2001:db8::1"], 300)]);
         zone.cnames.insert("c.test", ("target.test", 5));
         let server = server(zone).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         let answer = lookup(&dns, "c.test", Purpose::Page).await.unwrap();
         assert_eq!(
             ips(&answer),
@@ -798,7 +843,7 @@ mod tests {
         let mut zone = zone(&[]);
         zone.cnames.insert("dangling.test", ("gone.test", 60));
         let server = server(zone).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         assert_eq!(
             lookup(&dns, "dangling.test", Purpose::Page).await,
             Err(ResolveError::NotFound)
@@ -814,7 +859,7 @@ mod tests {
         zone.cnames.insert("b.test", ("target.test", 5));
         zone.alias_only = true;
         let server = server(zone).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         let answer = lookup(&dns, "c.test", Purpose::Page).await.unwrap();
         assert_eq!(
             ips(&answer),
@@ -843,7 +888,7 @@ mod tests {
         zone.cnames.insert("loop2.test", ("loop1.test", 60));
         zone.alias_only = true;
         let server = server(zone).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
 
         let failed = lookup(&dns, "loop1.test", Purpose::Page).await;
         assert!(
@@ -869,7 +914,7 @@ mod tests {
         zone.cnames.insert("dangling.test", ("gone.test", 60));
         zone.alias_only = true;
         let server = server(zone).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         assert_eq!(
             lookup(&dns, "dangling.test", Purpose::Page).await,
             Err(ResolveError::NotFound)
@@ -883,7 +928,7 @@ mod tests {
         zone.cnames.insert("c.test", ("target.test", 60));
         zone.stray = Some(("other.test", Ipv4Addr::new(203, 0, 113, 9)));
         let server = server(zone).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
         assert_eq!(ips(&answer), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
         let answer = lookup(&dns, "c.test", Purpose::Page).await.unwrap();
@@ -894,7 +939,7 @@ mod tests {
     #[tokio::test]
     async fn a_ttl_over_the_signed_range_counts_as_zero() {
         let server = server(zone(&[("big.test", &["192.0.2.1"], u32::MAX)])).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         let answer = lookup(&dns, "big.test", Purpose::Page).await.unwrap();
         assert!(
             answer.valid_until.unwrap() <= Instant::now(),
@@ -908,7 +953,7 @@ mod tests {
     #[tokio::test]
     async fn a_name_is_asked_as_written() {
         let server = server(zone(&[])).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         for name in ["-a.test", "a!b.test", "a+b.test", "~user.test", "_dmarc.test"] {
             assert_eq!(
                 lookup(&dns, name, Purpose::Page).await,
@@ -938,7 +983,7 @@ mod tests {
             ..zone(&[("a.test", &["192.0.2.1", "2001:db8::1"], 1)])
         })
         .await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
         // A came in at about 0 s, so about 0.7 s is left; from the end it would be 1 s.
         let left = answer.valid_until.unwrap() - Instant::now();
@@ -954,11 +999,14 @@ mod tests {
             ..zone(&[("a.test", &["192.0.2.1", "2001:db8::1"], 300)])
         })
         .await;
-        let dns = Hickory::new(&Remote {
-            timeout: Duration::from_millis(300),
-            retries: 0,
-            ..remote(&server)
-        })
+        let dns = Hickory::new(
+            &Remote {
+                timeout: Duration::from_millis(300),
+                retries: 0,
+                ..remote(&server)
+            },
+            None,
+        )
         .unwrap();
         let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
         assert_eq!(ips(&answer), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
@@ -986,7 +1034,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_with_no_records_in_one_family_is_whole() {
         let server = server(zone(&[("a.test", &["192.0.2.1"], 300)])).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
         let left = answer.valid_until.unwrap() - Instant::now();
         assert!(left > Duration::from_secs(290), "{left:?}");
@@ -995,7 +1043,7 @@ mod tests {
     #[tokio::test]
     async fn a_name_the_server_does_not_know_is_not_found() {
         let server = server(zone(&[])).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         assert_eq!(
             lookup(&dns, "missing.test", Purpose::Page).await,
             Err(ResolveError::NotFound)
@@ -1005,7 +1053,7 @@ mod tests {
     #[tokio::test]
     async fn a_name_without_address_records_has_no_addresses() {
         let server = server(zone(&[("empty.test", &[], 300)])).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         assert_eq!(
             lookup(&dns, "empty.test", Purpose::Page).await,
             Err(ResolveError::NoAddresses)
@@ -1024,11 +1072,14 @@ mod tests {
         .await;
         for retries in [0, 2] {
             server.asked.lock().clear();
-            let dns = Hickory::new(&Remote {
-                timeout: Duration::from_millis(300),
-                retries,
-                ..remote(&server)
-            })
+            let dns = Hickory::new(
+                &Remote {
+                    timeout: Duration::from_millis(300),
+                    retries,
+                    ..remote(&server)
+                },
+                None,
+            )
             .unwrap();
             assert_eq!(
                 lookup(&dns, "slow.test", Purpose::Page).await,
@@ -1048,10 +1099,13 @@ mod tests {
     async fn a_hosts_line_that_is_not_utf8_skips_only_that_line() {
         let server = server(zone(&[("b.test", &["192.0.2.50"], 300)])).await;
         let hosts = b"192.0.2.1 a.test\n# caf\xe9\n192.0.2.3 caf\xe9.test\n192.0.2.2 b.test\n".to_vec();
-        let dns = Hickory::new(&Remote {
-            hosts: Some(hosts),
-            ..remote(&server)
-        })
+        let dns = Hickory::new(
+            &Remote {
+                hosts: Some(hosts),
+                ..remote(&server)
+            },
+            None,
+        )
         .unwrap();
         for (name, ip) in [("a.test", "192.0.2.1"), ("b.test", "192.0.2.2")] {
             let answer = lookup(&dns, name, Purpose::Page).await.unwrap();
@@ -1074,10 +1128,13 @@ mod tests {
         for order in [[silent.addr, alive.addr], [alive.addr, silent.addr]] {
             silent.asked.lock().clear();
             alive.asked.lock().clear();
-            let dns = Hickory::new(&Remote {
-                nameservers: order.to_vec(),
-                ..Remote::default()
-            })
+            let dns = Hickory::new(
+                &Remote {
+                    nameservers: order.to_vec(),
+                    ..Remote::default()
+                },
+                None,
+            )
             .unwrap();
             let started = Instant::now();
             let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
@@ -1092,17 +1149,20 @@ mod tests {
     async fn the_hosts_file_answers_first_when_it_is_on() {
         let server = server(zone(&[("h.test", &["192.0.2.1"], 300)])).await;
         let hosts = b"# comment\n192.0.2.9 h.test alias.test\n".to_vec();
-        let on = Hickory::new(&Remote {
-            hosts: Some(hosts),
-            ..remote(&server)
-        })
+        let on = Hickory::new(
+            &Remote {
+                hosts: Some(hosts),
+                ..remote(&server)
+            },
+            None,
+        )
         .unwrap();
         let answer = lookup(&on, "h.test", Purpose::Page).await.unwrap();
         assert_eq!(ips(&answer), ["192.0.2.9".parse::<IpAddr>().unwrap()]);
         assert_eq!(answer.source, Source::Hosts);
         assert!(server.asked(RecordType::A).is_empty());
 
-        let off = Hickory::new(&remote(&server)).unwrap();
+        let off = Hickory::new(&remote(&server), None).unwrap();
         let answer = lookup(&off, "h.test", Purpose::Page).await.unwrap();
         assert_eq!(ips(&answer), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(answer.source, Source::Nameserver);
@@ -1112,7 +1172,7 @@ mod tests {
     #[tokio::test]
     async fn every_lookup_reaches_the_server() {
         let server = server(zone(&[("a.test", &["192.0.2.1"], 300)])).await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         lookup(&dns, "a.test", Purpose::Page).await.unwrap();
         lookup(&dns, "a.test", Purpose::Page).await.unwrap();
         assert_eq!(server.asked(RecordType::A).len(), 2);
@@ -1128,7 +1188,7 @@ mod tests {
             ..zone(&[("a.test", &["192.0.2.1"], 300)])
         })
         .await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         let caller = lookup(&dns, "a.test", Purpose::Page);
         let gave_up = tokio::time::timeout(Duration::from_millis(50), caller).await;
         assert!(gave_up.is_err(), "answered before the caller gave up");
@@ -1150,7 +1210,7 @@ mod tests {
             ..zone(&[("big.test", &["192.0.2.1"], 300)])
         })
         .await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         let answer = lookup(&dns, "big.test", Purpose::Page).await.unwrap();
         assert_eq!(ips(&answer), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(
@@ -1192,7 +1252,7 @@ mod tests {
             ..zone(&[("big.test", &["192.0.2.1"], 300)])
         })
         .await;
-        let dns = Hickory::new(&remote(&server)).unwrap();
+        let dns = Hickory::new(&remote(&server), None).unwrap();
         lookup(&dns, "big.test", Purpose::Page).await.unwrap();
         let asked = server.asked.lock().clone();
         assert!(
@@ -1215,7 +1275,7 @@ mod tests {
             ..Zone::default()
         };
         let server = server(zone).await;
-        let dns = Arc::new(Hickory::new(&remote(&server)).unwrap());
+        let dns = Arc::new(Hickory::new(&remote(&server), None).unwrap());
         let first = tokio::spawn({
             let dns = Arc::clone(&dns);
             async move { lookup(&*dns, "a.test", Purpose::Page).await }

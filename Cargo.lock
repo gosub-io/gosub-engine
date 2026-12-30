@@ -3493,6 +3493,7 @@ dependencies = [
  "regex",
  "rusqlite",
  "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sha2 0.11.1",

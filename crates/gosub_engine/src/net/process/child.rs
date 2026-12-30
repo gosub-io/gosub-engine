@@ -217,7 +217,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
             // Requests in flight finish on their connection and their resolver; the next
             // ones resolve again, through the new one.
             ToNet::Dns(config) => {
-                dns.replace(gosub_dns::build_asking(&config, Some(asker.clone())));
+                dns.replace(settings.dns_chains(&config, Some(asker.clone())));
                 for fetcher in fetchers.values() {
                     if let Err(e) = fetcher.reset_connections() {
                         eprintln!("[net] could not drop the pooled connections: {e}");
@@ -984,7 +984,7 @@ fn configured(
 ) -> (gosub_sonar::FetcherConfig, DnsChains) {
     (
         settings.fetcher_config(),
-        DnsChains::new(gosub_dns::build_asking(&settings.dns, ask), note),
+        DnsChains::new(settings.dns_chains(&settings.dns, ask), note),
     )
 }
 
