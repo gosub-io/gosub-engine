@@ -183,8 +183,9 @@ Differences from a page parsed in the broker:
 - A one-shot renderer (fork server without a pool, exec per render) runs no scripts.
 
 V8 under the renderer's confinement: `uname` and `prlimit64` on itself are allowed;
-`pkey_alloc` is answered `ENOSYS`; opening `/proc/self/maps` or `/etc/localtime` is
-answered `EACCES` (V8 and libc have fallbacks); the time zone is settled before the
+`pkey_alloc` is answered `ENOSYS`; opening `/proc/self/maps`, `/etc/localtime`,
+`/sys/devices/system/cpu/cpu0/tsc_freq_khz` or `.../cpu0/cpufreq/cpuinfo_max_freq` is
+answered `EACCES` (V8, abseil and libc have fallbacks); the time zone is settled before the
 lockdown (`gosub_sandbox::prime_time_zone`); `RLIMIT_AS` is 64 GiB, for the address space
 V8 reserves and never commits. No executable memory, no threads.
 
