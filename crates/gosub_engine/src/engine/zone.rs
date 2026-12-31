@@ -10,6 +10,7 @@ mod config;
 #[allow(clippy::module_inception)]
 mod zone;
 
+pub use zone::DnsCache;
 pub use zone::ZoneContext;
 pub use zone::ZoneId;
 pub use zone::ZoneServices;

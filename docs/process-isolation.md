@@ -482,7 +482,9 @@ navigation that produced it), never from anything the requester sent.
   and one per space in the network process) whose DNS resolver refuses a name
   if *any* answer is more private than that space and which classifies IP
   literals - including the `2130706433` / `0x7f000001` / `127.1` spellings and
-  the NAT64/6to4/IPv4-mapped IPv6 embeddings - at every redirect hop. There is
+  the NAT64/6to4/IPv4-mapped IPv6 embeddings - at every redirect hop. The one
+  name it does not judge is the http(s) proxy's own, which is often on this
+  machine; a page is refused that name instead. There is
   no second lookup for a rebinding attack to poison. Which space the
   *document* is in is settled the same way: by the address its
   navigation's response came from (the connection's peer, carried over from
@@ -490,6 +492,10 @@ navigation that produced it), never from anything the requester sent.
   used for that document's loads once the tab commits it - never by resolving
   its host again. A response that came through a proxy, or from no connection,
   places only an IP-literal host; a named one is public.
+  Behind a proxy that resolves the names, the engine never sees the address a
+  name stands for, so there this holds only for IP literals, `localhost` and
+  the proxy's own name: any other name that leads into the proxy's network
+  gets through, unless the proxy refuses it.
 - **Opaque-response blocking** (`net::orb`). A cross-origin response body only
   reaches a renderer when it is something a page may embed: images, media,
   CSS, scripts, fonts. HTML, JSON and XML - by declared type, or by what the
@@ -575,7 +581,8 @@ vault) is tracked separately; see [Known limits](#known-limits-and-roadmap).
   `renderer-soak` hammers one renderer with hundreds of navigations and checks
   memory stays flat; `engine-remote-latency <backend> [local|remote]` times
   keystrokes and toggles from the tab command to the next composited frame
-  in either mode.
+  in either mode. The harness is built with the `testing` feature:
+  `cargo run -p gosub_engine --features testing --bin isolation-harness -- <tool>`.
 - `examples/mini-browser` is a minimal winit embedder with everything switched
   on; `Ctrl+P` prints the live process tree and the renderer pool.
 

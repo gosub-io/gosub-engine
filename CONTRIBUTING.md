@@ -18,6 +18,7 @@ This is an initial (but not fully complete) contribution guide.
 * [Modules](#modules)
 * [Signed Commits](#signed-commits)
 * [PR Guidelines](#pr-guidelines)
+* [CodeRabbit Reviews](#coderabbit-reviews)
 * [What to do?](#what-to-do)
     * [Your first contribution](#your-first-contribution)
     * [Other paths](#other-paths)
@@ -100,6 +101,9 @@ When creating PRs, please keep the following things in mind:
     * It's a common practice for us to rebase & squash commits before/during the PR creation. Some of us work on multiple computers and can rack up 10+ commits - these are squashed to (ideally) 1 prior to merging into main. Your PR might not be approved until you reduce your commit count.
 * We are not Rust experts
     * Most of the core developers are *relatively* new to Rust but have good experience in other languages. We may not know every idiomatic Rust way but we are trying to move in that direction as we collectively gain experience in the langauge.
+
+## CodeRabbit Reviews
+CodeRabbit reviews every PR. Its comments are suggestions, not requirements. Fix the ones that are right, and reply briefly to the ones you think are wrong or out of scope. A maintainer decides what must be fixed before merge.
 
 ## What to do?
 Great! You're now familiar with our contribution guidelines and maybe even a bit of our codebase. So...now what?

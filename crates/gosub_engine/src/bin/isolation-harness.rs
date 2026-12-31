@@ -158,23 +158,53 @@ fn main() {
         }
     }
 
+    let scenario = std::env::args().nth(1).unwrap_or_default();
+    // The servers of the scenarios are on this machine, not behind its proxy. Those of these two
+    // are on the internet.
+    if !matches!(scenario.as_str(), "engine-soak" | "engine-stress") {
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            std::env::remove_var(name);
+        }
+    }
+
     // The engine scenarios run as an embedder would: the broker confined,
     // here before any thread. Writes go to the temp dir, which is where every
     // scenario puts what it writes.
-    if std::env::args().nth(1).is_some_and(|s| s.starts_with("engine-")) {
+    if scenario.starts_with("engine-") {
         gosub_engine::child_process::lock_down_broker(&[]);
     }
-    let scenario = std::env::args().nth(1).unwrap_or_default();
     let code = match scenario.as_str() {
         "direct" => direct(),
         "net-events" => net_events(),
         "engine-net-events" => engine_net_events(),
         "engine-net-settings" => engine_net_settings(),
         "engine-gopher" => engine_gopher(),
+        "engine-gopher-override" => engine_gopher_override(),
+        "engine-proxy" => engine_proxy(),
+        "engine-dns-live" => engine_dns_live(),
+        "engine-dns-cache" => engine_dns_cache(),
+        "engine-dns-ask" => engine_dns_ask(),
         "engine-gemini" => engine_gemini(),
         "engine-security" => engine_security(),
         "oversized" => oversized(),
         "resolve" => resolve(),
+        #[cfg(target_os = "linux")]
+        "quiet-start" => quiet_start(),
+        "nameservers" => nameservers(),
+        "dns-live" => dns_live(),
+        "doh" => doh(),
+        "dns-proxy" => dns_proxy(),
+        "engine-dns-proxy" => engine_dns_proxy(),
+        "untrusted" => untrusted(),
         "decode" => decode(),
         "decode-garbage" => decode_garbage(),
         "decode-many" => decode_many(),
@@ -401,6 +431,1646 @@ fn resolve() -> i32 {
             1
         }
     }
+}
+
+/// The network process starts and serves without asking a nameserver anything: a UDP socket
+/// would end it.
+#[cfg(target_os = "linux")]
+fn quiet_start() -> i32 {
+    use gosub_engine::net::process::client::{NetProcess, Outbound};
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    gosub_sandbox::selftest::kill_on_udp_socket();
+    let Ok((port, _server)) = serve_once() else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let out = Outbound {
+        reach: AddressSpace::Loopback,
+        ..Outbound::get(format!("http://127.0.0.1:{port}/"))
+    };
+    let outcome = runtime.block_on(net.fetch(out, &cancel, None)).outcome;
+    net.shutdown();
+    match outcome {
+        FetchOutcome::Ok { status: 200, .. } => 0,
+        other => {
+            eprintln!("the network process did not serve: {other:?}");
+            1
+        }
+    }
+}
+
+/// A DNS server on loopback, UDP and TCP on one port, answering `dns.test` with 127.0.0.1
+/// and every other name with NXDOMAIN. With `truncate_udp` an answer over UDP is truncated and
+/// empty, so the client has to ask again over TCP. Records the names asked, with "udp" or "tcp".
+fn dns_server(truncate_udp: bool) -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>>>)> {
+    // UDP and TCP on the same free port: try again when the TCP one is taken.
+    let (udp, tcp) = loop {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        if let Ok(tcp) = TcpListener::bind(udp.local_addr()?) {
+            break (udp, tcp);
+        }
+    };
+    let port = udp.local_addr()?.port();
+    let asked: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+
+    let seen = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((len, from)) = udp.recv_from(&mut buf) {
+            if let Some(reply) = dns_reply(&buf[..len], truncate_udp, "udp", &seen) {
+                let _ = udp.send_to(&reply, from);
+            }
+        }
+    });
+    let seen = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for stream in tcp.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let seen = Arc::clone(&seen);
+            std::thread::spawn(move || loop {
+                let mut len = [0u8; 2];
+                if stream.read_exact(&mut len).is_err() {
+                    return;
+                }
+                let mut query = vec![0u8; usize::from(u16::from_be_bytes(len))];
+                if stream.read_exact(&mut query).is_err() {
+                    return;
+                }
+                let Some(reply) = dns_reply(&query, false, "tcp", &seen) else {
+                    return;
+                };
+                let Ok(len) = u16::try_from(reply.len()) else {
+                    return;
+                };
+                if stream.write_all(&len.to_be_bytes()).is_err() || stream.write_all(&reply).is_err() {
+                    return;
+                }
+            });
+        }
+    });
+    Ok((port, asked))
+}
+
+/// The answer to one DNS query, built by hand: the header, the question copied, and an A
+/// record for `dns.test`.
+fn dns_reply(
+    query: &[u8],
+    truncate: bool,
+    transport: &str,
+    asked: &parking_lot::Mutex<Vec<String>>,
+) -> Option<Vec<u8>> {
+    // The question: labels up to the root, then type and class.
+    let mut at = 12;
+    let mut labels = Vec::new();
+    loop {
+        let len = usize::from(*query.get(at)?);
+        at += 1;
+        if len == 0 {
+            break;
+        }
+        labels.push(String::from_utf8_lossy(query.get(at..at + len)?).into_owned());
+        at += len;
+    }
+    let kind = u16::from_be_bytes([*query.get(at)?, *query.get(at + 1)?]);
+    let question = query.get(12..at + 4)?;
+    let name = labels.join(".");
+    asked.lock().push(format!("{name} {transport}"));
+
+    let known = name == "dns.test";
+    let answer = known && kind == 1 && !truncate;
+    let mut reply = Vec::new();
+    reply.extend_from_slice(query.get(0..2)?); // id
+    let mut flags: u16 = 0x8180; // a response, recursion desired and available
+    if truncate {
+        flags |= 0x0200;
+    }
+    if !known {
+        flags |= 3; // NXDOMAIN
+    }
+    reply.extend_from_slice(&flags.to_be_bytes());
+    reply.extend_from_slice(&[0, 1, 0, u8::from(answer), 0, 0, 0, 0]);
+    reply.extend_from_slice(question);
+    if answer {
+        // The name as a pointer to the question, A, IN, a TTL of 60, four bytes of address.
+        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+    }
+    Some(reply)
+}
+
+/// `nameservers` mode inside the sandboxed network process: the child asks a nameserver
+/// itself, over UDP (`udp`) or over TCP after a truncated answer (`tcp`), and answers from the
+/// hosts file the broker read (`hosts`). The hosts file is one the child cannot open: it only
+/// has the contents in its settings.
+fn nameservers() -> i32 {
+    use gosub_engine::net::process::client::NetProcess;
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let variant = std::env::args().nth(2).unwrap_or_default();
+    let (host, truncate, hosts_file) = match variant.as_str() {
+        "udp" => ("dns.test", false, false),
+        "tcp" => ("dns.test", true, false),
+        "hosts" => ("hosts.test", false, true),
+        other => {
+            eprintln!("unknown variant {other:?}; one of udp, tcp, hosts");
+            return 2;
+        }
+    };
+    let Ok((dns_port, asked)) = dns_server(truncate) else {
+        eprintln!("could not start the DNS server");
+        return 1;
+    };
+    let Ok((port, server)) = serve_once() else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let nameserver = format!("127.0.0.1:{dns_port}");
+    let dns = gosub_dns::DnsConfig::from_settings_and_files(
+        |key| {
+            match key {
+                "dns.mode" => "nameservers",
+                "dns.remote.nameservers" => nameserver.as_str(),
+                "dns.remote.timeout" => "2",
+                "dns.remote.retries" => "1",
+                "dns.remote.use_hosts_file" if hosts_file => "true",
+                "dns.remote.use_hosts_file" | "dns.local.enabled" => "false",
+                _ => "",
+            }
+            .to_string()
+        },
+        // No real file is read: only what the broker gives the child. With nameservers given
+        // the hosts file is the only file asked for, at whatever path the platform has.
+        |_| Ok(b"127.0.0.1 hosts.test\n".to_vec()),
+    );
+    if !dns.errors().is_empty() {
+        eprintln!("the DNS settings have errors: {:?}", dns.errors());
+        return 1;
+    }
+    let settings = gosub_engine::net::FetcherSettings {
+        dns,
+        ..gosub_engine::net::FetcherSettings::default()
+    };
+    let net = match NetProcess::spawn(None, settings) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let out = gosub_engine::net::process::client::Outbound {
+        reach: AddressSpace::Loopback,
+        ..gosub_engine::net::process::client::Outbound::get(format!("http://{host}:{port}/"))
+    };
+    let outcome = runtime.block_on(net.fetch(out, &cancel, None)).outcome;
+    net.shutdown();
+    drop(server);
+    let asked = asked.lock().clone();
+    println!("the DNS server was asked: {asked:?}");
+    match outcome {
+        FetchOutcome::Ok { status: 200, body, .. } if body == BODY.as_bytes() => {}
+        other => {
+            eprintln!("{host} did not load through the network process: {other:?}");
+            return 1;
+        }
+    }
+    let ok = match variant.as_str() {
+        "udp" => asked.iter().any(|a| a == "dns.test udp") && !asked.iter().any(|a| a.ends_with(" tcp")),
+        "tcp" => asked.iter().any(|a| a == "dns.test tcp"),
+        _ => asked.is_empty(),
+    };
+    if !ok {
+        eprintln!("the DNS server was not asked as expected for {variant}");
+        return 1;
+    }
+    println!("{host} resolved in the network process ({variant})");
+    0
+}
+
+/// Listeners on one port, at 127.0.0.1 and at ::1, both bound before either is handed out.
+/// `None` on a machine without an IPv6 loopback: the scenario is skipped there.
+fn loopback_pair() -> Result<Option<(TcpListener, TcpListener)>, String> {
+    let mut last = String::new();
+    for _ in 0..8 {
+        let v4 = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("cannot listen on 127.0.0.1: {e}"))?;
+        let port = v4.local_addr().map_err(|e| e.to_string())?.port();
+        match TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)) {
+            Ok(v6) => return Ok(Some((v4, v6))),
+            // Another process holds the port on ::1: try another.
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => last = e.to_string(),
+            Err(e) if no_ipv6_loopback(&e) => {
+                println!("skipped: no IPv6 loopback ({e})");
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("cannot listen on ::1: {e}")),
+        }
+    }
+    Err(format!("no port free on both 127.0.0.1 and ::1: {last}"))
+}
+
+/// Whether `e`, from listening on ::1, says the machine has no IPv6 loopback, rather than
+/// that this one listen failed (out of descriptors, say).
+fn no_ipv6_loopback(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let unsupported = e.raw_os_error() == Some(libc::EAFNOSUPPORT);
+    // WSAEAFNOSUPPORT
+    #[cfg(windows)]
+    let unsupported = e.raw_os_error() == Some(10047);
+    #[cfg(not(any(unix, windows)))]
+    let unsupported = false;
+    unsupported || e.kind() == std::io::ErrorKind::AddrNotAvailable
+}
+
+/// An HTTP server on `listener` that answers every request with `body` and keeps the
+/// connection open for the next, as a server the fetcher pools a connection to. Counts the
+/// requests for `/`: a navigation's favicon can come in after the navigation finished.
+fn serve_tagged(listener: TcpListener, body: &'static str) -> Arc<std::sync::atomic::AtomicUsize> {
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let counter = Arc::clone(&counter);
+            std::thread::spawn(move || loop {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if head.starts_with(b"GET / ") {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(reply.as_bytes()).is_err() {
+                    return;
+                }
+            });
+        }
+    });
+    requests
+}
+
+/// A gopher server on `listener` that answers every selector with one line. Counts them.
+#[cfg(feature = "gopher")]
+fn serve_gopher(listener: TcpListener) -> Arc<std::sync::atomic::AtomicUsize> {
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let served = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stream.write_all(b"iHello\t\t\t\r\n.\r\n");
+        }
+    });
+    requests
+}
+
+/// The address the DNS servers behind a proxy are given at. Nothing answers there (RFC 5737).
+const AWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 53);
+
+/// A SOCKS5 and http proxy on loopback. A SOCKS connection or `CONNECT` is relayed to the port
+/// asked for on 127.0.0.1, or to `dns_port` when it is for [`AWAY`]; any other http request is
+/// answered with `body`. Records the hosts asked for.
+fn serve_proxy(body: &'static str, dns_port: u16) -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>>>)> {
+    fn relay(mut client: std::net::TcpStream, port: u16, connected: &[u8]) -> std::io::Result<()> {
+        let mut server = std::net::TcpStream::connect(("127.0.0.1", port))?;
+        client.write_all(connected)?;
+        let (mut from, mut to) = (client.try_clone()?, server.try_clone()?);
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut from, &mut to);
+            let _ = to.shutdown(std::net::Shutdown::Write);
+        });
+        std::io::copy(&mut server, &mut client)?;
+        client.shutdown(std::net::Shutdown::Write)
+    }
+
+    fn serve(
+        mut client: std::net::TcpStream,
+        body: &str,
+        dns_port: u16,
+        asked: &parking_lot::Mutex<Vec<String>>,
+    ) -> std::io::Result<()> {
+        let mut first = [0u8; 1];
+        client.read_exact(&mut first)?;
+        if first[0] != 5 {
+            // `GET http://<host>/ HTTP/1.1`
+            let mut head = first.to_vec();
+            let mut buf = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match client.read(&mut buf)? {
+                    0 => return Ok(()),
+                    n => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let target = head.split(' ').nth(1).unwrap_or_default();
+            if let Some((host, port)) = target.rsplit_once(':').filter(|_| head.starts_with("CONNECT ")) {
+                let away = host.parse() == Ok(AWAY);
+                asked.lock().push(match host.parse::<std::net::Ipv4Addr>() {
+                    Ok(ip) => format!("the address {:?}", ip.octets()),
+                    Err(_) => host.to_string(),
+                });
+                let port = if away { dns_port } else { port.parse().unwrap_or(0) };
+                return relay(client, port, b"HTTP/1.1 200 OK\r\n\r\n");
+            }
+            let host = target.trim_start_matches("http://").split([':', '/']).next();
+            asked.lock().push(host.unwrap_or_default().to_string());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            return client.write_all(reply.as_bytes());
+        }
+        let mut methods = [0u8; 1];
+        client.read_exact(&mut methods)?;
+        client.read_exact(&mut vec![0u8; methods[0] as usize])?;
+        client.write_all(&[5, 0])?;
+        let mut head = [0u8; 4];
+        client.read_exact(&mut head)?;
+        let mut away = false;
+        let host = if head[3] == 3 {
+            let mut len = [0u8; 1];
+            client.read_exact(&mut len)?;
+            let mut name = vec![0u8; len[0] as usize];
+            client.read_exact(&mut name)?;
+            String::from_utf8_lossy(&name).into_owned()
+        } else {
+            let mut ip = vec![0u8; if head[3] == 1 { 4 } else { 16 }];
+            client.read_exact(&mut ip)?;
+            away = ip == AWAY.octets();
+            format!("the address {ip:?}")
+        };
+        asked.lock().push(host);
+        let mut port = [0u8; 2];
+        client.read_exact(&mut port)?;
+        let port = if away { dns_port } else { u16::from_be_bytes(port) };
+        relay(client, port, &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let asked: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(client) = client else { return };
+            let seen = Arc::clone(&seen);
+            std::thread::spawn(move || serve(client, body, dns_port, &seen));
+        }
+    });
+    Ok((port, asked))
+}
+
+/// The proxy named in the environment, with the network process on, or off when the variant ends
+/// in `-in-process`. The names of the pages go to the proxy: the nameserver, which knows none of
+/// them, is not asked. Each page loads a stylesheet from another host, `css.test`, and tries for
+/// a server on `localhost`. Before that, unless the proxy is unusable, http and gopher to a name
+/// blocked in `dns.local.table` are refused, and reach no proxy, server or nameserver.
+/// - `socks`: `ALL_PROXY` is a `socks5://` proxy, which carries http and gopher; a host in
+///   `NO_PROXY` is reached directly, and a respawned process uses the proxy too;
+/// - `socks-localhost`: the proxy is given as `localhost`, and `localhost` is in `NO_PROXY`: the
+///   stylesheet loads, and the page does not get to the server;
+/// - `socks-short-address`: the same with the proxy given as `127.1`;
+/// - `http`: `HTTP_PROXY` carries http, and gopher goes direct;
+/// - `http-named`: the same for a proxy given by a name that leads to this machine;
+/// - `http-user`: the same for a proxy with a user name and no password;
+/// - `unusable`: `ALL_PROXY` names no usable proxy: nothing loads, and nothing connects;
+/// - `unusable-host`: the same for a proxy whose host is no ASCII name;
+/// - `unusable-http`: `HTTP_PROXY` names no usable proxy: http does not load, gopher does;
+/// - `unusable-placeholder`: the same for a value the http client skips without an error.
+#[cfg(feature = "gopher")]
+fn engine_proxy() -> i32 {
+    use gosub_config::settings::Setting;
+    use std::sync::atomic::Ordering;
+
+    let variant = std::env::args().nth(2).unwrap_or_default();
+    let servers = (|| -> std::io::Result<_> {
+        let listen = || -> std::io::Result<(u16, TcpListener)> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            Ok((listener.local_addr()?.port(), listener))
+        };
+        let (http, gopher, private) = (listen()?, listen()?, listen()?);
+        let page: &'static str = Box::leak(
+            format!(
+                "<img src='http://localhost:{}/'><link rel=stylesheet href='http://css.test:{}/a.css'>",
+                private.0, http.0
+            )
+            .into_boxed_str(),
+        );
+        Ok((http, gopher, private.1, page, serve_proxy(page, 0)?, dns_server(false)?))
+    })();
+    let ((http_port, http), (gopher_port, gopher), private, page, (proxy, asked), (dns_port, looked_up)) = match servers
+    {
+        Ok(servers) => servers,
+        Err(e) => {
+            eprintln!("could not start the servers: {e}");
+            return 1;
+        }
+    };
+    let (http, gopher, private) = (
+        serve_tagged(http, page),
+        serve_gopher(gopher),
+        serve_tagged(private, "private"),
+    );
+
+    let (kind, isolated) = match variant.strip_suffix("-in-process") {
+        Some(kind) => (kind, false),
+        None => (variant.as_str(), true),
+    };
+    let kind = kind.to_string();
+    let (name, value) = match kind.as_str() {
+        "socks" => ("ALL_PROXY", format!("socks5://127.0.0.1:{proxy}")),
+        "socks-localhost" => ("ALL_PROXY", format!("socks5://localhost:{proxy}")),
+        "socks-short-address" => ("ALL_PROXY", format!("socks5://127.1:{proxy}")),
+        "http" => ("HTTP_PROXY", format!("http://127.0.0.1:{proxy}")),
+        "http-user" => ("HTTP_PROXY", format!("http://token@127.0.0.1:{proxy}")),
+        "http-named" => ("HTTP_PROXY", format!("http://proxy.test:{proxy}")),
+        "unusable" => ("ALL_PROXY", format!("socks://127.0.0.1:{proxy}")),
+        "unusable-host" => ("ALL_PROXY", format!("socks5://b\u{fc}cher.test:{proxy}")),
+        "unusable-http" => ("HTTP_PROXY", format!("socks://127.0.0.1:{proxy}")),
+        "unusable-placeholder" => ("HTTP_PROXY", format!("http://${{PROXY_HOST}}:{proxy}")),
+        other => {
+            eprintln!(
+                "unknown variant {other:?}; one of socks, socks-localhost, socks-short-address, \
+                 http, http-named, http-user, unusable, unusable-host, unusable-http, \
+                 unusable-placeholder, each with -in-process or not"
+            );
+            return 2;
+        }
+    };
+    std::env::set_var(name, value);
+    if variant.starts_with("socks") {
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+    }
+
+    let runtime = match engine_runtime() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    exit_code(runtime.block_on(async move {
+        let (mut engine, mut events) = start_engine([
+            ("security.network_process", Setting::Bool(isolated)),
+            // The engine loads the page's subresources itself, whatever this was built with.
+            ("security.renderer_process", Setting::Bool(false)),
+            ("dns.local.table", Setting::Map(vec!["proxy.test=127.0.0.1".into(), "blocked.test=".into()])),
+            ("dns.mode", Setting::String("nameservers".into())),
+            (
+                "dns.remote.nameservers",
+                Setting::Map(vec![format!("127.0.0.1:{dns_port}")]),
+            ),
+            ("dns.remote.use_hosts_file", Setting::Bool(false)),
+        ])
+        .await?;
+        net_process_is(&engine, isolated).await?;
+        let mut zone = engine
+            .zone_builder()
+            .create()
+            .map_err(|_| "could not create a zone".to_string())?;
+        let tab = zone
+            .tab_builder()
+            .create()
+            .await
+            .map_err(|_| "could not create a tab".to_string())?;
+        let mut visit = async |url: String| -> Result<(), String> {
+            tab.navigate(url.clone())
+                .await
+                .map_err(|e| format!("navigate {url}: {e:?}"))?;
+            finished(&mut events, &url).await
+        };
+        let http_at = |host: &str| format!("http://{host}:{http_port}/");
+        let gopher_at = |host: &str| format!("gopher://{host}:{gopher_port}/1/");
+        let direct = || (http.load(Ordering::SeqCst), gopher.load(Ordering::SeqCst));
+        // The page's own requests come in after the navigation finished.
+        let subresources_are_right = async || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !asked.lock().iter().any(|host| host == "css.test") {
+                if std::time::Instant::now() > deadline {
+                    return Err(format!(
+                        "the stylesheet did not go through the proxy, which got {asked:?}"
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // The image was asked for before the stylesheet. Give it time to get there.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            if private.load(Ordering::SeqCst) != 0 {
+                return Err("a public page got to a server on localhost".to_string());
+            }
+            if asked.lock().iter().any(|host| host == "localhost") {
+                return Err("a public page's request for localhost went to the proxy".to_string());
+            }
+            Ok(())
+        };
+        let result = async {
+            if !kind.starts_with("unusable") {
+                for url in [http_at("blocked.test"), gopher_at("blocked.test")] {
+                    match visit(url.clone()).await {
+                        Ok(()) => return Err(format!("{url} loaded, and its host is blocked")),
+                        Err(why) if !why.contains("blocked by URL policy") => {
+                            return Err(format!("{url} was not refused: {why}"))
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if direct() != (0, 0) || !asked.lock().is_empty() {
+                    return Err(format!("a blocked host was asked for: {asked:?}, {:?}", direct()));
+                }
+            }
+            match kind.as_str() {
+                "http" | "http-named" | "http-user" => {
+                    visit(http_at("page.test")).await?;
+                    subresources_are_right().await?;
+                    visit(gopher_at("127.0.0.1")).await?;
+                    if direct() != (0, 1) {
+                        return Err(format!("the proxy got {asked:?}, the servers {:?}", direct()));
+                    }
+                }
+                kind if kind.starts_with("unusable") => {
+                    let gopher_loads = visit(gopher_at("127.0.0.1")).await.is_ok();
+                    let expected = name == "HTTP_PROXY";
+                    match visit(http_at("127.0.0.1")).await {
+                        Ok(()) => {
+                            return Err(format!(
+                                "http loaded with an unusable proxy; the proxy got {asked:?}, the servers (http, gopher) {:?}",
+                                direct()
+                            ))
+                        }
+                        Err(why) if !why.contains(name) => return Err(format!("{name} is not named: {why}")),
+                        Err(_) => {}
+                    }
+                    if gopher_loads != expected || direct() != (0, usize::from(expected)) || !asked.lock().is_empty() {
+                        return Err(format!(
+                            "gopher loaded: {gopher_loads}; the proxy got {asked:?}, the servers {:?}",
+                            direct()
+                        ));
+                    }
+                }
+                _ => {
+                    visit(http_at("page.test")).await?;
+                    subresources_are_right().await?;
+                    visit(gopher_at("hole.test")).await?;
+                    if !asked.lock().iter().any(|host| host == "hole.test") {
+                        return Err(format!("gopher did not go through the proxy, which got {asked:?}"));
+                    }
+                    visit(http_at("127.0.0.1")).await?;
+                    visit(gopher_at("127.0.0.1")).await?;
+                    if asked.lock().iter().any(|host| host.starts_with("the address")) {
+                        return Err("a host in NO_PROXY went to the proxy".to_string());
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some(pid) = engine.net_process_pid().await {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-9", &pid.to_string()])
+                            .status();
+                        // A request sent before the broker noticed is lost: ask again.
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                        while visit(http_at("page.test")).await.is_err() {
+                            if std::time::Instant::now() > deadline {
+                                return Err("nothing loaded through the proxy after a respawn".to_string());
+                            }
+                        }
+                        if engine.net_process_pid().await == Some(pid) {
+                            return Err("the network process was not respawned".to_string());
+                        }
+                    }
+                }
+            }
+            if !looked_up.lock().is_empty() {
+                return Err(format!("the nameserver was asked for {looked_up:?}"));
+            }
+            // Still the same kind of engine: an unusable proxy does not end the network process.
+            net_process_is(&engine, isolated).await
+        }
+        .await;
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        result.map(|()| format!("the proxy was used as {variant} says"))
+    }))
+}
+
+#[cfg(not(feature = "gopher"))]
+fn engine_proxy() -> i32 {
+    eprintln!("this harness was built without the gopher feature");
+    2
+}
+
+type EngineEvents = tokio::sync::broadcast::Receiver<gosub_engine::events::EngineEvent>;
+
+/// An engine with `settings` set, started, and its events from before the start.
+async fn start_engine(
+    settings: impl IntoIterator<Item = (&'static str, gosub_config::settings::Setting)>,
+) -> Result<(gosub_engine::GosubEngine, EngineEvents), String> {
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+
+    let mut engine: gosub_engine::GosubEngine = gosub_engine::GosubEngine::new(
+        None,
+        Arc::new(NullBackend::new()),
+        Arc::new(DefaultCompositor::default()),
+    );
+    for (key, value) in settings {
+        engine
+            .settings()
+            .set(key, value)
+            .map_err(|e| format!("could not set {key}: {e}"))?;
+    }
+    let events = engine.subscribe_events();
+    let run = engine.start().map_err(|_| "engine failed to start".to_string())?;
+    tokio::spawn(run);
+    Ok((engine, events))
+}
+
+/// Fails unless the network process runs (`on`) or does not.
+async fn net_process_is(engine: &gosub_engine::GosubEngine, on: bool) -> Result<(), String> {
+    if engine.net_process_pid().await.is_some() == on {
+        Ok(())
+    } else {
+        Err(format!("the network process is not as asked (on: {on})"))
+    }
+}
+
+/// A runtime for a scenario that runs an engine.
+fn engine_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("could not build a runtime: {e}"))
+}
+
+/// A scenario's exit code: 0 for done, which is printed, 1 for the error, which is too.
+fn exit_code(result: Result<String, String>) -> i32 {
+    match result {
+        Ok(done) => {
+            println!("{done}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// Waits up to 15 s for the next navigation to finish: a failure is an error.
+#[cfg(feature = "gopher")]
+async fn finished(events: &mut EngineEvents, url: &str) -> Result<(), String> {
+    use gosub_engine::events::{EngineEvent, NavigationEvent};
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let done = |event: &EngineEvent| {
+        matches!(
+            event,
+            EngineEvent::Navigation {
+                event: NavigationEvent::Finished { .. },
+                ..
+            }
+        )
+    };
+    next_engine_event(events, deadline, url, done).await.map(|_| ())
+}
+
+/// The DoH settings of the network process scenarios, for a server at `url`, with no
+/// fallback.
+fn doh_config(url: &str) -> Result<gosub_dns::DnsConfig, String> {
+    let dns = gosub_dns::DnsConfig::from_settings_and_files(
+        |key| {
+            match key {
+                "dns.mode" => "doh",
+                "dns.remote.doh.url" => url,
+                "dns.remote.bootstrap" => "127.0.0.1",
+                "dns.remote.fallback" => "off",
+                "dns.remote.timeout" => "2",
+                "dns.remote.retries" => "1",
+                "dns.remote.use_hosts_file" | "dns.local.enabled" => "false",
+                _ => "",
+            }
+            .to_string()
+        },
+        |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+    );
+    if dns.errors().is_empty() {
+        Ok(dns)
+    } else {
+        Err(format!("the DNS settings have errors: {:?}", dns.errors()))
+    }
+}
+
+/// The `dns.*` settings applied to a running network process (`NetProcess::set_dns`).
+/// `a.test` is first in `dns.local.table` at 127.0.0.1, where a server keeps the
+/// connection open; the same port on ::1 answers differently.
+/// - `moved`: the table then points `a.test` at ::1, and the next request goes there, not
+///   over the pooled connection;
+/// - `blocked`: the table then blocks `a.test`, and the next request fails;
+/// - `respawn`: the table points at ::1 and the process is ended; the respawned one keeps
+///   the new table.
+fn dns_live() -> i32 {
+    use gosub_engine::net::process::client::{NetProcess, Outbound};
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let variant = std::env::args().nth(2).unwrap_or_default();
+    if !["moved", "blocked", "respawn"].contains(&variant.as_str()) {
+        eprintln!("unknown variant {variant:?}; one of moved, blocked, respawn");
+        return 2;
+    }
+    let (v4, v6) = match loopback_pair() {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return 0,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let Ok(port) = v4.local_addr().map(|a| a.port()) else {
+        return 1;
+    };
+    let first = serve_tagged(v4, "first");
+    serve_tagged(v6, "second");
+    let config = |table: &str| {
+        gosub_dns::DnsConfig::from_settings_and_files(
+            |key| match key {
+                "dns.local.enabled" => "true".to_string(),
+                "dns.local.table" => table.to_string(),
+                _ => String::new(),
+            },
+            |_| Ok(Vec::new()),
+        )
+    };
+    let settings = gosub_engine::net::FetcherSettings {
+        dns: config("a.test=127.0.0.1"),
+        ..gosub_engine::net::FetcherSettings::default()
+    };
+    let net = match NetProcess::spawn(None, settings) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let get = |net: &NetProcess| {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let out = Outbound {
+            reach: AddressSpace::Loopback,
+            ..Outbound::get(format!("http://a.test:{port}/"))
+        };
+        match runtime.block_on(net.fetch(out, &cancel, None)).outcome {
+            FetchOutcome::Ok { status: 200, body, .. } => Ok(String::from_utf8_lossy(&body).into_owned()),
+            other => Err(format!("{other:?}")),
+        }
+    };
+
+    let result = (|| -> Result<String, String> {
+        if get(&net)? != "first" {
+            return Err("the first request did not reach 127.0.0.1".into());
+        }
+        match variant.as_str() {
+            "moved" => {
+                net.set_dns(config("a.test=::1"));
+                match get(&net)?.as_str() {
+                    "second" => Ok(format!("a.test moved to ::1; 127.0.0.1 saw {first:?} requests")),
+                    other => Err(format!("a.test still answered from 127.0.0.1 ({other})")),
+                }
+            }
+            "blocked" => {
+                net.set_dns(config("a.test="));
+                match get(&net) {
+                    Err(e) => Ok(format!("a.test is blocked: {e}")),
+                    Ok(body) => Err(format!("a blocked a.test still loaded ({body})")),
+                }
+            }
+            _ => {
+                net.set_dns(config("a.test=::1"));
+                let Some(pid) = net.pid() else {
+                    return Err("no network process to kill".into());
+                };
+                net.condemn();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while net.is_alive() {
+                    if std::time::Instant::now() > deadline {
+                        return Err("the broker did not notice the kill".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                net.ensure_alive();
+                if net.pid().is_none_or(|new| new == pid) {
+                    return Err("the network process was not respawned".into());
+                }
+                match get(&net)?.as_str() {
+                    "second" => Ok("the respawned process kept a.test at ::1".into()),
+                    other => Err(format!("the respawned process went back to 127.0.0.1 ({other})")),
+                }
+            }
+        }
+    })();
+    net.shutdown();
+    match result {
+        Ok(done) => {
+            println!("{done}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `dns.*` changed through the settings store while the engine runs with its network process:
+/// `a.test` is in `dns.local.table` at 127.0.0.1, and moved to ::1, where the same ports answer
+/// differently. The next http navigation goes to ::1, not over the connection pooled to
+/// 127.0.0.1, and so does a gopher one. After `clear_dns_cache` the network process still
+/// loads. With `early`, the table is changed right after `start()`, while the I/O thread is
+/// still starting: the first navigation goes to ::1.
+#[cfg(feature = "gopher")]
+fn engine_dns_live() -> i32 {
+    use gosub_config::settings::Setting;
+    use std::sync::atomic::Ordering;
+
+    let early = std::env::args().nth(2).as_deref() == Some("early");
+    let pairs = (loopback_pair(), loopback_pair());
+    let ((http_v4, http_v6), (gopher_v4, gopher_v6)) = match pairs {
+        // An error in either is not hidden by a skip in the other.
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("{e}");
+            return 1;
+        }
+        (Ok(Some(http)), Ok(Some(gopher))) => (http, gopher),
+        _ => return 0,
+    };
+    let (Ok(http_port), Ok(gopher_port)) = (http_v4.local_addr(), gopher_v4.local_addr()) else {
+        return 1;
+    };
+    let (http_port, gopher_port) = (http_port.port(), gopher_port.port());
+    let http = (serve_tagged(http_v4, "first"), serve_tagged(http_v6, "second"));
+    let gopher = (serve_gopher(gopher_v4), serve_gopher(gopher_v6));
+
+    let runtime = match engine_runtime() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    exit_code(runtime.block_on(async move {
+        let (mut engine, mut events) = start_engine([
+            ("security.network_process", Setting::Bool(true)),
+            ("dns.local.table", Setting::Map(vec!["a.test=127.0.0.1".into()])),
+        ])
+        .await?;
+        // While the I/O thread is still starting the network process.
+        if early {
+            engine
+                .settings()
+                .set("dns.local.table", Setting::Map(vec!["a.test=::1".into()]))
+                .map_err(|e| format!("could not set dns.local.table: {e}"))?;
+        }
+        net_process_is(&engine, true).await?;
+        let mut zone = engine
+            .zone_builder()
+            .create()
+            .map_err(|_| "could not create a zone".to_string())?;
+        let tab = zone
+            .tab_builder()
+            .create()
+            .await
+            .map_err(|_| "could not create a tab".to_string())?;
+        let mut visit = async |url: String| -> Result<(), String> {
+            tab.navigate(url.clone())
+                .await
+                .map_err(|e| format!("navigate {url}: {e:?}"))?;
+            finished(&mut events, &url).await
+        };
+        let http_url = format!("http://a.test:{http_port}/");
+        let result = async {
+            if early {
+                visit(http_url.clone()).await?;
+                if http.1.load(Ordering::SeqCst) == 0 || http.0.load(Ordering::SeqCst) != 0 {
+                    return Err("a change made while the engine started was lost".to_string());
+                }
+                return Ok(());
+            }
+            visit(http_url.clone()).await?;
+            if http.0.load(Ordering::SeqCst) == 0 {
+                return Err("the first navigation did not reach 127.0.0.1".to_string());
+            }
+            engine
+                .settings()
+                .set("dns.local.table", Setting::Map(vec!["a.test=::1".into()]))
+                .map_err(|e| format!("could not set dns.local.table: {e}"))?;
+            let before = http.0.load(Ordering::SeqCst);
+            visit(http_url.clone()).await?;
+            if http.1.load(Ordering::SeqCst) == 0 || http.0.load(Ordering::SeqCst) != before {
+                return Err(format!(
+                    "the navigation after the change did not go to ::1 (127.0.0.1: {}, ::1: {})",
+                    http.0.load(Ordering::SeqCst),
+                    http.1.load(Ordering::SeqCst)
+                ));
+            }
+            visit(format!("gopher://a.test:{gopher_port}/1/")).await?;
+            if gopher.1.load(Ordering::SeqCst) == 0 || gopher.0.load(Ordering::SeqCst) != 0 {
+                return Err("the gopher navigation after the change did not go to ::1".to_string());
+            }
+            engine.clear_dns_cache().await;
+            let before = http.1.load(Ordering::SeqCst);
+            visit(http_url).await?;
+            if http.1.load(Ordering::SeqCst) == before {
+                return Err("nothing loaded after the DNS cache was cleared".to_string());
+            }
+            Ok(())
+        }
+        .await;
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        result.map(|()| "http and gopher followed a.test to ::1 in the network process".to_string())
+    }))
+}
+
+#[cfg(not(feature = "gopher"))]
+fn engine_dns_live() -> i32 {
+    eprintln!("this harness was built without the gopher feature");
+    2
+}
+
+/// The engine's DNS cache, with the network process on (`net`) or off (`in-process`): a zone
+/// built with `DnsCache::Off` asks the nameserver for every navigation and leaves nothing for
+/// a zone with the cache, which asks once, and again after `clear_dns_cache`. Over http and,
+/// with the gopher feature, gopher, which the engine speaks itself. The navigations go to a
+/// port nothing listens on: a failed connection is pooled nowhere, so each one looks the name
+/// up.
+fn engine_dns_cache() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent};
+    use gosub_engine::zone::DnsCache;
+
+    let net = match std::env::args().nth(2).as_deref() {
+        Some("net") => true,
+        Some("in-process") => false,
+        other => {
+            eprintln!("unknown variant {other:?}; one of net, in-process");
+            return 2;
+        }
+    };
+    let Ok((dns_port, asked)) = dns_server(false) else {
+        eprintln!("could not start the DNS server");
+        return 1;
+    };
+    let Ok((_closed, port)) = gosub_dns::test_server::closed_port() else {
+        eprintln!("could not hold a closed port");
+        return 1;
+    };
+    let runtime = match engine_runtime() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    exit_code(runtime.block_on(async move {
+        let (mut engine, mut events) = start_engine([
+            ("security.network_process", Setting::Bool(net)),
+            ("dns.mode", Setting::String("nameservers".into())),
+            (
+                "dns.remote.nameservers",
+                Setting::Map(vec![format!("127.0.0.1:{dns_port}")]),
+            ),
+            ("dns.remote.use_hosts_file", Setting::Bool(false)),
+        ])
+        .await?;
+        net_process_is(&engine, net).await?;
+        let (Ok(mut off), Ok(mut shared)) = (
+            engine.zone_builder().dns_cache(DnsCache::Off).create(),
+            engine.zone_builder().create(),
+        ) else {
+            return Err("could not create the zones".to_string());
+        };
+        let (Ok(off_tab), Ok(shared_tab)) = (off.tab_builder().create().await, shared.tab_builder().create().await)
+        else {
+            return Err("could not create the tabs".to_string());
+        };
+        // The names the nameserver was asked for once the navigation to `url` ended either way.
+        let mut visit = async |tab: &gosub_engine::tab::TabHandle, url: &str| -> Result<usize, String> {
+            tab.navigate(url.to_string())
+                .await
+                .map_err(|e| format!("navigate {url}: {e:?}"))?;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            let ended = |event: &EngineEvent| {
+                matches!(
+                    event,
+                    EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. } | NavigationEvent::Failed { .. },
+                        ..
+                    }
+                )
+            };
+            next_engine_event(&mut events, deadline, url, ended).await?;
+            Ok(asked.lock().iter().filter(|a| a.starts_with("dns.test ")).count())
+        };
+        let mut urls = vec![format!("http://dns.test:{port}/")];
+        if cfg!(feature = "gopher") {
+            urls.push(format!("gopher://dns.test:{port}/"));
+        }
+        let result = async {
+            let mut all = Vec::new();
+            for url in &urls {
+                // What the http round kept is not the gopher round's.
+                engine.clear_dns_cache().await;
+                let start = asked.lock().iter().filter(|a| a.starts_with("dns.test ")).count();
+                let mut counts = vec![start];
+                for tab in [&off_tab, &off_tab, &shared_tab, &shared_tab] {
+                    counts.push(visit(tab, url).await?);
+                }
+                engine.clear_dns_cache().await;
+                counts.push(visit(&shared_tab, url).await?);
+                // How often each navigation asked. One may look the name up more than once;
+                // with the cache only the first goes out.
+                let added: Vec<usize> = counts.windows(2).map(|w| w[1] - w[0]).collect();
+                let ok = matches!(added[..], [off, off_again, shared, 0, cleared]
+                    if off > 0 && off_again == off && shared > 0 && cleared == shared);
+                if !ok {
+                    return Err(format!(
+                        "{url}: the nameserver was asked {added:?} times by each navigation (off, off, \
+                         shared, shared, shared after clearing)"
+                    ));
+                }
+                all.push(added);
+            }
+            Ok(all)
+        }
+        .await;
+        engine.close_zone(off).await;
+        engine.close_zone(shared).await;
+        let _ = engine.shutdown().await;
+        result.map(|counts| format!("the DNS cache held for the shared zone only (net: {net}): {counts:?}"))
+    }))
+}
+
+/// `doh` mode inside the sandboxed network process: the child asks a DoH server over HTTPS
+/// and checks its certificate there. The server runs in the test; its port and the CA that
+/// signed its certificate (hex DER) are the arguments. The certificate is for `dns.test`, and
+/// the server answers every A query with 127.0.0.1.
+fn doh() -> i32 {
+    use gosub_engine::net::process::client::NetProcess;
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let args: Vec<String> = std::env::args().collect();
+    let (Some(dns_port), Some(ca)) = (args.get(2), args.get(3)) else {
+        eprintln!("usage: doh <DoH server port> <CA certificate as hex DER>");
+        return 2;
+    };
+    let Some(dns_port) = dns_port.parse::<u16>().ok().filter(|&port| port != 0) else {
+        eprintln!("'{dns_port}' is not a port");
+        return 2;
+    };
+    let ca: Option<Vec<u8>> = (0..ca.len())
+        .step_by(2)
+        .map(|i| ca.get(i..i + 2).and_then(|byte| u8::from_str_radix(byte, 16).ok()))
+        .collect();
+    let Some(ca) = ca else {
+        eprintln!("the CA certificate is not hex");
+        return 2;
+    };
+    let Ok((port, server)) = serve_once() else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let mut dns = match doh_config(&format!("https://dns.test:{dns_port}/dns-query")) {
+        Ok(dns) => dns,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    dns.trust_only(ca);
+    let settings = gosub_engine::net::FetcherSettings {
+        dns,
+        ..gosub_engine::net::FetcherSettings::default()
+    };
+    let net = match NetProcess::spawn(None, settings) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let out = gosub_engine::net::process::client::Outbound {
+        reach: AddressSpace::Loopback,
+        ..gosub_engine::net::process::client::Outbound::get(format!("http://doh.test:{port}/"))
+    };
+    let outcome = runtime.block_on(net.fetch(out, &cancel, None)).outcome;
+    net.shutdown();
+    drop(server);
+    match outcome {
+        FetchOutcome::Ok { status: 200, body, .. } if body == BODY.as_bytes() => {
+            println!("doh.test resolved over DoH in the network process");
+            0
+        }
+        other => {
+            eprintln!("doh.test did not load through the network process: {other:?}");
+            1
+        }
+    }
+}
+
+/// The network process asks its DNS server through the proxy named in the environment. The
+/// arguments: the mode (`doh`, `dot`), the proxy (`socks`, `http`, or `named`, with `doh` only:
+/// a SOCKS proxy given by a name only the DNS server knows), and the server's port and CA as
+/// for `doh`. The server answers every A query with 127.0.0.1.
+///
+/// `page.test` is in `NO_PROXY`, so the process looks it up itself, through the proxy. With
+/// `named`, `proxy.test` is looked up directly, and `far.test` loads through the proxy.
+fn dns_proxy() -> i32 {
+    use gosub_engine::net::process::client::{NetProcess, Outbound};
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let args: Vec<String> = std::env::args().collect();
+    let (Some(mode), Some(kind), Some(dns_port), Some(ca)) = (args.get(2), args.get(3), args.get(4), args.get(5))
+    else {
+        eprintln!(
+            "usage: dns-proxy <doh|dot> <socks|http|named (doh only)> <DNS server port> <CA certificate as hex DER>"
+        );
+        return 2;
+    };
+    let Ok(dns_port) = dns_port.parse::<u16>() else {
+        eprintln!("'{dns_port}' is not a port");
+        return 2;
+    };
+    let ca = (0..ca.len())
+        .step_by(2)
+        .filter_map(|i| u8::from_str_radix(ca.get(i..i + 2)?, 16).ok())
+        .collect();
+    let servers = (|| -> std::io::Result<_> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        Ok((port, serve_tagged(listener, BODY), serve_proxy(BODY, dns_port)?))
+    })();
+    let (port, _pages, (proxy, asked)) = match servers {
+        Ok(servers) => servers,
+        Err(e) => {
+            eprintln!("could not start the servers: {e}");
+            return 1;
+        }
+    };
+    let named = kind == "named";
+    let (variable, value) = match kind.as_str() {
+        "socks" => ("ALL_PROXY", format!("socks5://127.0.0.1:{proxy}")),
+        "named" if mode == "dot" => {
+            // The name is looked up directly, and a DoT server is always at port 853.
+            eprintln!("named works with doh only");
+            return 2;
+        }
+        "named" => ("ALL_PROXY", format!("socks5://proxy.test:{proxy}")),
+        "http" if mode == "doh" => ("HTTPS_PROXY", format!("http://127.0.0.1:{proxy}")),
+        "http" => ("ALL_PROXY", format!("http://127.0.0.1:{proxy}")),
+        other => {
+            eprintln!("unknown proxy {other:?}; one of socks, http, named");
+            return 2;
+        }
+    };
+    std::env::set_var(variable, value);
+    std::env::set_var("NO_PROXY", "page.test");
+    // The proxy's own name has to be found directly, so the server is on this machine then.
+    let (address, url_port) = match named {
+        true => ("127.0.0.1".to_string(), dns_port),
+        false => (AWAY.to_string(), 443),
+    };
+    let mut dns = gosub_dns::DnsConfig::from_settings_and_files(
+        |key| match key {
+            "dns.mode" => mode.clone(),
+            "dns.remote.doh.url" => format!("https://dns.test:{url_port}/dns-query"),
+            "dns.remote.dot.server" => "dns.test".into(),
+            "dns.remote.bootstrap" => address.clone(),
+            "dns.remote.fallback" => "off".into(),
+            "dns.remote.timeout" => "2".into(),
+            "dns.remote.retries" => "1".into(),
+            "dns.remote.use_hosts_file" | "dns.local.enabled" => "false".into(),
+            _ => String::new(),
+        },
+        |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+    );
+    if !dns.errors().is_empty() {
+        eprintln!("the DNS settings have errors: {:?}", dns.errors());
+        return 1;
+    }
+    dns.trust_only(ca);
+    let settings = gosub_engine::net::FetcherSettings {
+        dns,
+        ..gosub_engine::net::FetcherSettings::default()
+    };
+    let net = match NetProcess::spawn(None, settings) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let hosts: &[&str] = if named {
+        &["page.test", "far.test"]
+    } else {
+        &["page.test"]
+    };
+    for host in hosts {
+        let out = Outbound {
+            reach: AddressSpace::Loopback,
+            ..Outbound::get(format!("http://{host}:{port}/"))
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        match runtime.block_on(net.fetch(out, &cancel, None)).outcome {
+            FetchOutcome::Ok { status: 200, body, .. } if body == BODY.as_bytes() => {}
+            other => {
+                eprintln!("{host} did not load: {other:?}; the proxy got {asked:?}");
+                return 1;
+            }
+        }
+    }
+    net.shutdown();
+    let mut asked = asked.lock().clone();
+    asked.sort();
+    asked.dedup();
+    let wanted: &[&str] = match named {
+        true => &["far.test", "the address [127, 0, 0, 1]"],
+        false => &["the address [192, 0, 2, 53]"],
+    };
+    if asked != wanted {
+        eprintln!("the proxy got {asked:?}, not {wanted:?}");
+        return 1;
+    }
+    println!("{mode} went through the {kind} proxy");
+    0
+}
+
+/// `nameservers` mode behind a SOCKS proxy, with the network process on (`net`) or off
+/// (`in-process`): the query goes over TCP through the proxy, also after the DNS settings
+/// changed.
+fn engine_dns_proxy() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent};
+    use std::time::Duration;
+
+    let isolated = std::env::args().nth(2).as_deref() != Some("in-process");
+    let servers = (|| -> std::io::Result<_> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let (dns_port, looked_up) = dns_server(false)?;
+        Ok((
+            port,
+            serve_tagged(listener, "page"),
+            looked_up,
+            serve_proxy("proxied", dns_port)?,
+        ))
+    })();
+    let (port, pages, looked_up, (proxy, asked)) = match servers {
+        Ok(servers) => servers,
+        Err(e) => {
+            eprintln!("could not start the servers: {e}");
+            return 1;
+        }
+    };
+    std::env::set_var("ALL_PROXY", format!("socks5://127.0.0.1:{proxy}"));
+    std::env::set_var("NO_PROXY", "dns.test");
+    let runtime = match engine_runtime() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    exit_code(runtime.block_on(async move {
+        let (mut engine, mut events) = start_engine([
+            ("security.network_process", Setting::Bool(isolated)),
+            ("security.renderer_process", Setting::Bool(false)),
+            ("dns.mode", Setting::String("nameservers".into())),
+            ("dns.remote.nameservers", Setting::Map(vec![AWAY.to_string()])),
+            ("dns.remote.use_hosts_file", Setting::Bool(false)),
+        ])
+        .await?;
+        net_process_is(&engine, isolated).await?;
+        let mut zone = engine
+            .zone_builder()
+            .create()
+            .map_err(|_| "could not create a zone".to_string())?;
+        let tab = zone
+            .tab_builder()
+            .create()
+            .await
+            .map_err(|_| "could not create a tab".to_string())?;
+        let result = async {
+            let url = format!("http://dns.test:{port}/");
+            let mut visits = 0;
+            for round in 1..=2 {
+                // The second time until the changed settings reached the resolver: before that
+                // its cache answers.
+                let changed_by = std::time::Instant::now() + Duration::from_secs(10);
+                let seen = loop {
+                    tab.navigate(url.clone())
+                        .await
+                        .map_err(|e| format!("navigate {url}: {e:?}"))?;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                    next_engine_event(&mut events, deadline, &url, |event| {
+                        matches!(
+                            event,
+                            EngineEvent::Navigation {
+                                event: NavigationEvent::Finished { .. },
+                                ..
+                            }
+                        )
+                    })
+                    .await?;
+                    visits += 1;
+                    let seen = std::mem::take(&mut *looked_up.lock());
+                    if !seen.is_empty() || round == 1 || std::time::Instant::now() > changed_by {
+                        break seen;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                };
+                if seen.is_empty() || !seen.iter().all(|query| query == "dns.test tcp") {
+                    return Err(format!("round {round}: the nameserver got {seen:?}"));
+                }
+                if round == 1 {
+                    // Any change builds the resolver again, with an empty cache.
+                    engine
+                        .settings()
+                        .set("dns.remote.retries", Setting::UInt(2))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            let asked = asked.lock().clone();
+            if asked.iter().any(|host| host != "the address [192, 0, 2, 53]") {
+                return Err(format!("the proxy got {asked:?}"));
+            }
+            match pages.load(std::sync::atomic::Ordering::SeqCst) {
+                served if served == visits => Ok(()),
+                served => Err(format!("the page was served {served} times in {visits} visits")),
+            }
+        }
+        .await;
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        result.map(|()| "the nameserver was asked through the proxy".to_string())
+    }))
+}
+
+/// A server whose certificate no trust store has, reached from the sandboxed network process
+/// with the platform's verifier: as the DoH server (`doh`) or as a page over HTTPS (`https`).
+/// The verifier has to run there and refuse the certificate; a lookup or connection that ends
+/// any other way (the verifier cannot run in the sandbox) fails the scenario. The server runs
+/// in the test; its port is the argument.
+fn untrusted() -> i32 {
+    use gosub_engine::net::process::client::NetProcess;
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let args: Vec<String> = std::env::args().collect();
+    let (Some(variant), Some(tls_port)) = (args.get(2), args.get(3)) else {
+        eprintln!("usage: untrusted <doh|https> <TLS server port>");
+        return 2;
+    };
+    let Some(tls_port) = tls_port.parse::<u16>().ok().filter(|&port| port != 0) else {
+        eprintln!("'{tls_port}' is not a port");
+        return 2;
+    };
+    let (dns, target) = match variant.as_str() {
+        "doh" => {
+            let dns = match doh_config(&format!("https://dns.test:{tls_port}/dns-query")) {
+                Ok(dns) => dns,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            // Never reached: the lookup fails first.
+            (dns, "http://doh.test/".to_string())
+        }
+        "https" => (
+            gosub_dns::DnsConfig::default(),
+            format!("https://localhost:{tls_port}/"),
+        ),
+        other => {
+            eprintln!("unknown variant {other:?}; one of doh, https");
+            return 2;
+        }
+    };
+    let settings = gosub_engine::net::FetcherSettings {
+        dns,
+        ..gosub_engine::net::FetcherSettings::default()
+    };
+    let net = match NetProcess::spawn(None, settings) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let out = gosub_engine::net::process::client::Outbound {
+        reach: AddressSpace::Loopback,
+        ..gosub_engine::net::process::client::Outbound::get(target.clone())
+    };
+    let outcome = runtime.block_on(net.fetch(out, &cancel, None)).outcome;
+    net.shutdown();
+    match outcome {
+        // Not just any refusal: without trustd the verifier refuses every certificate, with
+        // an internal error instead.
+        FetchOutcome::Error(e) if e.contains("invalid peer certificate: UnknownIssuer") => {
+            println!("{target} ({variant}): the platform's verifier refused the certificate: {e}");
+            0
+        }
+        other => {
+            eprintln!("{target} ({variant}) did not end on the certificate: {other:?}");
+            1
+        }
+    }
+}
+
+/// `dns.remote.fallback = ask` with the network process on and its DoH server's port closed:
+/// the navigation fails waiting for the answer and the embedder is asked. A settings change
+/// replaces the process's resolver, which takes the question back, so the next name is asked
+/// about at once. Once the embedder allows the system's resolver the tab's navigation starts
+/// again, and then fails on that resolver (no resolver knows `b.invalid`) instead of waiting.
+fn engine_dns_ask() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{DnsFallbackAnswer, EngineEvent, NavigationEvent};
+
+    // For https only, which nothing here asks for: the questions say a proxy is in use.
+    std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9");
+    let runtime = match engine_runtime() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    exit_code(runtime.block_on(async move {
+        let (_closed, dns_port) =
+            gosub_dns::test_server::closed_port().map_err(|e| format!("could not hold a closed port: {e}"))?;
+        let (mut engine, mut events) = start_engine([
+            ("security.network_process", Setting::Bool(true)),
+            ("dns.mode", Setting::String("doh".into())),
+            (
+                "dns.remote.doh.url",
+                Setting::String(format!("https://dns.test:{dns_port}/dns-query")),
+            ),
+            ("dns.remote.bootstrap", Setting::Map(vec!["127.0.0.1".into()])),
+            ("dns.remote.fallback", Setting::String("ask".into())),
+        ])
+        .await?;
+        net_process_is(&engine, true).await?;
+        engine.set_dns_fallback_prompt(true).await;
+        let mut zone = engine
+            .zone_builder()
+            .create()
+            .map_err(|_| "could not create the zone".to_string())?;
+        let tab = zone
+            .tab_builder()
+            .create()
+            .await
+            .map_err(|_| "could not create the tab".to_string())?;
+        // Whether the next navigation of the tab that ends fails waiting for the answer, and
+        // whether the question about `host` was told on the way; and the error it ended on.
+        let mut ended = async |host: &str| -> Result<(bool, bool, String), String> {
+            let mut asked = false;
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await {
+                        Ok(EngineEvent::DnsFallbackAsked(told)) if told.host == host && told.proxy => asked = true,
+                        Ok(EngineEvent::Navigation {
+                            tab_id,
+                            event: NavigationEvent::Failed { error, .. },
+                        }) if tab_id == tab.tab_id => {
+                            return Ok(format!("{error:?}"));
+                        }
+                        Ok(EngineEvent::Navigation {
+                            tab_id,
+                            event: NavigationEvent::Finished { .. },
+                        }) if tab_id == tab.tab_id => return Err("a.test loaded".to_string()),
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(e) => return Err(format!("event channel closed: {e}")),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| Err("the navigation did not end".to_string()))?;
+            Ok((waited.contains("waits for your answer"), asked, waited))
+        };
+        let result = async {
+            tab.navigate("http://a.test/")
+                .await
+                .map_err(|e| format!("navigate: {e:?}"))?;
+            let (waited, asked, _) = ended("a.test").await?;
+            let first = (waited, asked);
+            if first != (true, true) {
+                return Err(format!(
+                    "first navigation (waited, asked): {first:?}, want (true, true)"
+                ));
+            }
+            engine
+                .settings()
+                .set("dns.remote.timeout", Setting::UInt(3))
+                .map_err(|e| format!("could not set dns.remote.timeout: {e}"))?;
+            // The change reaches the network process through the I/O thread.
+            let mut second = (false, false);
+            for _ in 0..20 {
+                tab.navigate("http://b.invalid/")
+                    .await
+                    .map_err(|e| format!("navigate: {e:?}"))?;
+                let (waited, asked, _) = ended("b.invalid").await?;
+                second = (waited, asked);
+                if second.1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            if second != (true, true) {
+                return Err(format!(
+                    "after the settings change (waited, asked about b.invalid): {second:?}, want (true, true)"
+                ));
+            }
+            let question = engine
+                .dns_fallback_question()
+                .ok_or("no question out after b.invalid was asked about")?;
+            if question.host != "b.invalid" {
+                return Err(format!("the question out is about {}, want b.invalid", question.host));
+            }
+            engine.answer_dns_fallback(question.token, DnsFallbackAnswer::UntilRecovered);
+            // No navigation of our own: the engine starts the tab's again.
+            let (waited, asked, error) = ended("b.invalid").await?;
+            if (waited, asked) != (false, false) {
+                return Err(format!(
+                    "after the allow (waited, asked): {:?}, want (false, false)",
+                    (waited, asked)
+                ));
+            }
+            // The system's resolver answered the lookup started again; a no that reached the
+            // network process instead would fail it on the DoH server. The error is the one the
+            // system's resolver gives here, in the platform's words.
+            let system = match gosub_dns::lookup(&gosub_dns::System, "b.invalid", gosub_dns::Purpose::Page).await {
+                Ok(answer) => return Err(format!("the system's resolver knows b.invalid: {answer:?}")),
+                Err(e) => e.to_string(),
+            };
+            if !error.contains(&system) {
+                return Err(format!(
+                    "after the allow, the system resolver did not answer: {error}, want {system}"
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        result.map(|()| {
+            "the network process asked, took a question back, and an allow started the navigation again".to_string()
+        })
+    }))
 }
 
 /// A 2x2 RGBA PNG: red, green, blue, white.
@@ -957,9 +2627,7 @@ fn engine_renderer_process<F: FontSystem + Default>() -> i32 {
             // embedder's window drives.
             {
                 use gosub_engine::events::{NavigationEvent, TabCommand};
-                use gosub_engine::storage::{
-                    InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService,
-                };
+
                 use gosub_engine::zone::ZoneServices;
                 use gosub_render_pipeline::render::backend::ExternalHandle;
 
@@ -968,16 +2636,7 @@ fn engine_renderer_process<F: FontSystem + Default>() -> i32 {
                     return 1;
                 };
                 let mut events = engine.subscribe_events();
-                let services = ZoneServices {
-                    storage: Arc::new(StorageService::new(
-                        Arc::new(InMemoryLocalStore::new()),
-                        Arc::new(InMemorySessionStore::new()),
-                    )),
-                    cookie_store: None,
-                    cookie_jar: None,
-                    partition_policy: PartitionPolicy::None,
-                    places: None,
-                };
+                let services = ZoneServices::default();
                 let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                     eprintln!("could not create a zone");
                     return 1;
@@ -2961,7 +4620,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
         use gosub_engine::fork_server::protocol::ConfinementTier;
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backend::ExternalHandle;
@@ -3062,16 +4721,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 eprintln!("the engine did not start a Full-tier renderer fork server");
                 return 1;
             }
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -3589,7 +5239,7 @@ fn engine_remote_input<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, HitTestToken, Modifiers, MouseButton, NavigationEvent, TabCommand};
         use gosub_engine::fork_server::protocol::ConfinementTier;
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backend::ExternalHandle;
@@ -3656,16 +5306,7 @@ fn engine_remote_input<F: FontSystem + Default>() -> i32 {
                 eprintln!("the engine did not start a Full-tier renderer fork server");
                 return 1;
             }
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -3875,7 +5516,7 @@ fn engine_remote_controls<F: FontSystem + Default>() -> i32 {
             EngineEvent, HitTestToken, Modifiers, MouseButton, NavigationEvent, PickerKind, TabCommand,
         };
         use gosub_engine::fork_server::protocol::ConfinementTier;
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backend::ExternalHandle;
@@ -3944,16 +5585,7 @@ fn engine_remote_controls<F: FontSystem + Default>() -> i32 {
                 eprintln!("the engine did not start a Full-tier renderer fork server");
                 return 1;
             }
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -4363,7 +5995,7 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, HitTestToken, NavigationEvent, TabCommand};
         use gosub_engine::fork_server::protocol::ConfinementTier;
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::tab::{ColorScheme, MediaOverrides, MediaType, TabHandle};
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
@@ -4422,16 +6054,7 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
                 eprintln!("the engine did not start a Full-tier renderer fork server");
                 return 1;
             }
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -4614,7 +6237,7 @@ fn remote_scroll_clamp<F: FontSystem + Default>(lost: bool) -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
         use gosub_engine::fork_server::protocol::ConfinementTier;
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::tab::{MediaOverrides, MediaType};
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
@@ -4664,16 +6287,7 @@ fn remote_scroll_clamp<F: FontSystem + Default>(lost: bool) -> i32 {
                 eprintln!("the engine did not start a Full-tier renderer fork server");
                 return 1;
             }
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -5462,7 +7076,7 @@ fn engine_remote_latency<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, Modifiers, MouseButton, NavigationEvent, TabCommand};
         use gosub_engine::fork_server::protocol::ConfinementTier;
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backend::ExternalHandle;
@@ -5529,16 +7143,7 @@ fn engine_remote_latency<F: FontSystem + Default>() -> i32 {
                 eprintln!("the engine did not start a Full-tier renderer fork server");
                 return 1;
             }
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -5942,7 +7547,7 @@ fn engine_renderer_crash<F: FontSystem + Default>() -> i32 {
     {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
@@ -5988,16 +7593,7 @@ fn engine_renderer_crash<F: FontSystem + Default>() -> i32 {
                 return 1;
             };
             let mut events = engine.subscribe_events();
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -6176,7 +7772,7 @@ fn engine_gpu_backend_parses<F: FontSystem + Default>() -> i32 {
     {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent};
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -6219,16 +7815,7 @@ fn engine_gpu_backend_parses<F: FontSystem + Default>() -> i32 {
                 return 2;
             }
             let mut events = engine.subscribe_events();
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -6428,7 +8015,7 @@ fn engine_remote_title<F: FontSystem + Default>() -> i32 {
     {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
@@ -6483,14 +8070,8 @@ fn engine_remote_title<F: FontSystem + Default>() -> i32 {
             let places = Arc::new(gosub_engine::places::MemoryPlaces::default());
             let mut events = engine.subscribe_events();
             let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
                 places: Some(places.clone()),
+                ..ZoneServices::default()
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -6830,7 +8411,7 @@ fn engine_renderer_slow_image<F: FontSystem + Default>() -> i32 {
     {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
@@ -6885,16 +8466,7 @@ fn engine_renderer_slow_image<F: FontSystem + Default>() -> i32 {
             let mut firehose = gosub_engine::telemetry::subscribe();
 
             let mut events = engine.subscribe_events();
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -7020,7 +8592,7 @@ fn engine_renderer_cache_disabled<F: FontSystem + Default>() -> i32 {
     {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, ResourceEvent, TabCommand};
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
@@ -7069,16 +8641,7 @@ fn engine_renderer_cache_disabled<F: FontSystem + Default>() -> i32 {
             }
             let mut events = engine.subscribe_events();
             let mut resources = engine.subscribe_resource_events();
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -7200,7 +8763,7 @@ fn engine_renderer_reload_media<F: FontSystem + Default>() -> i32 {
     {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, ResourceEvent, TabCommand};
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
@@ -7248,16 +8811,7 @@ fn engine_renderer_reload_media<F: FontSystem + Default>() -> i32 {
             }
             let mut events = engine.subscribe_events();
             let mut resources = engine.subscribe_resource_events();
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -7412,7 +8966,7 @@ fn engine_renderer_large_image<F: FontSystem + Default>() -> i32 {
     {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
@@ -7468,16 +9022,7 @@ fn engine_renderer_large_image<F: FontSystem + Default>() -> i32 {
             }
             let mut firehose = gosub_engine::telemetry::subscribe();
             let mut events = engine.subscribe_events();
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -7831,7 +9376,7 @@ fn engine_soak<F: FontSystem + Default>() -> i32 {
     {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backend::ExternalHandle;
@@ -7892,16 +9437,7 @@ fn engine_soak<F: FontSystem + Default>() -> i32 {
             let mut firehose = gosub_engine::telemetry::subscribe();
             let mut events = engine.subscribe_events();
 
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -8132,7 +9668,7 @@ fn escape_audit<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::decoder_process::client::ProcessImageDecoder;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
-        use gosub_engine::storage::{FileLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+        use gosub_engine::storage::{FileLocalStore, InMemorySessionStore, StorageService};
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -8188,10 +9724,7 @@ fn escape_audit<F: FontSystem + Default>() -> i32 {
             ));
             let services = ZoneServices {
                 storage: Arc::clone(&storage),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
+                ..ZoneServices::default()
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -8327,7 +9860,7 @@ fn engine_stress<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::decoder_process::client::ProcessImageDecoder;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
-        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
         use gosub_engine::tab::{TabHandle, TabId};
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
@@ -8442,16 +9975,7 @@ fn engine_stress<F: FontSystem + Default>() -> i32 {
                 sites.len()
             );
 
-            let services = ZoneServices {
-                storage: Arc::new(StorageService::new(
-                    Arc::new(InMemoryLocalStore::new()),
-                    Arc::new(InMemorySessionStore::new()),
-                )),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
-            };
+            let services = ZoneServices::default();
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
                 return 1;
@@ -9396,7 +10920,7 @@ fn vault() -> i32 {
 /// the network process ever handled - and the first must not.
 fn engine_cookie_vault() -> i32 {
     use gosub_config::settings::Setting;
-    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -9494,14 +11018,8 @@ fn engine_cookie_vault() -> i32 {
             None
         };
         let services = ZoneServices {
-            storage: Arc::new(StorageService::new(
-                Arc::new(InMemoryLocalStore::new()),
-                Arc::new(InMemorySessionStore::new()),
-            )),
             cookie_store,
-            cookie_jar: None,
-            partition_policy: PartitionPolicy::None,
-            places: None,
+            ..ZoneServices::default()
         };
         let created = if builder {
             engine.zone_builder().create()
@@ -9752,7 +11270,7 @@ fn engine_cookie_vault() -> i32 {
 fn engine_cookie_vault_cross_site(in_process: bool) -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, Modifiers, NavigationEvent, TabCommand};
-    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -9811,16 +11329,7 @@ fn engine_cookie_vault_cross_site(in_process: bool) -> i32 {
             eprintln!("the network process did not start");
             return 1;
         }
-        let services = ZoneServices {
-            storage: Arc::new(StorageService::new(
-                Arc::new(InMemoryLocalStore::new()),
-                Arc::new(InMemorySessionStore::new()),
-            )),
-            cookie_store: None,
-            cookie_jar: None,
-            partition_policy: PartitionPolicy::None,
-            places: None,
-        };
+        let services = ZoneServices::default();
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
             return 1;
@@ -10033,9 +11542,7 @@ fn serve_cookie_pages(seen: SeenRequests) -> std::io::Result<u16> {
 fn engine_storage_service() -> i32 {
     #[cfg(target_os = "linux")]
     {
-        use gosub_engine::storage::{
-            FileLocalStore, InMemorySessionStore, PartitionKey, PartitionPolicy, StorageService,
-        };
+        use gosub_engine::storage::{FileLocalStore, InMemorySessionStore, PartitionKey, StorageService};
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -10076,10 +11583,7 @@ fn engine_storage_service() -> i32 {
             ));
             let services = ZoneServices {
                 storage: Arc::clone(&storage),
-                cookie_store: None,
-                cookie_jar: None,
-                partition_policy: PartitionPolicy::None,
-                places: None,
+                ..ZoneServices::default()
             };
             let zone = match engine.zone_builder().services(services).create() {
                 Ok(zone) => zone,
@@ -10155,10 +11659,7 @@ fn engine_storage_service() -> i32 {
                 .zone_builder()
                 .services(ZoneServices {
                     storage: other_storage,
-                    cookie_store: None,
-                    cookie_jar: None,
-                    partition_policy: PartitionPolicy::None,
-                    places: None,
+                    ..ZoneServices::default()
                 })
                 .create()
             {
@@ -10952,7 +12453,7 @@ fn serve_cacheable() -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>
 fn engine_cache_mode() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, NavigationEvent, SourceToken, TabCommand};
-    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -10997,16 +12498,7 @@ fn engine_cache_mode() -> i32 {
             eprintln!("no network process is running");
             return 1;
         }
-        let services = ZoneServices {
-            storage: Arc::new(StorageService::new(
-                Arc::new(InMemoryLocalStore::new()),
-                Arc::new(InMemorySessionStore::new()),
-            )),
-            cookie_store: None,
-            cookie_jar: None,
-            partition_policy: PartitionPolicy::None,
-            places: None,
-        };
+        let services = ZoneServices::default();
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
             return 1;
@@ -11141,7 +12633,7 @@ fn engine_cache_mode() -> i32 {
 fn engine_cache_disabled() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, NavigationEvent, SourceToken, TabCommand};
-    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -11176,16 +12668,7 @@ fn engine_cache_disabled() -> i32 {
             return 1;
         };
         tokio::spawn(run);
-        let services = ZoneServices {
-            storage: Arc::new(StorageService::new(
-                Arc::new(InMemoryLocalStore::new()),
-                Arc::new(InMemorySessionStore::new()),
-            )),
-            cookie_store: None,
-            cookie_jar: None,
-            partition_policy: PartitionPolicy::None,
-            places: None,
-        };
+        let services = ZoneServices::default();
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
             return 1;
@@ -11327,7 +12810,7 @@ fn engine_cache_disabled() -> i32 {
 fn engine() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, NavigationEvent};
-    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -11366,16 +12849,7 @@ fn engine() -> i32 {
         };
         tokio::spawn(run);
 
-        let services = ZoneServices {
-            storage: Arc::new(StorageService::new(
-                Arc::new(InMemoryLocalStore::new()),
-                Arc::new(InMemorySessionStore::new()),
-            )),
-            cookie_store: None,
-            cookie_jar: None,
-            partition_policy: PartitionPolicy::None,
-            places: None,
-        };
+        let services = ZoneServices::default();
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
             return 1;
@@ -11438,7 +12912,7 @@ fn engine() -> i32 {
 fn engine_net_events() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{ConnectionPeer, EngineEvent, HttpVersion, NavigationEvent, ResourceEvent};
-    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -11479,16 +12953,7 @@ fn engine_net_events() -> i32 {
         };
         tokio::spawn(run);
 
-        let services = ZoneServices {
-            storage: Arc::new(StorageService::new(
-                Arc::new(InMemoryLocalStore::new()),
-                Arc::new(InMemorySessionStore::new()),
-            )),
-            cookie_store: None,
-            cookie_jar: None,
-            partition_policy: PartitionPolicy::None,
-            places: None,
-        };
+        let services = ZoneServices::default();
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
             return 1;
@@ -11613,11 +13078,12 @@ fn engine_net_events() -> i32 {
 /// leaves it with the `User-Agent` the settings name, and a request timeout set
 /// there ends a request the server never answers. argv[2] picks the variant:
 /// `default` (nothing set: the compat UA), `empty` (`net.user_agent` set to ""),
-/// `custom` (a UA of its own) or `timeout` (`net.timeout.request_secs` of 1).
+/// `custom` (a UA of its own), `timeout` (`net.timeout.request_secs` of 1) or
+/// `dns-override` (the host is only in `dns.local.table`).
 fn engine_net_settings() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, NavigationEvent};
-    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::{GosubEngine, LoadError};
     use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -11641,10 +13107,18 @@ fn engine_net_settings() -> i32 {
         "empty" => (Some(""), gosub_engine::net::default_user_agent(None), false),
         "custom" => (Some(CUSTOM_UA), CUSTOM_UA.to_string(), false),
         "timeout" => (None, gosub_engine::net::default_user_agent(None), true),
+        "dns-override" => (None, gosub_engine::net::default_user_agent(None), false),
         other => {
-            eprintln!("unknown variant {other:?}; one of default, empty, custom, timeout");
+            eprintln!("unknown variant {other:?}; one of default, empty, custom, timeout, dns-override");
             return 2;
         }
+    };
+    // Only dns.local.table knows this name, so the request only arrives if the network
+    // process got the table.
+    let host = if variant == "dns-override" {
+        "harness.test"
+    } else {
+        "127.0.0.1"
     };
 
     // Records the `User-Agent` of each request; answers it, or with `hold`
@@ -11717,6 +13191,9 @@ fn engine_net_settings() -> i32 {
         if hold {
             settings.push(("net.timeout.request_secs", Setting::UInt(1)));
         }
+        if host != "127.0.0.1" {
+            settings.push(("dns.local.table", Setting::Map(vec![format!("{host}=127.0.0.1")])));
+        }
         for (key, value) in settings {
             if let Err(e) = engine.settings().set(key, value) {
                 eprintln!("could not set {key}: {e}");
@@ -11734,16 +13211,7 @@ fn engine_net_settings() -> i32 {
             return 1;
         }
 
-        let services = ZoneServices {
-            storage: Arc::new(StorageService::new(
-                Arc::new(InMemoryLocalStore::new()),
-                Arc::new(InMemorySessionStore::new()),
-            )),
-            cookie_store: None,
-            cookie_jar: None,
-            partition_policy: PartitionPolicy::None,
-            places: None,
-        };
+        let services = ZoneServices::default();
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
             return 1;
@@ -11752,7 +13220,7 @@ fn engine_net_settings() -> i32 {
             eprintln!("could not create a tab");
             return 1;
         };
-        if tab.navigate(format!("http://127.0.0.1:{port}/")).await.is_err() {
+        if tab.navigate(format!("http://{host}:{port}/")).await.is_err() {
             eprintln!("navigate failed");
             return 1;
         }
@@ -11837,7 +13305,7 @@ fn engine_net_settings() -> i32 {
 fn engine_gopher() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{DownloadId, EngineEvent, NavigationEvent, TabCommand};
-    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -11916,16 +13384,7 @@ fn engine_gopher() -> i32 {
             return 1;
         }
 
-        let services = ZoneServices {
-            storage: Arc::new(StorageService::new(
-                Arc::new(InMemoryLocalStore::new()),
-                Arc::new(InMemorySessionStore::new()),
-            )),
-            cookie_store: None,
-            cookie_jar: None,
-            partition_policy: PartitionPolicy::None,
-            places: None,
-        };
+        let services = ZoneServices::default();
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
             return 1;
@@ -12141,6 +13600,69 @@ fn engine_gopher() -> i32 {
     2
 }
 
+/// A gopher navigation to a name only `dns.local.table` knows, with the network process on.
+/// It loads only if the network process resolves the name from the table.
+#[cfg(feature = "gopher")]
+fn engine_gopher_override() -> i32 {
+    use gosub_config::settings::Setting;
+    use std::sync::atomic::Ordering;
+
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let Ok(port) = listener.local_addr().map(|a| a.port()) else {
+        return 1;
+    };
+    let requests = serve_gopher(listener);
+
+    let runtime = match engine_runtime() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    exit_code(runtime.block_on(async move {
+        let (mut engine, mut events) = start_engine([
+            ("security.network_process", Setting::Bool(true)),
+            ("dns.local.table", Setting::Map(vec!["gopher.test=127.0.0.1".into()])),
+        ])
+        .await?;
+        net_process_is(&engine, true).await?;
+        let mut zone = engine
+            .zone_builder()
+            .create()
+            .map_err(|_| "could not create a zone".to_string())?;
+        let tab = zone
+            .tab_builder()
+            .create()
+            .await
+            .map_err(|_| "could not create a tab".to_string())?;
+        let url = format!("gopher://gopher.test:{port}/1/");
+        let result = async {
+            tab.navigate(url.clone())
+                .await
+                .map_err(|e| format!("navigate {url}: {e:?}"))?;
+            finished(&mut events, &url).await?;
+            if requests.load(Ordering::SeqCst) == 0 {
+                return Err("the navigation finished but no request reached the server".to_string());
+            }
+            Ok(format!("{url} resolved from dns.local.table in the network process"))
+        }
+        .await;
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        result
+    }))
+}
+
+#[cfg(not(feature = "gopher"))]
+fn engine_gopher_override() -> i32 {
+    eprintln!("this harness was built without the gopher feature");
+    2
+}
+
 /// A gemini navigation served from the network process: the page loads over TLS from inside
 /// the network process's sandbox, the certificate it showed crosses back and is pinned in the
 /// zone, and a later visit to the same port showing another certificate is refused before the
@@ -12159,7 +13681,7 @@ fn engine_gemini() -> i32 {
         ClientIdentities, ClientIdentity, IdentityScope, InMemoryClientIdentities,
     };
     use gosub_engine::net::protocols::known_hosts::{CertPin, InMemoryKnownHosts, KnownHosts};
-    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -12368,16 +13890,7 @@ fn engine_gemini() -> i32 {
             return 1;
         }
 
-        let services = ZoneServices {
-            storage: Arc::new(StorageService::new(
-                Arc::new(InMemoryLocalStore::new()),
-                Arc::new(InMemorySessionStore::new()),
-            )),
-            cookie_store: None,
-            cookie_jar: None,
-            partition_policy: PartitionPolicy::None,
-            places: None,
-        };
+        let services = ZoneServices::default();
         let known_hosts = Arc::new(InMemoryKnownHosts::new());
         let identities = Arc::new(InMemoryClientIdentities::new());
         let Ok(mut zone) = engine
@@ -12730,7 +14243,7 @@ fn engine_security() -> i32 {
     };
     use gosub_engine::net::protocols::Transport;
     use gosub_engine::net::types::ResourceKind;
-    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -12807,16 +14320,7 @@ fn engine_security() -> i32 {
             eprintln!("the network process is not running: the request would be served in process");
             return 1;
         }
-        let services = ZoneServices {
-            storage: Arc::new(StorageService::new(
-                Arc::new(InMemoryLocalStore::new()),
-                Arc::new(InMemorySessionStore::new()),
-            )),
-            cookie_store: None,
-            cookie_jar: None,
-            partition_policy: PartitionPolicy::None,
-            places: None,
-        };
+        let services = ZoneServices::default();
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
             return 1;

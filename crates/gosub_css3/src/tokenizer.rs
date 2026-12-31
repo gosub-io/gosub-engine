@@ -305,6 +305,11 @@ impl<'stream> Tokenizer<'stream> {
         self.stream.location()
     }
 
+    /// How many bytes of source are left to read.
+    pub(crate) fn remaining_len(&self) -> usize {
+        self.stream.lookahead_bytes(usize::MAX).len()
+    }
+
     /// Returns true when there is no next element, and the stream is closed
     #[must_use]
     pub fn eof(&self) -> bool {

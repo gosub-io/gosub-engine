@@ -2,7 +2,7 @@ use crate::wasm::wgpu_context::WasmContextProvider;
 use gosub_engine::cookies::DefaultCookieJar;
 use gosub_engine::events::TabCommand;
 use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-use gosub_engine::zone::{ZoneConfig, ZoneServices};
+use gosub_engine::zone::{DnsCache, ZoneConfig, ZoneServices};
 use gosub_engine::DefaultRenderConfig;
 use gosub_engine::GosubEngine;
 use gosub_render_pipeline::render::backend::ExternalHandle;
@@ -87,6 +87,7 @@ impl GosubBrowser {
                     cookie_store: None,
                     cookie_jar: Some(DefaultCookieJar::new().into()),
                     partition_policy: PartitionPolicy::None,
+                    dns_cache: DnsCache::Shared,
                 };
 
                 let mut zone = engine

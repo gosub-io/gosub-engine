@@ -312,10 +312,12 @@ and the clause that makes the new value right.
     unknown functional pseudo-class drops the rule.
 -   `:lang()` reads the nearest `lang` attribute only; a document without one has no language,
     since the `Content-Language` header and `<meta http-equiv>` fallbacks are not consulted.
--   Four selector node types have no conversion arm, so a rule using one is dropped: a bare
+-   Three selector node types have no conversion arm, so a rule using one is dropped: a bare
     number, dimension or percentage in a compound (`.p-0.5` tokenizes as `.p-0` and `.5`, and
-    all three are invalid selectors anyway) and the nesting selector `&`. CSS Nesting parses but
-    its nested style rules are discarded by `collect_rule`.
+    all three are invalid selectors anyway).
+-   Nested style rules are flattened while the sheet is built, with `&` written out as the parent
+    or as `:is()` around its list. `:host` in a list is not matched inside `:is()`, so a rule
+    nested in `:host, .a` does not reach the host.
 -   At-rule coverage stops at the six above.
 -   A registered property's `syntax` is recorded but not checked: a declared value that does not
     match it is used anyway, where it should be invalid at computed-value time, and a typed value

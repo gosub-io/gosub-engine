@@ -23,24 +23,35 @@
 //! forms, but a lookup here tells the network what the user reaches, which is what a SOCKS
 //! proxy is mostly set for. A SOCKS4 server without the 4a extension then refuses names.
 
+use crate::net::proxy_vars::ProxyVars;
 use crate::net::ssrf::parse_ip_literal;
 use cow_utils::CowUtils;
 use percent_encoding::percent_decode_str;
 use std::io::{Error, ErrorKind};
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::LazyLock;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::OnceLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use url::{Host, Url};
 
 /// The port of a proxy URL that names none, as for curl and reqwest.
-const DEFAULT_PORT: u16 = 1080;
+pub(crate) const DEFAULT_PORT: u16 = 1080;
 
-/// The process environment's proxy, read on first use and kept, as sonar reads it once when
-/// its fetcher is built. Under the network process this is that process's environment, which
-/// the spawner keeps proxy variables out of (`gosub_sandbox`'s `ENV_KEPT`), as it does for
-/// sonar's http there: connections from that process are direct.
-pub static FROM_ENV: LazyLock<Proxies> = LazyLock::new(|| Proxies::from_env(|name| std::env::var(name).ok()));
+static IN_USE: OnceLock<Proxies> = OnceLock::new();
+
+/// The proxy this process connects through: the one [`use_proxies`] set, else the
+/// environment's, read on first use and kept.
+pub fn in_use() -> &'static Proxies {
+    IN_USE.get_or_init(|| ProxyVars::from_env().for_protocols())
+}
+
+/// Connect through `proxies` from here on. For the network process, whose environment has no
+/// proxy variables (`gosub_sandbox`'s `ENV_KEPT`): the broker sends it what they say. Without
+/// effect once a connection was made.
+#[cfg(feature = "process-isolation")]
+pub(crate) fn use_proxies(proxies: Proxies) {
+    let _ = IN_USE.set(proxies);
+}
 
 /// Which SOCKS the proxy speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +96,7 @@ impl std::fmt::Display for Proxy {
 impl Proxy {
     /// The SOCKS proxy `value` names, `None` for an http(s) proxy, or why it names none. The
     /// reason leaves `value` out, which may hold a password.
-    fn parse(value: &str) -> Result<Option<Proxy>, String> {
+    pub(crate) fn parse(value: &str) -> Result<Option<Proxy>, String> {
         let with_scheme;
         let value = if value.contains("://") {
             value
@@ -124,14 +135,14 @@ impl Proxy {
 #[derive(Debug, Clone, Default)]
 pub struct Proxies {
     all: Option<All>,
-    bypass: Vec<Bypass>,
+    bypass: NoProxy,
 }
 
 /// What `ALL_PROXY` names.
 #[derive(Debug, Clone)]
 enum All {
     Socks(Proxy),
-    /// No usable proxy: why, with the value, its password left out.
+    /// No usable proxy: why, with the value, its credentials left out.
     Unusable(String),
 }
 
@@ -170,7 +181,7 @@ impl Proxies {
         Proxies {
             all,
             bypass: first(&["NO_PROXY", "no_proxy"])
-                .map(|list| bypass_entries(&list))
+                .map(|list| NoProxy::parse(&list))
                 .unwrap_or_default(),
         }
     }
@@ -181,31 +192,57 @@ impl Proxies {
         let Some(all) = self.all.as_ref() else {
             return Ok(None);
         };
-        let host = normalize_host(host);
-        let ip = host.parse::<IpAddr>().ok();
-        let bypassed = self.bypass.iter().any(|entry| match entry {
-            Bypass::Everything => true,
-            Bypass::Ip(net, prefix) => ip.is_some_and(|ip| in_net(ip, *net, *prefix)),
-            Bypass::Name(name) => ip.is_none() && within(&host, name),
-            Bypass::Port(name, entry_port) => *entry_port == port && within(&host, name),
-        });
         match all {
-            _ if bypassed => Ok(None),
+            _ if self.bypass.covers(host, port) => Ok(None),
             All::Socks(proxy) => Ok(Some(proxy)),
             All::Unusable(why) => Err(why.clone()),
         }
     }
 }
 
-/// `value` with the password of its userinfo, if any, written `...`.
-fn redacted(value: &str) -> String {
-    let start = value.find("://").map_or(0, |i| i + 3);
-    let end = value[start..].find(['/', '?', '#']).map_or(value.len(), |i| start + i);
-    let Some(at) = value[start..end].rfind('@') else {
-        return value.to_string();
+/// The hosts `NO_PROXY` names.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NoProxy(Vec<Bypass>);
+
+impl NoProxy {
+    pub(crate) fn parse(list: &str) -> NoProxy {
+        NoProxy(bypass_entries(list))
+    }
+
+    /// Whether a connection to `host` on `port` goes past the proxy.
+    pub(crate) fn covers(&self, host: &str, port: u16) -> bool {
+        let host = normalize_host(host);
+        let ip = host.parse::<IpAddr>().ok();
+        self.0.iter().any(|entry| match entry {
+            Bypass::Everything => true,
+            Bypass::Ip(net, prefix) => ip.is_some_and(|ip| in_net(ip, *net, *prefix)),
+            Bypass::Name(name) => ip.is_none() && within(&host, name),
+            Bypass::Port(entry, entry_port) => {
+                *entry_port == port
+                    && match (entry.parse::<IpAddr>(), ip) {
+                        (Ok(entry), Some(ip)) => entry == ip,
+                        (Err(_), None) => within(&host, entry),
+                        _ => false,
+                    }
+            }
+        })
+    }
+}
+
+/// `value` with its userinfo, if any, written `...`: the user name alone can be a token. The
+/// userinfo ends at the last `@`: a password with a `/` in it makes the value no URL, but is
+/// still a password.
+pub(crate) fn redacted(value: &str) -> String {
+    let is_scheme = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     };
-    match value[start..start + at].split_once(':') {
-        Some((user, _)) => format!("{}{user}:...{}", &value[..start], &value[start + at..]),
+    let start = match value.split_once("://") {
+        Some((scheme, _)) if is_scheme(scheme) => scheme.len() + 3,
+        _ => 0,
+    };
+    match value[start..].rfind('@') {
+        Some(at) => format!("{}...{}", &value[..start], &value[start + at..]),
         None => value.to_string(),
     }
 }
@@ -219,7 +256,7 @@ enum Bypass {
     Ip(IpAddr, u8),
     /// A name and its subdomains.
     Name(String),
-    /// A name or address, and its subdomains, on one port.
+    /// An address, or a name and its subdomains, on one port.
     Port(String, u16),
 }
 
@@ -299,9 +336,28 @@ fn in_net(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
 }
 
 /// A connection to `host` on `port` through `proxy`, ready for the protocol's first byte. The
-/// proxy gets `host` as it is, a name or an address, and resolves a name itself. No deadline
-/// of its own: the caller's connect timeout covers the handshake.
-pub async fn connect(proxy: &Proxy, host: &str, port: u16) -> std::io::Result<TcpStream> {
+/// proxy gets `host` as it is, a name or an address, and resolves a name itself. `at` is where
+/// the proxy is: its own host, resolved by the caller through the engine's resolver, tried in
+/// order. No deadline of its own: the caller's connect timeout covers the handshake.
+pub async fn connect(proxy: &Proxy, at: &[SocketAddr], host: &str, port: u16) -> std::io::Result<TcpStream> {
+    // Before the proxy is connected to.
+    target(proxy, host)?;
+    let mut stream = reach_proxy(proxy, at).await?;
+    handshake(&mut stream, proxy, host, port).await?;
+    Ok(stream)
+}
+
+/// Asks `proxy`, at the other end of `stream`, for a connection to `host` on `port`.
+pub(crate) async fn handshake(stream: &mut TcpStream, proxy: &Proxy, host: &str, port: u16) -> std::io::Result<()> {
+    let target = target(proxy, host)?;
+    match proxy.version {
+        Version::Socks5 => socks5(stream, proxy, &target, port).await,
+        Version::Socks4a => socks4a(stream, proxy, &target, port).await,
+    }
+}
+
+/// `host` as `proxy` is asked for it, or an error when it cannot be.
+fn target<'a>(proxy: &Proxy, host: &'a str) -> std::io::Result<Target<'a>> {
     let target = match parse_ip_literal(host) {
         Some(ip) => Target::Ip(ip),
         None => Target::Name(host),
@@ -312,12 +368,18 @@ pub async fn connect(proxy: &Proxy, host: &str, port: u16) -> std::io::Result<Tc
             format!("SOCKS4 proxy {proxy} cannot reach the IPv6 address {target}"),
         ));
     }
-    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
-    match proxy.version {
-        Version::Socks5 => socks5(&mut stream, proxy, &target, port).await?,
-        Version::Socks4a => socks4a(&mut stream, proxy, &target, port).await?,
+    Ok(target)
+}
+
+/// A connection to the first of `at` that answers.
+async fn reach_proxy(proxy: &Proxy, at: &[SocketAddr]) -> std::io::Result<TcpStream> {
+    if at.is_empty() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("the proxy {proxy} has no address"),
+        ));
     }
-    Ok(stream)
+    super::socket::connect_first(at).await
 }
 
 /// Where the proxy is asked to connect: an address, sent in its canonical form whatever the
@@ -523,6 +585,7 @@ pub(crate) mod testing {
                 _ => return None,
             };
             if let Some(relay) = relay_to {
+                #[allow(clippy::disallowed_methods)] // the test relay connects to an address
                 let mut upstream = TcpStream::connect(("127.0.0.1", relay)).await.unwrap();
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             }
@@ -638,7 +701,13 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{proxy, Asked, Behaviour};
     use super::*;
+    use gosub_dns::test_server::closed_port;
     use std::collections::HashMap;
+
+    /// Where a test proxy is: its host is always an address.
+    fn at(proxy: &Proxy) -> Vec<SocketAddr> {
+        vec![SocketAddr::new(parse_ip_literal(&proxy.host).unwrap(), proxy.port)]
+    }
 
     fn env(vars: &[(&str, &str)]) -> Proxies {
         let vars: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
@@ -701,15 +770,18 @@ mod tests {
     }
 
     #[test]
-    fn an_unusable_proxy_s_password_is_left_out_of_the_error() {
+    fn an_unusable_proxy_s_credentials_are_left_out_of_the_error() {
         let err = env(&[("ALL_PROXY", "socks5h://alice:hunter2@proxy:99999/x")])
             .for_target("a.test", 70)
             .unwrap_err();
-        assert!(!err.contains("hunter2"), "{err}");
-        assert!(err.contains("socks5h://alice:...@proxy:99999/x"), "{err}");
-        assert_eq!(redacted("ftp://bob@proxy"), "ftp://bob@proxy");
-        assert_eq!(redacted("u:p@proxy:x"), "u:...@proxy:x");
-        assert_eq!(redacted("socks5h://proxy/a:b@c"), "socks5h://proxy/a:b@c");
+        assert!(!err.contains("hunter2") && !err.contains("alice"), "{err}");
+        assert!(err.contains("socks5h://...@proxy:99999/x"), "{err}");
+        assert_eq!(redacted("ftp://token@proxy"), "ftp://...@proxy");
+        assert_eq!(redacted("token@proxy:x"), "...@proxy:x");
+        assert_eq!(redacted("u:p@proxy:x"), "...@proxy:x");
+        assert_eq!(redacted("socks5h://u:p/a@proxy"), "socks5h://...@proxy");
+        assert_eq!(redacted("u:p@proxy:1/?to=http://x"), "...@proxy:1/?to=http://x");
+        assert_eq!(redacted("http://proxy:1"), "http://proxy:1");
     }
 
     #[test]
@@ -761,15 +833,42 @@ mod tests {
         assert!(bypassed("example.org:70", "example.org", 70));
         assert!(!bypassed("example.org:70", "example.org", 1965));
         assert!(bypassed("[::1]:70", "::1", 70));
+        // An address on a port is compared as an address, not as text.
+        assert!(bypassed("[0:0:0:0:0:0:0:1]:70", "::1", 70));
+        assert!(!bypassed("[0:0:0:0:0:0:0:1]:70", "::1", 1965));
+        assert!(bypassed("192.0.2.7:70", "192.0.2.7", 70));
+        assert!(!bypassed("2.7:70", "192.0.2.7", 70));
+        assert!(!bypassed("192.0.2.7:70", "a.192.0.2.7", 70));
 
         assert!(!bypassed("", "example.org", 70));
+    }
+
+    /// The proxy's addresses are tried in order: a proxy named `localhost` that listens on
+    /// 127.0.0.1 only is reached after `::1` refuses.
+    #[tokio::test]
+    async fn the_next_address_of_the_proxy_is_tried_when_one_refuses() {
+        let server = echo_server(b"second").await;
+        let (port, _) = proxy(Behaviour::Open, Some(server)).await;
+        let (_closed, closed) = closed_port().unwrap();
+        let closed = SocketAddr::from((Ipv4Addr::LOCALHOST, closed));
+        let mut stream = connect(&socks(port), &[closed, at(&socks(port))[0]], "gopher.invalid", 70)
+            .await
+            .unwrap();
+        stream.write_all(b"\r\n").await.unwrap();
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, b"second");
+        let err = connect(&socks(port), &[], "gopher.invalid", 70).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 
     #[tokio::test]
     async fn socks5_without_credentials_connects_and_relays() {
         let server = echo_server(b"hello").await;
         let (port, asked) = proxy(Behaviour::Open, Some(server)).await;
-        let mut stream = connect(&socks(port), "gopher.invalid", 70).await.unwrap();
+        let mut stream = connect(&socks(port), &at(&socks(port)), "gopher.invalid", 70)
+            .await
+            .unwrap();
         stream.write_all(b"\r\n").await.unwrap();
         let mut body = Vec::new();
         stream.read_to_end(&mut body).await.unwrap();
@@ -796,7 +895,7 @@ mod tests {
         let p = Proxy::parse(&format!("socks5h://user:pass@127.0.0.1:{port}"))
             .unwrap()
             .unwrap();
-        connect(&p, "gopher.invalid", 70).await.unwrap();
+        connect(&p, &at(&p), "gopher.invalid", 70).await.unwrap();
         let asked = asked.await.unwrap().unwrap();
         assert_eq!(asked.username.as_deref(), Some("user"));
         assert_eq!(asked.password.as_deref(), Some("pass"));
@@ -808,24 +907,30 @@ mod tests {
         let p = Proxy::parse(&format!("socks5h://user:wrong@127.0.0.1:{port}"))
             .unwrap()
             .unwrap();
-        let err = connect(&p, "gopher.invalid", 70).await.unwrap_err();
+        let err = connect(&p, &at(&p), "gopher.invalid", 70).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
         assert!(err.to_string().contains("username and password"), "{err}");
 
         let (port, _) = proxy(Behaviour::Credentials, None).await;
-        let err = connect(&socks(port), "gopher.invalid", 70).await.unwrap_err();
+        let err = connect(&socks(port), &at(&socks(port)), "gopher.invalid", 70)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("wants credentials"), "{err}");
     }
 
     #[tokio::test]
     async fn socks5_sends_an_address_in_its_canonical_form() {
         let (port, asked) = proxy(Behaviour::Open, None).await;
-        connect(&socks(port), "0x5db8d70e", 70).await.unwrap();
+        connect(&socks(port), &at(&socks(port)), "0x5db8d70e", 70)
+            .await
+            .unwrap();
         let asked = asked.await.unwrap().unwrap();
         assert_eq!((asked.kind, asked.host.as_str()), (1, "93.184.215.14"));
 
         let (port, asked) = proxy(Behaviour::Open, None).await;
-        connect(&socks(port), "2001:db8::1", 70).await.unwrap();
+        connect(&socks(port), &at(&socks(port)), "2001:db8::1", 70)
+            .await
+            .unwrap();
         let asked = asked.await.unwrap().unwrap();
         assert_eq!((asked.kind, asked.host.as_str()), (4, "2001:db8::1"));
     }
@@ -833,7 +938,9 @@ mod tests {
     #[tokio::test]
     async fn a_refused_connect_is_a_clean_error_naming_the_proxy() {
         let (port, _) = proxy(Behaviour::Refuse, None).await;
-        let err = connect(&socks(port), "gopher.invalid", 70).await.unwrap_err();
+        let err = connect(&socks(port), &at(&socks(port)), "gopher.invalid", 70)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
         let message = err.to_string();
         assert!(message.contains(&format!("127.0.0.1:{port}")), "{message}");
@@ -841,7 +948,7 @@ mod tests {
 
         let (port, _) = proxy(Behaviour::Refuse, None).await;
         let p = Proxy::parse(&format!("socks4a://127.0.0.1:{port}")).unwrap().unwrap();
-        let err = connect(&p, "gopher.invalid", 70).await.unwrap_err();
+        let err = connect(&p, &at(&p), "gopher.invalid", 70).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
     }
 
@@ -852,7 +959,7 @@ mod tests {
         let p = Proxy::parse(&format!("socks4://user@127.0.0.1:{port}"))
             .unwrap()
             .unwrap();
-        let mut stream = connect(&p, "gopher.invalid", 7070).await.unwrap();
+        let mut stream = connect(&p, &at(&p), "gopher.invalid", 7070).await.unwrap();
         stream.write_all(b"\r\n").await.unwrap();
         let mut body = Vec::new();
         stream.read_to_end(&mut body).await.unwrap();
@@ -875,11 +982,11 @@ mod tests {
     async fn socks4a_sends_an_ipv4_address_as_is_and_refuses_ipv6() {
         let (port, asked) = proxy(Behaviour::Open, None).await;
         let p = Proxy::parse(&format!("socks4a://127.0.0.1:{port}")).unwrap().unwrap();
-        connect(&p, "93.184.215.14", 70).await.unwrap();
+        connect(&p, &at(&p), "93.184.215.14", 70).await.unwrap();
         let asked = asked.await.unwrap().unwrap();
         assert_eq!((asked.kind, asked.host.as_str()), (1, "93.184.215.14"));
 
-        let err = connect(&p, "2001:db8::1", 70).await.unwrap_err();
+        let err = connect(&p, &at(&p), "2001:db8::1", 70).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 }

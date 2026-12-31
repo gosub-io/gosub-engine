@@ -12,7 +12,7 @@
 //! ```rust,no_run
 //! use std::sync::Arc;
 //! use gosub_engine::GosubEngine;
-//! use gosub_engine::zone::{ZoneConfig, ZoneServices};
+//! use gosub_engine::zone::{DnsCache, ZoneConfig, ZoneServices};
 //! use gosub_engine::storage::{StorageService, InMemoryLocalStore, InMemorySessionStore, PartitionPolicy};
 //! use gosub_engine::cookies::SqliteCookieStore;
 //! # use tokio::sync::mpsc;
@@ -27,6 +27,7 @@
 //!     cookie_jar: None, // engine will attach a PersistentCookieJar that snapshots to the store
 //!     partition_policy: PartitionPolicy::None,
 //!     places: None,
+//!     dns_cache: DnsCache::Shared,
 //! };
 //! let _zone = engine.zone_builder().services(services).create()?;
 //! # Ok(()) }
@@ -36,7 +37,7 @@
 //! ```rust,no_run
 //! use std::sync::Arc;
 //! use gosub_engine::GosubEngine;
-//! use gosub_engine::zone::{ZoneConfig, ZoneServices};
+//! use gosub_engine::zone::{DnsCache, ZoneConfig, ZoneServices};
 //! use gosub_engine::storage::{StorageService, InMemoryLocalStore, InMemorySessionStore, PartitionPolicy};
 //! use gosub_engine::cookies::DefaultCookieJar;
 //! # use tokio::sync::mpsc;
@@ -51,6 +52,7 @@
 //!     cookie_jar: Some(DefaultCookieJar::new().into()),
 //!     partition_policy: PartitionPolicy::None,
 //!     places: None,
+//!     dns_cache: DnsCache::Shared,
 //! };
 //! let _zone = engine.zone_builder().services(services).create()?;
 //! # Ok(()) }
@@ -60,7 +62,7 @@
 //! ```rust,no_run
 //! use std::sync::Arc;
 //! use gosub_engine::GosubEngine;
-//! use gosub_engine::zone::{ZoneConfig, ZoneServices};
+//! use gosub_engine::zone::{DnsCache, ZoneConfig, ZoneServices};
 //! use gosub_engine::storage::{StorageService, InMemoryLocalStore, InMemorySessionStore, PartitionPolicy};
 //! use gosub_engine::cookies::JsonCookieStore;
 //! # use tokio::sync::mpsc;
@@ -75,6 +77,7 @@
 //!     cookie_jar: None,
 //!     partition_policy: PartitionPolicy::None,
 //!     places: None,
+//!     dns_cache: DnsCache::Shared,
 //! };
 //! let _zone = engine.zone_builder().services(services).create()?;
 //! # Ok(()) }

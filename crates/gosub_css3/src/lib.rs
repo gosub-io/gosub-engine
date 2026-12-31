@@ -3,7 +3,7 @@
 //! This parser is heavily based on the MIT-licensed `CssTree` parser written by Roman Dvornov
 //! (<https://github.com/lahmatiy>). The original can be found at <https://github.com/csstree/csstree>.
 
-use crate::ast::{convert_node_into, note_viewport_units, SelectorContext};
+use crate::ast::{convert_node_into, note_viewport_units, NestingBudget, SelectorContext};
 use crate::stylesheet::CssStylesheet;
 use crate::tokenizer::Tokenizer;
 use crate::value_pool::ValuePool;
@@ -144,8 +144,16 @@ impl<'stream> Css3<'stream> {
         // dropped when the parse ends; what it handed out lives on in the sheet.
         let mut pool = ValuePool::default();
         let mut selectors = SelectorContext::new(self.origin);
+        let mut nesting_budget = NestingBudget::new(self.tokenizer.remaining_len());
         let emitted = self.parse_stylesheet_streaming(|node| {
-            convert_node_into(node, &mut sheet, &mut layers, &mut pool, &mut selectors)
+            convert_node_into(
+                node,
+                &mut sheet,
+                &mut layers,
+                &mut pool,
+                &mut selectors,
+                &mut nesting_budget,
+            );
         });
 
         timing_stop!(t_id);
