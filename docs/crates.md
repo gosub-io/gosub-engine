@@ -102,7 +102,7 @@ The transport between the broker and its children: byte channels, length-framed 
 
 ## JavaScript
 
-See [`javascript.md`](javascript.md) for how these crates stack together. With the cargo feature `js` the engine runs a page's scripts in V8; there is no event loop yet.
+See [`javascript.md`](javascript.md) for how these crates stack together. With the cargo feature `js` (off by default) the engine runs a page's scripts in V8; a page's script thread (`gosub_js_host`) runs its timers and fires its events.
 
 ### gosub_js_v8
 
@@ -110,7 +110,7 @@ Rust bindings to the V8 JavaScript engine.
 
 ### gosub_js_host
 
-The page script host: a `ScriptHost` generic over a `gosub_js` runtime, with `console` on its global object, and the thread a page's scripts run on. Names no script engine; the engine picks `gosub_js_v8`.
+The page script host: a `ScriptHost` generic over a `gosub_js` runtime, with the page's globals, and the thread a page's scripts run on. Names no script engine; the engine picks `gosub_js_v8`.
 
 ### gosub_js_dom
 
@@ -118,7 +118,7 @@ The DOM bindings page scripts see: `document`, nodes, elements, events, selector
 
 ### gosub_js_api
 
-Implementations of browser Web APIs (console, timers, navigator, performance, fetch headers, URL, ...) that are callable from JavaScript inside the engine.
+Implementations of browser Web APIs (console, timers, fetch/XHR, URL, location, history, storage, text encoding, Blob, crypto, navigator, performance, ...) that are callable from JavaScript inside the engine.
 
 ------------------------------------------------------------------------
 
@@ -138,7 +138,7 @@ Configuration store. Supports multiple backends (SQLite, JSON) and provides a ke
 
 ### gosub_web_platform
 
-Web platform event loop implementation. Manages the JS/Lua runtime lifecycle, timers, and event listeners for a browsing context.
+Web platform event loop implementation: timers and event listeners around a JS or Lua runtime. Nothing in the engine uses it.
 
 ------------------------------------------------------------------------
 

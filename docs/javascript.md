@@ -1,9 +1,14 @@
 # The JavaScript stack
 
-**Status up front: a first slice is wired.**
-With the cargo feature `js`, `gosub_engine` runs `TabCommand::ExecuteScript` in V8 for a
-page that lives in the engine's own process and answers with `ScriptResult` or
-`JavaScriptError` (see [Scripts in a tab](#scripts-in-a-tab)). Page scripts run during the parse: inline, `<script src>`, `defer` and `async`. Without `js` the engine does not link V8.
+**Status up front: wired, behind the cargo feature `js`, which is off by default.**
+With `js`, `gosub_engine` runs a page's scripts in V8: during the parse inline, `<script src>`,
+`defer`, `async` and module scripts; after it timers, event listeners and the scripts the page
+inserts, for as long as the document lives (see [Scripts in a tab](#scripts-in-a-tab) and
+[After the parse](#after-the-parse)). `TabCommand::ExecuteScript` runs in the page's global
+scope and answers with `ScriptResult` or `JavaScriptError`. A page that lives in a renderer
+process runs only its parse's scripts, the listeners for the events the parse fires and
+`ExecuteScript` (see
+[In a renderer process](#in-a-renderer-process)). Without `js` the engine does not link V8.
 `gosub_html5` has no JS dependency. The other consumer is the `run-js` component tool
 (`src/bin/run-js.rs`, see [binaries.md](binaries.md)).
 
@@ -33,23 +38,30 @@ namespace (`console`); `#[derive(Trace)]` reports the JS values native data hold
 
 ## `gosub_js_v8` — the only implementation
 
-`gosub_js` on the [`v8` crate](https://crates.io/crates/v8): the runtime `V8`, a realm per
-isolate. It is the one crate in the workspace where `unsafe` is allowed wholesale (the
-workspace default is `forbid`): it's an FFI binding layer around V8's C++ API.
+`gosub_js` on the [`v8` crate](https://crates.io/crates/v8) 158.1.0: the runtime `V8`, a
+realm per isolate. V8 is built without its sandbox (`v8_enable_sandbox`). It is the one
+crate in the workspace where `unsafe` is allowed wholesale (the workspace default is
+`forbid`): it's an FFI binding layer around V8's C++ API.
 
 ## `gosub_js_host` — the page's host
 
 `JsHost<R>` implements `ScriptHost` on a `gosub_js` runtime: one realm per page, jitless,
 with the page's heap limit, and on its global object `console`, `DOMException`,
-`navigator`, `performance`, `queueMicrotask`, the timers and, once the page lends its
-document, `document` and `window` (see [The document](#the-document)). `ScriptThread` is the
-thread a page's host runs on, with the time limit of each script. The engine picks the
+`navigator`, `performance`, `queueMicrotask`, the timers and animation frames,
+`requestIdleCallback`, `URL`, `atob`/`btoa`, text encoding, `Blob` and `MessageChannel`.
+Once the page lends its document it adds `document`, `window`, `location`, `history`, web
+storage, `fetch` and `XMLHttpRequest` (see [The document](#the-document)). It fetches the
+scripts the page inserts, its images and its requests on up to six threads of its own, and
+keeps the document's module map. `ScriptThread` is the thread a page's host runs on, with
+the time limit of each script. The engine picks the
 runtime (`JsHost<gosub_js_v8::V8>`); this crate names no engine.
 
 ## `gosub_js_dom` - the DOM bindings
 
 `document`, `Node`, `Element`, `Text`, `Event` and the rest of the DOM a page script
-reaches, bound with `gosub_js_macros` over a `DomTree` (the engine's `DocumentImpl`). The
+reaches - form controls, `ShadowRoot` and `attachShadow`, custom elements (`customElements`),
+`TreeWalker`, `getComputedStyle`, `CSS.supports` and the window's viewport members - bound
+with `gosub_js_macros` over a `DomTree` (the engine's `DocumentImpl`). The
 realm does not own the document: its owner lends it per call (`Lending`), see
 [The document](#the-document).
 
@@ -59,8 +71,11 @@ The Rust implementations of the APIs page scripts call: a near-complete spec `co
 (`log`/`info`/`warn`/`error`/`debug`, `assert`, `table`, `group`/`groupCollapsed`/`groupEnd`,
 `count`, `time`/`timeLog`/`timeEnd`, `dir`, `trace`, ...) writing through a pluggable
 `Printer`, `DOMException`, the timers, and `navigator`, `performance` and `queueMicrotask`
-(`window.rs`), all bound with `gosub_js_macros`. Fetch headers, URL, location, storage and
-text encoding are there too, but not on a page's global yet.
+(`window.rs`), all bound with `gosub_js_macros`. `fetch` and `XMLHttpRequest`, `URL`,
+`location`, `history`, web storage, text encoding, base64, `Blob` and `crypto`
+(`getRandomValues`, and in a secure context `randomUUID` and `subtle.digest`, only) are
+there too, all on a page's
+global.
 
 ## `gosub_web_platform` — the runtime host
 
@@ -68,8 +83,9 @@ Related but distinct: not the JS engine, the **web event loop**. `WebEventLoop` 
 dedicated thread with a Tokio `LocalSet` and provides what the web platform expects around
 a script runtime: timers (`WebTimers`, the `setTimeout`/`setInterval` machinery), event
 listeners, spawned futures, and `InputEvent` delivery (from `gosub_interface`). Its own
-doc comment says it serves "a JS or Lua runtime" — deliberately runtime-agnostic. This is
-the piece a tab would own, and the runtime would plug into it.
+doc comment says it serves "a JS or Lua runtime" — deliberately runtime-agnostic. Nothing
+uses it: a page's script thread (`gosub_js_host::ScriptThread`) runs its timers and fires its
+events itself.
 
 ## Scripts in a tab
 
@@ -80,14 +96,16 @@ source text in, plain data out (`ScriptValue`, `ScriptError`). No script value c
 `gosub_engine::engine::script` picks the host (`page_host`, the only place in the engine
 that names `gosub_js_v8`), `gosub_js_host::JsHost<V8>`, which runs on a
 `gosub_js_host::ScriptThread`: each document gets a thread of
-its own with one global scope, dropped when the tab commits another document. With
-JavaScript on (zone and engine-wide), the thread is started by the parse, which runs on
-it, or by the first `ExecuteScript`. The host is made for the first script; a parse that
-ran no script lets the thread go, and the next script starts one again. With JavaScript
-off the document is parsed on the blocking pool and no thread starts. V8 runs jitless on
-the script thread, provided the host is what starts V8 in the process: V8 is initialized
-once, and an embedder that starts it first with other options (`V8::init`) keeps
-those.
+its own with one global scope, and the thread goes with the document. The document is
+parsed on it, with JavaScript on or off, and once the navigation commits the document half
+of the tab's browsing context lives there too (`engine/context/page_thread.rs`): the tab
+worker drives it with `PageCommand` data and gets its answers back as data. The host is
+made for the first script, or when a parse with JavaScript on (zone and engine-wide) is
+done; with JavaScript off none is made. A page the engine serves itself (`gosub:`,
+`about:`) is always parsed and rendered in-process, also with process isolation on. V8
+runs jitless on the script thread, provided the host is what starts V8 in the process: V8
+is initialized once, and an embedder that starts it first with other options (`V8::init`)
+keeps those.
 
 | Setting | Meaning |
 |---|---|
@@ -129,8 +147,8 @@ document is parsed (`async` does not run earlier yet). The `defer` ones wait for
 document's stylesheets, the `async` ones do not. In the engine the parse's
 `ParseSheetGate` is the source: every `<script src>` the document scan finds is fetched
 once into a per-parse map, and the parser takes it from there, or fetches a `src` the scan
-missed. A script that cannot be loaded is logged and skipped. Script text is read as
-UTF-8; a `charset` is not looked at.
+missed. A script that ran gets a `load` event; one that cannot be loaded gets `error` and
+is skipped. Script text is read as UTF-8; a `charset` is not looked at.
 
 A `<script type="module">`, inline or with a `src`, is deferred unless it is `async`, and runs
 in document order with the `defer` scripts. Its graph is fetched first
@@ -145,6 +163,37 @@ reported when the script runs. `import.meta.url` is the module's URL and top-lev
 works. `import()` is loaded on the host's fetch threads after the parse and settles with the
 module's namespace. Modules are fetched as classic scripts are: no CORS check, and the
 response's MIME type is not looked at. Script-inserted module scripts do not run yet.
+
+### After the parse
+
+In-process, the script thread runs the page's scripts for as long as the document lives
+there. Each call is lent the document by the document half on that thread (see
+[The document](#the-document)), and runs on a script's time limit.
+
+- Timers and animation frames run on the wall clock when they are due, at most 64
+  callbacks a turn. An animation frame comes every 16 ms of that clock, not with the frames
+  the tab paints. `requestIdleCallback` is a timer with a 50 ms deadline.
+- `readystatechange`, `DOMContentLoaded` and the window's `load` fire; `load` waits for the
+  page's images, and each `img` gets `load` or `error`.
+- The user's input reaches the page's listeners: `mousedown`, `mouseup`, `click`,
+  `dblclick`, `keydown`, `keypress`, `keyup`, `focus`, `blur`, `focusin`, `focusout`,
+  `input`, `change` and `submit`, and `hashchange` and `popstate`. A link is followed and a
+  form submitted only when no listener canceled the event. `on*` content attributes are
+  handlers. Pointer moves, the wheel, scrolling and a resize fire nothing.
+- What a script changes in the document is shown: the page is laid out and rendered again.
+- A `<script>` a script inserts runs: an inline one at once, one with a `src` once it is
+  fetched, with `load` or `error`.
+- `fetch` and `XMLHttpRequest` go through the engine's loader with the document's cookies
+  and referrer, to the document's own origin over http(s) only: there is no CORS, so
+  anything else is a network error and is not sent. A response over 16 MiB is a network
+  error. Bodies are text; no `AbortController`, no synchronous `XMLHttpRequest`.
+- `localStorage` and `sessionStorage` are the zone's storage areas for the document's
+  origin (session storage per tab), the same the engine sees, 5 Mi UTF-16 code units of keys and values each. No `storage`
+  event.
+- `location`, links, submit buttons and `history` navigate the tab; a document has at most
+  50 history entries, and a push past that drops the oldest.
+- A script that reaches the heap limit ends the page's scripts for good: no script, timer,
+  listener or job of the page runs again.
 
 ### In a renderer process
 
@@ -161,6 +210,13 @@ and passed on as data.
 
 Differences from a page parsed in the broker:
 
+- Only the parse's scripts, the listeners for the events the parse fires (readiness,
+  `DOMContentLoaded`, the window's `load`, a script's `load`/`error`) and `ExecuteScript`
+  run there. `load` does not wait for images, none being fetched. No timer fires and no user
+  input reaches a listener. An inserted script with a `src` and an `img` are not fetched,
+  the page's requests are not sent, it has no storage, and what its scripts ask of the tab
+  (`location`, `history`) is only logged. No layout is lent: the viewport reads as empty
+  and computed styles as nothing.
 - The renderer has one thread and may start no other, so there is no script thread and
   no watchdog. A script's time limit is the process's alarm
   (`gosub_sandbox::arm_soft_deadline`): its handler asks V8 to end the script, and if the
@@ -189,18 +245,19 @@ answered `EACCES` (V8, abseil and libc have fallbacks); the time zone is settled
 lockdown (`gosub_sandbox::prime_time_zone`); `RLIMIT_AS` is 64 GiB, for the address space
 V8 reserves and never commits. No executable memory, no threads.
 
-Not there yet: modules, `integrity`, the MIME type check on a fetched script.
+Not there yet: `integrity`, the MIME type check on a fetched script.
 
 ### The document
 
 The page owns its document; the script realm borrows it. Every call into the host
-(`ScriptHost::execute_with`, `microtask_checkpoint_with`, `document_readiness`) carries a
-`Lent`: the document, to change (`LentDocument::Mut`) or only to read
-(`LentDocument::Shared`), and the page's interaction state (hover, focus) for selectors such
-as `:focus`. Between calls the realm has nothing: a script that reaches the document then
-(a promise job run with nothing lent) gets an `Error`, "the document is in use by the host".
-The realm gets `document` at the first call that lends the document to change, and claims
-it.
+(`ScriptHost::execute_with`, `microtask_checkpoint_with`, `document_readiness`,
+`run_timers_with`, `dispatch_event`, `dispatch_mouse_with`) carries a `Lent`: the document,
+to change (`LentDocument::Mut`) or only to read (`LentDocument::Shared`), the page's
+interaction state (hover, focus) for selectors such as `:focus`, and its layout
+(`LayoutQuery`) for the viewport and `getComputedStyle`. Between calls the realm has
+nothing: a script that reaches the document then (a promise job run with nothing lent) gets
+an `Error`, "the document is in use by the host". The realm gets `document` at the first
+call that lends the document to change, and claims it.
 
 - While the page is parsed, the parser lends the document as parsed so far to each
   script. It pins the nodes it still holds (the open elements, the active formatting
@@ -209,33 +266,38 @@ it.
 - `document.readyState` is "loading" during the parse, "interactive" before the deferred
   scripts run and "complete" after; the parser tells the host each step
   (`document_readiness`), with the document lent.
-- `ExecuteScript` on the tab's script thread lends the document to change while the page
-  holds the only reference to it, that is before its first render. After that the renderer
-  shares it, and a script may read it but not change it (GOS-787). After a script changed
-  the document the page drops interaction state and a hover target for nodes that are gone.
+- After the parse the document half on the script thread lends it (`page_lender`) to
+  `ExecuteScript`, timers and listeners, always to change. While a render shares the
+  document, a script gets a copy, which takes the document's place when the script wrote to
+  it. After a change the page is laid out again, and drops interaction state and a hover
+  target for nodes that are gone. Events are lent the document only when the page has
+  scripts.
 - In a renderer process `ExecuteScript` lends nothing yet.
-- Setting `document.title` does nothing.
+- Setting `document.title` changes the `title` element. The tab's title is read when the
+  navigation commits: a title set later does not reach it.
 - `document.cookie` is empty and setting it does nothing: the cookie jar does not reach the
   realm yet.
-- Timers can be set and cleared, but no callback runs: there is no event loop (GOS-790).
 
-## What wiring it up would take
+## Not there yet
 
-The intended flow: the parser encounters `<script>` → the tab's `WebEventLoop` hosts a
-`gosub_js` runtime (concretely `gosub_js_v8`) → the script calls `gosub_js_api` APIs exposed
-through `gosub_js_macros` bindings → timers and listeners keep running on the event loop between
-scripts. The missing links today, in rough order of size:
-
-1. **DOM bindings** - `gosub_js_dom` gives page scripts `document` while the page is
-   parsed (see [The document](#the-document)); changes made after the first render do not
-   reach the screen yet.
-2. **Engine integration** - with `js` the engine runs a page's scripts (see
-   [Scripts in a tab](#scripts-in-a-tab)), but no `WebEventLoop` runs beside them, so
-   there are no timers or event listeners yet.
-   `document.write`-style parse reentrancy is unwired (see [html5.md](html5.md)).
-3. **API surface** - `console`, `navigator`, `performance`, `queueMicrotask` and the timers
-   are on the global; `fetch`, `location`, storage and the rest of the platform follow the
-   same pattern.
+- A page in a renderer process, which is where a web page goes with process isolation on
+  (the default on Linux), runs only its parse's scripts, the listeners for the events the
+  parse fires and `ExecuteScript` (see
+  [In a renderer process](#in-a-renderer-process)).
+- `document.write`, `open` and `close` (see [html5.md](html5.md)); `document.cookie`.
+- `alert`, `confirm` and `prompt`.
+- `matchMedia`, `IntersectionObserver`, `ResizeObserver` and `MutationObserver`.
+- Element geometry: `getBoundingClientRect`, the `offset*`, `client*` and `scroll*`
+  sizes, `scrollTo` and `scrollIntoView`.
+- Requests to another origin (no CORS mode), `AbortController`, `FormData` and bodies as
+  bytes.
+- Script-inserted module scripts, import maps and bare specifiers; `integrity`; the MIME
+  type check on a fetched script; an `async` script running before the parse ends.
+- Workers, WebSockets, a document in an iframe, and `window.open` of another window.
+- Customized built-in elements (`extends`), `adoptedStyleSheets` and manual slot
+  assignment.
+- Web Crypto past `getRandomValues`, `randomUUID` and `subtle.digest`.
+- V8's sandbox.
 
 For a taste of the stack working end-to-end today, `cargo run --bin run-js <file.js>`
-runs a file on the page's host, `console` included, and prints the result — engine-free.
+runs a file on the page's host, `console` included, and prints the result - engine-free.

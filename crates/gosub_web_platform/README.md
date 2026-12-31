@@ -3,8 +3,8 @@
 The web event loop for a JS (or Lua) runtime in Gosub — currently an early-stage
 scaffold. It drives a dedicated-thread Tokio event loop that a script runtime would run
 on: input-event listeners, setTimeout/setInterval-style timers, and a poll hook intended
-to drain JS microtasks. It does not embed a script engine itself, and like the rest of
-the scripting stack it is **built but not yet wired** into the engine (see
+to drain JS microtasks. It does not embed a script engine itself. Nothing in the engine uses it: a document's
+script thread (`gosub_js_host`) runs its timers and listeners (see
 [docs/javascript.md](../../docs/javascript.md)).
 
 ## Entry points

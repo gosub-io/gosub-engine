@@ -64,10 +64,10 @@ The engine is under active development. What works today:
 **[`docs/status.md`](docs/status.md) is the detailed version of this list** - per component,
 what works and what does not, with the numbers.
 
-Scripting is partly there: with the cargo feature `js` a page's scripts run in V8 while it is
-parsed, with `document` and a few window APIs, but there is no event loop yet (timers never
-fire, no events after the load) - see [docs/javascript.md](docs/javascript.md). WPT drives
-the DOM through the same V8 bindings (`gosub_js_dom`).
+Scripting is partly there: with the cargo feature `js` (off by default) a page's scripts run
+in V8, during the parse and after it (timers, events, inserted scripts), with the DOM and a
+part of the window APIs - see [docs/javascript.md](docs/javascript.md) for what works and what
+does not. WPT drives the DOM through the same V8 bindings (`gosub_js_dom`).
 
 
 ## Gosub Beacon

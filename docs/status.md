@@ -232,14 +232,25 @@ each other's renders. Tiles cross the process boundary as CPU pixels.
 
 ## JavaScript
 
-**First slice wired.** With the cargo feature `js`, page scripts and
-`TabCommand::ExecuteScript` run in V8, with `console`, `document` (lent per call; read only
-after the first render), `navigator`, `performance`, `queueMicrotask` and timers that never
-fire (see [javascript.md](javascript.md)). The crates: `gosub_js` (the engine-neutral traits),
+**Works in-process, behind the cargo feature `js` (off by default).** With `js`, page
+scripts and `TabCommand::ExecuteScript` run in V8 158, jitless. In-process a document has a
+thread of its own, where the document half of the tab lives too, and runs its parse's
+scripts (classic, `defer`, `async`, modules), then timers and animation frames, listeners
+for the user's clicks, keys, focus and form input, and the scripts it inserts; it has
+`fetch` and `XMLHttpRequest` (same-origin only), web storage, `location` and `history`,
+custom elements and shadow roots, and what its scripts change in the document is rendered
+(see [javascript.md](javascript.md)). The crates: `gosub_js` (the engine-neutral traits),
 `gosub_js_macros` (binding macros), `gosub_js_v8` (V8), `gosub_js_host` (the page's host and
-its thread), `gosub_js_dom` (the DOM bindings), `gosub_js_api` (console, fetch headers, URL,
-storage, events, text encoding, base64, DOMException, timers, navigator, performance), and
-`gosub_web_platform` (event loop, timers, listeners; not used).
+its thread), `gosub_js_dom` (the DOM bindings and events), `gosub_js_api` (console, timers,
+fetch, URL, location, history, storage, text encoding, base64, Blob, crypto, DOMException,
+navigator, performance), and `gosub_web_platform` (event loop, timers, listeners; not used).
+
+**Not yet.** A page in a renderer process (process isolation, the default on Linux) runs
+only its parse's scripts, the listeners for the events the parse fires and `ExecuteScript`:
+no timers, input events, requests, storage or
+layout there. Nowhere: requests to another origin (no CORS mode), `document.write`,
+`document.cookie`, `alert`/`confirm`/`prompt`, `matchMedia` and the observers, element
+geometry (`getBoundingClientRect` and the like), workers, WebSockets, and V8's sandbox.
 
 The WPT harness (`gosub-wpt`) runs on V8 with `gosub_js_dom`, the bindings the browser runs.
 
@@ -249,8 +260,9 @@ The WPT harness (`gosub-wpt`) runs on V8 with `gosub_js_dom`, the bindings the b
 **Works.** `GosubEngine` is generic over a configuration type naming every swappable component,
 with `DefaultRenderConfig<Backend, FontSystem, Compositor>` as the ready-made choice. Underneath
 it: zones as isolated profiles with their own cookies and storage, tabs as independent async
-worker tasks, and an event bus. 27 `EngineEvent` variants flow out and 28 `TabCommand` variants
-flow in; `unstable-api` adds 13 and 9 more, and test builds add `TabCommand::CrashForTest`.
+worker tasks, and an event bus. 32 `EngineEvent` variants flow out and 35 `TabCommand` variants
+flow in; `unstable-api` adds 11 and 8 more, and test builds add five `TabCommand` variants
+(`CrashForTest` and the document-thread probes).
 Navigation, history, hit testing, mouse and keyboard input, text editing, downloads,
 clipboard, cursor and focus changes, and the picker protocol for `<input type=color|date|time>`
 all work end to end - the embedder opens the platform's own picker and answers with
@@ -259,12 +271,12 @@ all work end to end - the embedder opens the platform's own picker and answers w
 `VisualViewportChanged`; a navigation reports its HTML parse errors and the CSS it dropped
 (`NavigationEvent::Diagnostics`). `Zone::detach_tab` frees a tab's slot without waiting for its worker.
 
-**Not yet.** The nine `TabCommand` variants behind `unstable-api` are declared and never
+**Not yet.** The eight `TabCommand` variants behind `unstable-api` are declared and never
 handled; they reach the worker's catch-all and log `received unhandled command`. They are
 `SetCookie`, `ClearCookies`, `SetStorageItem`, `RemoveStorageItem`, `ClearStorage`,
-`ExecuteScript`, `PlayMedia`, `PauseMedia` and `DumpDomTree`. Cookies and storage are
-reachable through the zone services instead, so only the per-tab shortcut is missing. Script
-and media have nothing behind them.
+`PlayMedia`, `PauseMedia` and `DumpDomTree`. Cookies and storage are
+reachable through the zone services instead, so only the per-tab shortcut is missing. Media
+has nothing behind it.
 Regenerate the list by diffing the enum against the arms in `engine/tab/worker.rs`.
 
 Form controls render and accept input for `text`, `password`, `checkbox`, `radio`, `button`,
@@ -289,7 +301,7 @@ The numbers live in [wpt.md](wpt.md) and are regenerated with `make wpt-update`,
 repeated here. The engine passes a low single-digit percentage of the testharness corpus and
 around a quarter of the CSS2 reftests. The reftest rate is higher because reftests exercise
 layout and painting, which the engine does, while testharness suites exercise DOM and Web APIs,
-which mostly need the scripting that is not wired up.
+which the script bindings cover only in part.
 
 That sits next to 99.88% on html5lib. The difference is the scripting and the Web APIs, not the
 parsing.

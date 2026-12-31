@@ -4,8 +4,10 @@ Implementations of browser Web APIs for Gosub, written as plain Rust with no kno
 any JavaScript engine — the `gosub_js_macros` bindings expose them to a script context
 (`console` is bound in `src/console/binding.rs`).
 
-Currently exactly one API exists: **`console`**, per the
-[WHATWG console spec](https://console.spec.whatwg.org/).
+The APIs: `console` (per the [WHATWG console spec](https://console.spec.whatwg.org/)),
+timers, `fetch`/`XMLHttpRequest`, `URL`, `location`, `history`, web storage, text encoding,
+base64, `Blob`, `crypto`, `DOMException`, `navigator` and `performance`. What a page gets
+of them is in [docs/javascript.md](../../docs/javascript.md).
 
 ## Entry points
 
