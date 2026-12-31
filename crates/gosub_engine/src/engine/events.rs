@@ -558,8 +558,8 @@ pub enum TabCommand {
     /// [`EngineEvent::JavaScriptError`]. Scripts of a tab run one after the other, in the
     /// global scope of its current document.
     ///
-    /// Fails with a `JavaScriptError` when the build has no `js` feature, when JavaScript
-    /// is disabled, and for a page that lives in a renderer process.
+    /// Fails with a `JavaScriptError` when the build has no `js` feature or JavaScript is
+    /// disabled. A page in a renderer process runs it there.
     ExecuteScript {
         source: String,
     },
