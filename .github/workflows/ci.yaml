@@ -291,9 +291,13 @@ jobs:
     name: native (${{ matrix.os }})
     # full runs only
     if: github.event_name != 'pull_request' || github.base_ref == 'main'
-    # The RUNNER_MAP variable can send an os to another runner, for instance
-    # {"macos-latest": "blacksmith-6vcpu-macos-latest"}. Without an entry it runs on GitHub's.
-    runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')[matrix.os] || matrix.os }}
+    # macOS runs on Blacksmith: GitHub's macOS runners can stay queued for a long time. The
+    # RUNNER_MAP variable replaces this map ({} is GitHub's for all), but a PR from a fork
+    # does not get variables. A fork's own CI runs on GitHub's.
+    runs-on: >-
+      ${{ fromJSON(vars.RUNNER_MAP
+      || (github.repository == 'gosub-io/gosub-engine' && '{"macos-latest": "blacksmith-6vcpu-macos-latest"}')
+      || '{}')[matrix.os] || matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
