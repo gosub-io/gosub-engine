@@ -411,6 +411,53 @@ async fn a_tab_that_moved_on_is_not_sent_back() {
     t.stop().await;
 }
 
+/// Nor is a page that moved to one of its fragments by script: `location.hash` moves the tab
+/// on as the user's fragment navigation does.
+#[cfg(feature = "js")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_moved_to_a_fragment_by_script_is_not_sent_back() {
+    let mut t = asking().await;
+    let config = gosub_engine::zone::ZoneConfig::builder()
+        .javascript_enabled(true)
+        .build()
+        .expect("zone config");
+    let mut zone = t
+        .engine
+        .zone_builder()
+        .config(config)
+        .services(services())
+        .create()
+        .expect("zone");
+    let tab = zone.tab_builder().create().await.expect("tab");
+    let page = "data:text/html,<title>P</title><p id=x>x";
+    tab.navigate(page).await.unwrap();
+    told_until(&mut t.events, finished(tab.tab_id)).await;
+    tab.navigate("http://a.test/").await.unwrap();
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
+    assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
+
+    tab.send(TabCommand::ExecuteScript {
+        source: "location.hash = 'x'".into(),
+    })
+    .await
+    .unwrap();
+    let moved = |told: &[Told]| {
+        told.iter()
+            .any(|t| matches!(t, Told::Started(id, url) if *id == tab.tab_id && url.ends_with("#x")))
+    };
+    let got = told_until(&mut t.events, moved).await;
+    assert!(moved(&got), "{got:?}");
+
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    let got = told_within(&mut t.events, Duration::from_secs(1)).await;
+    assert!(
+        !got.contains(&Told::Started(tab.tab_id, "http://a.test/".into())),
+        "{got:?}"
+    );
+
+    t.stop().await;
+}
+
 /// The same for a navigation over gemini, which the engine resolves itself.
 #[cfg(feature = "gemini")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

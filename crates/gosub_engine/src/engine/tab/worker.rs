@@ -3164,7 +3164,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 };
                 match Url::parse(&url) {
                     // the realm made its entry already: it does not wait behind the others
-                    Ok(url) if self.is_same_document(&url) => self.navigate_same_document(url, intent, push),
+                    Ok(url) if self.is_same_document(&url) => {
+                        // a failure the page moved on from is not started again
+                        self.clear_dns_wait();
+                        self.navigate_same_document(url, intent, push);
+                    }
                     _ if !self.page_may_navigate_to(&url) => {}
                     _ => {
                         let initiator = self.current_url.clone();
