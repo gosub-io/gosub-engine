@@ -402,8 +402,9 @@ impl Inner {
             match route.found_since(&client.servers, sent).await {
                 // The user is asked about the proxy's name, and not about this one as well.
                 Err(ResolveError::FallbackPending) => return Err(ResolveError::FallbackPending.into()),
+                // `sent` stays: a reply to another name since the first try shows the server is
+                // there.
                 Ok(true) => {
-                    sent = Instant::now();
                     failure = match ask(&client.client, query_name, source, Some(bound)).await {
                         Ok(answer) => return Ok(answer),
                         Err(failure) => failure,
