@@ -174,7 +174,8 @@ there. Each call is lent the document by the document half on that thread (see
   callbacks a turn. An animation frame comes every 16 ms of that clock, not with the frames
   the tab paints. `requestIdleCallback` is a timer with a 50 ms deadline.
 - `readystatechange`, `DOMContentLoaded` and the window's `load` fire; `load` waits for the
-  page's images, and each `img` gets `load` or `error`.
+  page's images, and each `img` with a `src` gets `load` or `error` (one without a `src`
+  starts no request and gets neither).
 - The user's input reaches the page's listeners: `mousedown`, `mouseup`, `click`,
   `dblclick`, `keydown`, `keypress`, `keyup`, `focus`, `blur`, `focusin`, `focusout`,
   `input`, `change` and `submit`, and `hashchange` and `popstate`. A link is followed and a
@@ -186,10 +187,12 @@ there. Each call is lent the document by the document half on that thread (see
 - `fetch` and `XMLHttpRequest` go through the engine's loader with the document's cookies
   and referrer, to the document's own origin over http(s) only: there is no CORS, so
   anything else is a network error and is not sent. A response over 16 MiB is a network
-  error. Bodies are text; no `AbortController`, no synchronous `XMLHttpRequest`.
+  error. A `GET` for one of the document's `blob:` URLs is answered from the blob itself,
+  without the loader or its limit. Bodies are text; no `AbortController`, no synchronous `XMLHttpRequest`.
 - `localStorage` and `sessionStorage` are the zone's storage areas for the document's
-  origin (session storage per tab), the same the engine sees, 5 Mi UTF-16 code units of keys and values each. No `storage`
-  event.
+  origin (session storage per tab), the same the engine sees, 5 Mi UTF-16 code units of keys and values each. Each page
+  counts that against its own writes, so pages of one origin together can hold more; the
+  zone's file store also refuses a value over 5 MiB of UTF-8. No `storage` event.
 - `location`, links, submit buttons and `history` navigate the tab; a document has at most
   50 history entries, and a push past that drops the oldest.
 - A script that reaches the heap limit ends the page's scripts for good: no script, timer,
