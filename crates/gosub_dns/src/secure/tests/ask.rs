@@ -188,7 +188,7 @@ async fn deny_fails_the_rest_of_the_outage_without_asking_again() {
     let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], true);
     let (dns, fallback, asker) = asking(
-        &remote(port, &ca, true, LOOPBACK, Fallback::Off),
+        &refusing(remote(port, &ca, true, LOOPBACK, Fallback::Off)),
         true,
         PROBE_EVERY,
         false,
@@ -365,7 +365,11 @@ async fn an_error_answer_asks_nothing() {
 async fn ask_without_an_asker_fails_like_off() {
     let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], true);
-    let (dns, fallback) = secure(&remote(port, &ca, true, LOOPBACK, Fallback::Ask), true, PROBE_EVERY);
+    let (dns, fallback) = secure(
+        &refusing(remote(port, &ca, true, LOOPBACK, Fallback::Ask)),
+        true,
+        PROBE_EVERY,
+    );
     for _ in 0..2 {
         let failed = lookup(&dns, "a.test", Purpose::Page).await;
         assert!(matches!(failed, Err(ResolveError::Upstream(_))), "{failed:?}");
@@ -532,7 +536,7 @@ async fn a_reply_dropped_unanswered_is_a_no() {
     let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], false);
     let (dns, fallback, asker) = asking(
-        &remote(port, &ca, false, LOOPBACK, Fallback::Off),
+        &refusing(remote(port, &ca, false, LOOPBACK, Fallback::Off)),
         false,
         PROBE_EVERY,
         false,
@@ -592,7 +596,7 @@ async fn an_answer_given_at_once_is_the_lookups_answer() {
         let (_closed, port) = closed_port().unwrap();
         let (ca, _) = certificates(&["dns.test"], false);
         let (dns, fallback, asker) = asking(
-            &remote(port, &ca, false, LOOPBACK, Fallback::Off),
+            &refusing(remote(port, &ca, false, LOOPBACK, Fallback::Off)),
             false,
             PROBE_EVERY,
             false,
@@ -644,7 +648,7 @@ async fn deny_after_this_name_keeps_the_allowed_name() {
     let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], false);
     let (dns, _fallback, asker) = asking(
-        &remote(port, &ca, false, LOOPBACK, Fallback::Off),
+        &refusing(remote(port, &ca, false, LOOPBACK, Fallback::Off)),
         false,
         PROBE_EVERY,
         false,
@@ -676,7 +680,7 @@ async fn a_name_past_the_waiting_ones_fails_at_once() {
     let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], false);
     let (dns, _fallback, asker) = asking(
-        &remote(port, &ca, false, LOOPBACK, Fallback::Off),
+        &refusing(remote(port, &ca, false, LOOPBACK, Fallback::Off)),
         false,
         PROBE_EVERY,
         false,
