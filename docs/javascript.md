@@ -145,6 +145,16 @@ renderer process. Once the page has a host (its first script), a thread of its o
 navigation commits, so `ExecuteScript` sees what the page's scripts left. A failing page
 script is a `JavaScriptError` event.
 
+The page hears of it through an `error` event at the window, and of a promise rejected without
+a handler through `unhandledrejection`. A classic script that came from another origin, or by
+way of one, has muted errors (HTML 8.1.4.1): its `error` event says only `Script error.`,
+without a URL, line, column or error object. That follows the script that throws, so it holds
+in its timers and listeners too. A promise rejected while such a script runs fires nothing,
+whoever made the reason; one a promise job rejects by throwing does, as no script is running
+then. The console and the `JavaScriptError` event have the whole text. A `<script crossorigin>`
+is muted as well: no script is fetched with CORS yet. Module scripts are not muted, nor is what
+a script hands to `reportError`, which should be.
+
 A panic in a native function does not unwind into V8: it ends the script, as the time limit
 does, without running its `catch` or `finally`. The process and the page go on.
 

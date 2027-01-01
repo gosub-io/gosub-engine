@@ -285,7 +285,7 @@ fn check_loads(html: &str, scripts: &[&str], came: &[(&str, Option<&str>)], afte
             let Some(&(id, _)) = asked.borrow().iter().find(|(_, asked)| asked.as_deref() == Some(*url)) else {
                 panic!("{url} was not asked for");
             };
-            if s.try_catch(|s| gosub_js_dom::run_loaded_script::<V8>(s, id, url, *text))
+            if s.try_catch(|s| gosub_js_dom::run_loaded_script::<V8>(s, id, url, *text, false))
                 .is_err()
             {
                 panic!("{url} did not run");

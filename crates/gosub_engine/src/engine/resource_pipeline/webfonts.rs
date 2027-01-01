@@ -1229,6 +1229,7 @@ mod tests {
                 url: url.to_string(),
                 content_type: None,
                 bytes: gosub_shared::ROBOTO_FONT.to_vec(),
+                opaque: false,
             })
         };
         let mut registered = Vec::new();

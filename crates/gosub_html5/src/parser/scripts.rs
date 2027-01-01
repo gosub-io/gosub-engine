@@ -7,7 +7,8 @@ use crate::parser::Html5Parser;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
 use gosub_interface::script::{
-    DocumentReadiness, DomEvent, EventDetail, EventTarget, Lent, LentDocument, ModuleScript, ScriptOrigin,
+    DocumentReadiness, DomEvent, EventDetail, EventTarget, FetchedScript, Lent, LentDocument, ModuleScript,
+    ScriptOrigin,
 };
 use gosub_shared::node::NodeId;
 use gosub_shared::timing::Timer;
@@ -92,10 +93,10 @@ pub fn is_classic_script_type(type_attr: Option<&str>, language: Option<&str>) -
 ///
 /// Like [`StylesheetSource`]: the parser does not fetch, it asks and blocks.
 pub trait ScriptSource: Send + Sync + std::fmt::Debug {
-    /// Block until the script at `url` has been fetched, and answer with its text.
+    /// Block until the script at `url` has been fetched, and answer with it.
     ///
     /// `None` for a script that could not be had; it must not hang instead.
-    fn fetch_blocking(&self, url: &str) -> Option<String>;
+    fn fetch_blocking(&self, url: &str) -> Option<FetchedScript>;
 
     /// Block until the image at `url` has been fetched and read, and answer with its natural
     /// width and height, for the `load` and `error` events of the page's `img` elements. `None`
@@ -153,6 +154,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                     url: self.document_url(),
                     line: self.inline_source_line(&source),
                     element: Some(script),
+                    muted_errors: false,
                 };
                 self.execute_script(&source, &origin)
             }
@@ -191,7 +193,12 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     /// is the URL of an external one.
     fn run_module_script(&mut self, script: NodeId, source: Option<&str>, origin: &ScriptOrigin) {
         let script_source = self.script_source.clone();
-        let fetch = |url: &str| script_source.as_ref().and_then(|source| source.fetch_blocking(url));
+        let fetch = |url: &str| {
+            script_source
+                .as_ref()
+                .and_then(|source| source.fetch_blocking(url))
+                .map(|script| script.source)
+        };
         let graph = self
             .script_host
             .as_mut()
@@ -223,7 +230,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     /// Fetches and runs external script `script`, then fires `load` at it. One that cannot be
     /// loaded is skipped, with an `error` event (HTML 4.12.1.1, "execute the script element").
     fn run_external_script(&mut self, script: NodeId, url: &str) -> bool {
-        let Some(source) = self
+        let Some(fetched) = self
             .script_source
             .as_ref()
             .and_then(|source| source.fetch_blocking(url))
@@ -237,8 +244,9 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             url: url.to_owned(),
             line: 0,
             element: Some(script),
+            muted_errors: fetched.muted_errors,
         };
-        let ran = self.execute_script(&source, &origin);
+        let ran = self.execute_script(&fetched.source, &origin);
         // its promise jobs come first: the script's run ends with a checkpoint
         self.script_checkpoint();
         self.fire_at_script(script, "load");
@@ -333,6 +341,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                         url: url.clone(),
                         line: 0,
                         element: Some(script),
+                        muted_errors: false,
                     };
                     self.run_module_script(script, None, &origin);
                 }
@@ -341,6 +350,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                         url: self.document_url(),
                         line: *line,
                         element: Some(script),
+                        muted_errors: false,
                     };
                     self.run_module_script(script, Some(source), &origin);
                 }
@@ -815,11 +825,11 @@ mod script_tests {
     struct Files(Mutex<Vec<String>>);
 
     impl ScriptSource for Files {
-        fn fetch_blocking(&self, url: &str) -> Option<String> {
+        fn fetch_blocking(&self, url: &str) -> Option<FetchedScript> {
             self.0.lock().push(url.to_owned());
             let name = url.strip_prefix("https://example.test/")?.strip_suffix(".js")?;
 
-            (name != "missing").then(|| format!("{name}()"))
+            (name != "missing").then(|| format!("{name}()").into())
         }
     }
 
@@ -856,6 +866,68 @@ mod script_tests {
         let fetched = files.0.lock().clone();
 
         (ran, fetched)
+    }
+
+    /// A script with a `src` is run with its errors muted as its fetch says, an inline one
+    /// never.
+    #[test]
+    fn a_fetched_script_is_muted_as_its_fetch_says() {
+        /// Keeps the URL each script ran with, and whether its errors were muted.
+        struct Muted(Arc<Mutex<Vec<(String, bool)>>>);
+
+        impl ScriptHost for Muted {
+            fn execute_with(
+                &mut self,
+                _: &str,
+                origin: &ScriptOrigin,
+                _: Lent<'_>,
+            ) -> std::result::Result<ScriptValue, ScriptError> {
+                self.0.lock().push((origin.url.clone(), origin.muted_errors));
+                Ok(ScriptValue::Undefined)
+            }
+
+            fn microtask_checkpoint_with(&mut self, _: Lent<'_>) -> std::result::Result<(), ScriptError> {
+                Ok(())
+            }
+
+            fn terminator(&self) -> ScriptTerminator {
+                ScriptTerminator::noop()
+            }
+        }
+
+        #[derive(Debug)]
+        struct TwoSites;
+
+        impl ScriptSource for TwoSites {
+            fn fetch_blocking(&self, url: &str) -> Option<FetchedScript> {
+                Some(FetchedScript {
+                    source: String::new(),
+                    muted_errors: !url.starts_with("https://example.test/"),
+                })
+            }
+        }
+
+        let ran = Arc::default();
+        let options = Html5ParserOptions {
+            scripting_enabled: true,
+            stylesheets: None,
+            scripts: Some(Box::new(Muted(Arc::clone(&ran)))),
+            script_sources: Some(Arc::new(TwoSites)),
+        };
+        let html = "<script>inline()</script><script src=/own.js></script>\
+                    <script src=https://other.test/a.js></script><script defer src=https://other.test/b.js></script>";
+        let mut stream = ByteStream::from_str(html, Encoding::UTF8);
+        let url = Url::parse("https://example.test/").unwrap();
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(Some(url));
+        let _ = Html5Parser::<Config>::parse_document(&mut stream, &mut doc, Some(options));
+
+        let expected = [
+            ("https://example.test/", false),
+            ("https://example.test/own.js", false),
+            ("https://other.test/a.js", true),
+            ("https://other.test/b.js", true),
+        ];
+        assert_eq!(*ran.lock(), expected.map(|(url, muted)| (url.to_owned(), muted)));
     }
 
     fn ran(html: &str) -> Vec<String> {

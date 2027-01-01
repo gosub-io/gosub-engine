@@ -521,6 +521,7 @@ pub enum FromNet {
         final_url: String,
         headers: HeaderList,
         peer_addr: Option<std::net::SocketAddr>,
+        opaque: bool,
         len: u64,
         /// As `FetchOutcome::Ok::certificates`.
         #[serde(default)]
@@ -1108,6 +1109,9 @@ pub enum FetchOutcome {
         /// Where the response came from (`FetchResultMeta::peer_addr`): what the
         /// broker places the document by on the private-network policy.
         peer_addr: Option<std::net::SocketAddr>,
+        /// `ResponseTainting::Opaque` (`FetchResultMeta::tainting`), which only the process
+        /// that followed the redirects knows.
+        opaque: bool,
         /// The certificates an engine protocol's servers showed on first visits, for the
         /// broker to pin.
         #[serde(default)]
@@ -1124,6 +1128,7 @@ pub enum FetchOutcome {
         headers: HeaderList,
         peek: Vec<u8>,
         peer_addr: Option<std::net::SocketAddr>,
+        opaque: bool,
     },
     /// The request failed. A string rather than a typed error: the broker only
     /// reports it, and a rich error type would be one more thing whose

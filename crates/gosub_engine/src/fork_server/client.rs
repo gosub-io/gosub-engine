@@ -412,6 +412,7 @@ fn send_shared_resource<M: RenderStream>(link: &mut Endpoint, resource: LoadedRe
                     content_type: resource.content_type,
                     len: len as u64,
                     final_url: resource.final_url.map(String::from),
+                    opaque: resource.opaque,
                 },
             )?;
             link.tx.send_fd(std::os::fd::AsRawFd::as_raw_fd(&fd))
@@ -508,6 +509,7 @@ pub(crate) fn drive_render_exchange<M: RenderStream>(
                                 content_type: resource.content_type,
                                 body: resource.body.to_vec(),
                                 final_url: resource.final_url.map(String::from),
+                                opaque: resource.opaque,
                             },
                             Err(LoadError::Pending) => ResourceReply::Pending,
                             Err(e) => ResourceReply::Failed(e.to_string()),
@@ -2065,6 +2067,7 @@ mod tests {
                     status: 200,
                     content_type: Some("image/png".into()),
                     body: bytes::Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<u8>>()),
+                    opaque: final_url.is_some(),
                     final_url,
                 })
             }
@@ -2102,7 +2105,9 @@ mod tests {
         // Where each came from in the end crosses the link too, in band or not.
         let fetched_from = |path: &str| {
             let fetched = loader.fetch(url(path).as_str(), ResourceKind::Stylesheet);
-            fetched.expect("fetched").url
+            let fetched = fetched.expect("fetched");
+            assert_eq!(fetched.opaque, path.starts_with("/redirected"), "{path}");
+            fetched.url
         };
         assert_eq!(fetched_from("/redirected"), "https://cdn.test/redirected");
         assert_eq!(fetched_from("/redirected-shared"), "https://cdn.test/redirected-shared");
@@ -2458,6 +2463,7 @@ mod tests {
             content_type: None,
             body: bytes::Bytes::from(vec![0u8; len]),
             final_url: None,
+            opaque: false,
         })
     }
 

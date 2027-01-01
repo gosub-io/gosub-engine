@@ -67,6 +67,9 @@ pub enum Uncaught<'s, R: Runtime> {
     Rejection {
         promise: R::Promise<'s>,
         reason: R::Value<'s>,
+        /// The script running when it was rejected has muted errors: the page is not told. False
+        /// when none was running, as for a promise job that returned.
+        muted: bool,
     },
 }
 
@@ -108,6 +111,9 @@ pub struct Position {
     pub line: Option<u32>,
     /// 1-based.
     pub column: Option<u32>,
+    /// The script that threw has [`muted_errors`](crate::ScriptOrigin::muted_errors): the
+    /// host may print the exception, and tells the page only that there was one.
+    pub muted: bool,
 }
 
 /// The built-in error types a binding throws by name. More may come (`EvalError`,

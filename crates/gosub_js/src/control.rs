@@ -45,6 +45,8 @@ pub struct ScriptOrigin {
     /// says 11, so error positions are lines of the page.
     pub line: u32,
     pub kind: ScriptKind,
+    /// The page may not see what the script's errors say ([`Position::muted`](crate::Position::muted)).
+    pub muted_errors: bool,
 }
 
 /// What a source is.

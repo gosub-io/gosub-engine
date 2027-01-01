@@ -2369,6 +2369,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             url: self.script_origin(),
             line: 0,
             element: None,
+            muted_errors: false,
         };
         let limit = self.script_time_limit();
         let (finished, done) = oneshot::channel();

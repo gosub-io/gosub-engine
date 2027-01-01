@@ -145,6 +145,7 @@ pub(crate) enum Pending {
     Rejection {
         promise: v8::Global<v8::Promise>,
         reason: v8::Global<v8::Value>,
+        muted: bool,
     },
 }
 
@@ -381,9 +382,14 @@ unsafe extern "C" fn on_reject(message: v8::PromiseRejectMessage) {
                 return;
             }
             let reason = message.get_value().unwrap_or_else(|| v8::undefined(scope).into());
+            // of the script running now, whichever made the reason: a message about a value
+            // that is no error is placed where the code is
+            let nothing = v8::undefined(scope).into();
+            let muted = v8::Exception::create_message(scope, nothing).is_opaque();
             state.uncaught.borrow_mut().push(Pending::Rejection {
                 promise: v8::Global::new(scope, promise),
                 reason: v8::Global::new(scope, reason),
+                muted,
             });
         }
         v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {

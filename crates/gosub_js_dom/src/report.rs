@@ -173,6 +173,9 @@ fn new_rejection<'s, R: Runtime>(
 /// at the window. While one is being fired, another error is only printed (HTML's "in error
 /// reporting mode"), so a throwing `onerror` cannot loop. Without a document lent there are
 /// no listeners to run: the error is only printed.
+///
+/// An exception of a script with muted errors says nothing of itself ("report an exception",
+/// step 4).
 fn report<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     value: R::Value<'s>,
@@ -184,7 +187,12 @@ fn report<'s, R: Runtime>(
         return Ok(false);
     }
     dom.reporting.set(true);
-    let fired = fire_error::<R>(s, value, message, position);
+    let fired = if position.muted {
+        let null = s.null();
+        fire_error::<R>(s, null, "Script error.", &Position::default())
+    } else {
+        fire_error::<R>(s, value, message, position)
+    };
     dom.reporting.set(false);
     fired.map(|not_canceled| !not_canceled)
 }
@@ -257,7 +265,12 @@ pub fn report_uncaught<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<bool> {
                 message,
                 position,
             } => console::report_exception::<R>(s, value, &message, &position)?,
-            Uncaught::Rejection { promise, reason } => {
+            // the page is not told of one in a script with muted errors (HTML 8.1.6.4,
+            // HostPromiseRejectionTracker)
+            Uncaught::Rejection {
+                reason, muted: true, ..
+            } => print_rejection::<R>(s, reason)?,
+            Uncaught::Rejection { promise, reason, .. } => {
                 let init = Init {
                     cancelable: true,
                     ..Init::default()
@@ -277,15 +290,20 @@ pub fn report_uncaught<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<bool> {
                     Err(gosub_js::Caught::Exception { .. }) => true,
                 };
                 if not_canceled {
-                    let text = match s.try_catch(|s| s.to_string(reason)) {
-                        Ok(text) => text,
-                        Err(gosub_js::Caught::Terminated(ended)) => return Err(ended.into()),
-                        Err(gosub_js::Caught::Exception { .. }) => String::new(),
-                    };
-                    console::report::<R>(s, &format!("Uncaught (in promise) {text}"));
+                    print_rejection::<R>(s, reason)?;
                 }
             }
         }
     }
     Ok(any)
+}
+
+fn print_rejection<'s, R: Runtime>(s: &mut R::Scope<'s>, reason: R::Value<'s>) -> JsResult<()> {
+    let text = match s.try_catch(|s| s.to_string(reason)) {
+        Ok(text) => text,
+        Err(gosub_js::Caught::Terminated(ended)) => return Err(ended.into()),
+        Err(gosub_js::Caught::Exception { .. }) => String::new(),
+    };
+    console::report::<R>(s, &format!("Uncaught (in promise) {text}"));
+    Ok(())
 }

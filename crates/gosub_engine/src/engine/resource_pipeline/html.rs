@@ -11,7 +11,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
-use gosub_interface::script::PageResponse;
+use gosub_interface::script::{FetchedScript, PageResponse};
 use gosub_shared::timing_guard;
 use gosub_sonar::ReferrerPolicy;
 use http::Method;
@@ -409,6 +409,7 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
                                     url: meta.final_url.to_string(),
                                     content_type: meta.content_type.clone(),
                                     bytes: body.to_vec(),
+                                    opaque: meta.tainting == gosub_sonar::ResponseTainting::Opaque,
                                 })
                             }
                             // Anything else -- a non-200, an empty body, a stream we did not
@@ -658,7 +659,7 @@ impl gosub_html5::parser::StylesheetSource for ParseSheetGate {
 }
 
 impl gosub_html5::parser::ScriptSource for ParseSheetGate {
-    fn fetch_blocking(&self, url: &str) -> Option<String> {
+    fn fetch_blocking(&self, url: &str) -> Option<FetchedScript> {
         // on the parse's thread, which is no runtime worker, like the stylesheets above
         let waiting = self.scripts.lock().get_mut(url).and_then(|fetches| fetches.pop_front());
         let fetched = self.runtime.block_on(self.body(
@@ -667,7 +668,7 @@ impl gosub_html5::parser::ScriptSource for ParseSheetGate {
             crate::net::types::ResourceKind::Script { blocking: true },
         ))?;
 
-        Some(script_text(&fetched.bytes))
+        Some(fetched_script(&fetched))
     }
 
     fn image_size_blocking(&self, url: &str, referrer_policy: &str) -> Option<(u32, u32)> {
@@ -789,9 +790,18 @@ impl ParseSheetGate {
     }
 }
 
+/// A script as it came. One from another origin has its errors muted, a `crossorigin` one
+/// too: no script is fetched with CORS yet.
+pub(crate) fn fetched_script(fetched: &Fetched) -> FetchedScript {
+    FetchedScript {
+        source: script_text(&fetched.bytes),
+        muted_errors: fetched.opaque,
+    }
+}
+
 /// The bytes of a script as text: UTF-8, without a byte order mark. A `charset` on the
 /// element or the response is not looked at.
-pub(crate) fn script_text(bytes: &[u8]) -> String {
+fn script_text(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
 
     String::from_utf8_lossy(bytes).into_owned()
@@ -981,6 +991,7 @@ fn insert_fetched_sheet<C: RenderConfiguration>(
         url,
         content_type,
         bytes,
+        ..
     }) = body
     else {
         log::warn!("Could not load external stylesheet from {url}");
@@ -1080,6 +1091,7 @@ pub(crate) async fn fetch_subresource_at(
             url: meta.final_url.to_string(),
             content_type: meta.content_type.clone(),
             bytes: body.to_vec(),
+            opaque: meta.tainting == gosub_sonar::ResponseTainting::Opaque,
         }),
         _ => None,
     }
@@ -1209,6 +1221,7 @@ mod tests {
             url: "https://example.org/p.css".into(),
             content_type: Some("text/css".to_string()),
             bytes: b"p { color: red; }".to_vec(),
+            opaque: false,
         });
         assert!(insert_fetched_sheet::<DefaultRenderConfig>(
             &mut doc,
@@ -1231,6 +1244,7 @@ mod tests {
             url: "https://example.org/p.css".into(),
             content_type: Some("text/css".to_string()),
             bytes: b"p { color: red; }".to_vec(),
+            opaque: false,
         });
         assert!(insert_fetched_sheet::<DefaultRenderConfig>(
             &mut doc,
@@ -1548,6 +1562,94 @@ mod tests {
                 assert_eq!(urls, ["https://cdn.example.com/assets/style.css"], "{html}");
             }
         }
+    }
+
+    /// The errors of a script whose response is opaque are muted: for one the document scan
+    /// fetched, and for one a script asks for later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_script_from_another_origin_is_run_muted() {
+        use crate::engine::script::{DocumentScripts, ScriptThread};
+        use gosub_interface::script::{
+            Lent, ScriptError, ScriptFetch, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue,
+        };
+
+        type Seen = Arc<Mutex<Vec<(String, bool)>>>;
+
+        struct Recording(Seen);
+        impl ScriptHost for Recording {
+            fn execute_with(
+                &mut self,
+                _: &str,
+                origin: &ScriptOrigin,
+                _: Lent<'_>,
+            ) -> Result<ScriptValue, ScriptError> {
+                self.0.lock().push((origin.url.clone(), origin.muted_errors));
+                Ok(ScriptValue::Undefined)
+            }
+            fn microtask_checkpoint_with(&mut self, _: Lent<'_>) -> Result<(), ScriptError> {
+                Ok(())
+            }
+            fn fetch_scripts_with(&mut self, fetch: ScriptFetch) {
+                for url in ["https://example.com/late.js", "https://other.test/late.js"] {
+                    let script = fetch(url).expect("fetched");
+                    self.0.lock().push((url.to_owned(), script.muted_errors));
+                }
+            }
+            fn terminator(&self) -> ScriptTerminator {
+                ScriptTerminator::noop()
+            }
+        }
+
+        let (io_tx, mut rx) = mpsc::unbounded_channel::<IoCommand>();
+        tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                if let IoCommand::Fetch { req, reply_tx, .. } = cmd {
+                    let mut meta = test_meta(req.url.as_str());
+                    if req.url.host_str() != Some("example.com") {
+                        meta.tainting = gosub_sonar::ResponseTainting::Opaque;
+                    }
+                    let body = Bytes::from_static(b";");
+                    let _ = reply_tx.send(FetchResult::Buffered { meta, body });
+                }
+            }
+        });
+
+        let seen = Seen::default();
+        let host_seen = Arc::clone(&seen);
+        let scripts = DocumentScripts {
+            thread: Arc::new(ScriptThread::new(
+                Box::new(move || Ok(Box::new(Recording(host_seen)) as Box<dyn ScriptHost>)),
+                crate::engine::page_lender::<DefaultRenderConfig>(),
+                Arc::default(),
+            )),
+            scripts_run: true,
+            limit: std::time::Duration::from_secs(30),
+            on_error: Arc::new(|_| {}),
+        };
+        let mut pipeline = HtmlPipelineImpl::<DefaultRenderConfig>::new(
+            ZoneId::new(),
+            TabId::new(),
+            io_tx,
+            None,
+            10 * 1024 * 1024,
+            Arc::new(Mutex::new(Default::default())),
+            false,
+        )
+        .scripts(Some(Arc::new(scripts)));
+        let (req, handle) = test_request("https://example.com/page.html");
+        let meta = test_meta("https://example.com/page.html");
+        let html = b"<script src=/own.js></script><script src=https://other.test/a.js></script>";
+        HtmlPipeline::<DefaultRenderConfig>::parse_bytes(&mut pipeline, req, handle, meta, html)
+            .await
+            .expect("parses");
+
+        let expected = [
+            ("https://example.com/late.js", false),
+            ("https://other.test/late.js", true),
+            ("https://example.com/own.js", false),
+            ("https://other.test/a.js", true),
+        ];
+        assert_eq!(*seen.lock(), expected.map(|(url, muted)| (url.to_owned(), muted)));
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -803,7 +803,19 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         let source = self.string(source)?;
         let url = self.string(&origin.url)?;
         let line = i32::try_from(origin.line).unwrap_or(i32::MAX);
-        let origin = v8::ScriptOrigin::new(&self.0, url.into(), line, 0, false, 0, None, false, false, false, None);
+        let origin = v8::ScriptOrigin::new(
+            &self.0,
+            url.into(),
+            line,
+            0,
+            false,
+            0,
+            None,
+            origin.muted_errors,
+            false,
+            false,
+            None,
+        );
         let script = v8::Script::compile(&self.0, source, Some(&origin));
         let script = self.check(script)?;
         let result = script.run(&self.0);
@@ -1111,9 +1123,10 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
                     message,
                     position,
                 },
-                Pending::Rejection { promise, reason } => Uncaught::Rejection {
+                Pending::Rejection { promise, reason, muted } => Uncaught::Rejection {
                     promise: Local::new(&self.0, promise),
                     reason: Local::new(&self.0, reason),
+                    muted,
                 },
             })
             .collect()
@@ -1197,7 +1210,15 @@ pub(crate) fn message_text(scope: &v8::PinScope<'_, '_>, message: Local<'_, v8::
         .and(u32::try_from(message.get_start_column()).ok())
         .map(|column| column.saturating_add(1));
 
-    (text, Position { url, line, column })
+    (
+        text,
+        Position {
+            url,
+            line,
+            column,
+            muted: message.is_opaque(),
+        },
+    )
 }
 
 pub(crate) fn attributes(flags: PropertyFlags) -> v8::PropertyAttribute {
