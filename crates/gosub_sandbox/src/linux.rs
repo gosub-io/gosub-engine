@@ -607,17 +607,36 @@ pub fn preload_lazy_libraries() {
 }
 
 /// `getaddrinfo` `dlopen`s one NSS module for each service on the `hosts` line of
-/// `/etc/nsswitch.conf`, on first use. After the net lockdown it cannot: Landlock
+/// `nsswitch.conf`, on first use. After the net lockdown it cannot: Landlock
 /// refuses the file, and glibc goes on without that service. Loaded here, glibc
 /// finds them by name. By `dlopen` and not by a lookup, which would send a query
 /// to the nameserver. A module that is not installed is skipped, as glibc does.
 #[cfg(feature = "multi-process")]
 pub fn preload_resolver() {
-    let conf = std::fs::read("/etc/nsswitch.conf").unwrap_or_default();
+    preload_resolver_in(std::path::Path::new("/"));
+}
+
+/// [`preload_resolver`] with the `nsswitch.conf` of a system rooted at `root`.
+#[cfg(feature = "multi-process")]
+fn preload_resolver_in(root: &std::path::Path) {
+    let conf = std::fs::read(nsswitch_conf(root)).unwrap_or_default();
     for module in resolver_modules(&String::from_utf8_lossy(&conf)) {
         // SAFETY: NUL-terminated; the handle is never closed, so the module
         // stays mapped for the life of the process.
         let _ = unsafe { libc::dlopen(module.as_ptr(), libc::RTLD_NOW) };
+    }
+}
+
+/// The `nsswitch.conf` glibc reads, for a system rooted at `root`. openSUSE ships it in
+/// `/usr/etc`, and its glibc reads that one when the one in `/etc` cannot be opened.
+/// Other glibcs never read it.
+#[cfg(feature = "multi-process")]
+fn nsswitch_conf(root: &std::path::Path) -> std::path::PathBuf {
+    let etc = root.join("etc/nsswitch.conf");
+    if std::fs::File::open(&etc).is_ok() {
+        etc
+    } else {
+        root.join("usr/etc/nsswitch.conf")
     }
 }
 
@@ -1153,11 +1172,16 @@ fn install_access_refusal() -> Result<(), Box<dyn std::error::Error>> {
 /// expected to grow per distribution.
 #[cfg(feature = "multi-process")]
 pub fn net_filesystem_paths() -> Vec<std::path::PathBuf> {
+    net_filesystem_paths_in(std::path::Path::new("/"))
+}
+
+/// [`net_filesystem_paths`] for a system rooted at `root`.
+#[cfg(feature = "multi-process")]
+fn net_filesystem_paths_in(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     const CANDIDATES: &[&str] = &[
         // Resolver configuration.
         "/etc/resolv.conf",
         "/etc/hosts",
-        "/etc/nsswitch.conf",
         "/etc/gai.conf",
         "/etc/host.conf",
         "/etc/services",
@@ -1174,7 +1198,8 @@ pub fn net_filesystem_paths() -> Vec<std::path::PathBuf> {
 
     CANDIDATES
         .iter()
-        .map(std::path::PathBuf::from)
+        .map(|path| root.join(path.trim_start_matches('/')))
+        .chain([nsswitch_conf(root)])
         .filter(|p| p.exists())
         .collect()
 }
@@ -3020,7 +3045,7 @@ mod preload_tests {
     /// after the preload.
     #[test]
     fn resolver_modules_are_resident_after_the_preload() {
-        let conf = std::fs::read_to_string("/etc/nsswitch.conf").unwrap_or_default();
+        let conf = std::fs::read_to_string(super::nsswitch_conf(std::path::Path::new("/"))).unwrap_or_default();
         super::preload_resolver();
         for name in super::resolver_modules(&conf) {
             // SAFETY: NUL-terminated; RTLD_NOLOAD only looks up what is loaded.
@@ -3033,6 +3058,113 @@ mod preload_tests {
                     "{name:?} is loadable but the preload did not load it"
                 );
             }
+        }
+    }
+
+    /// A module named only in `/usr/etc/nsswitch.conf` is resident after the preload.
+    #[test]
+    fn the_preload_reads_nsswitch_conf_from_usr_etc() {
+        let root = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(root.path().join("usr/etc")).expect("usr/etc");
+        std::fs::write(root.path().join("usr/etc/nsswitch.conf"), "hosts: compat\n").expect("write");
+        let name = c"libnss_compat.so.2";
+        super::preload_resolver_in(root.path());
+        // SAFETY: NUL-terminated constant; RTLD_NOLOAD only looks up what is loaded.
+        let resident = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD) };
+        if resident.is_null() {
+            // SAFETY: as above, without NOLOAD.
+            let loadable = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW) };
+            assert!(
+                loadable.is_null(),
+                "libnss_compat.so.2 is loadable but the preload did not load it"
+            );
+            eprintln!("skipping: no libnss_compat.so.2 on this host");
+        }
+    }
+
+    /// The sandbox lets the `nsswitch.conf` be read that openSUSE's glibc opens, and
+    /// no other.
+    #[test]
+    fn nsswitch_conf_is_the_one_glibc_reads() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        use std::path::Path;
+
+        const ETC: &str = "etc/nsswitch.conf";
+        const USR_ETC: &str = "usr/etc/nsswitch.conf";
+        let check = |case: &str, setup: &dyn Fn(&Path, &Path), expected: Option<&str>| {
+            let root = tempfile::tempdir().expect("temp dir");
+            let (etc, usr_etc) = (root.path().join(ETC), root.path().join(USR_ETC));
+            std::fs::create_dir_all(root.path().join("etc")).expect("etc");
+            std::fs::create_dir_all(root.path().join("usr/etc")).expect("usr/etc");
+            setup(&etc, &usr_etc);
+
+            let expected: Vec<_> = expected.iter().map(|path| root.path().join(path)).collect();
+            assert_eq!(super::net_filesystem_paths_in(root.path()), expected, "{case}");
+            if let [path] = &expected[..] {
+                assert_eq!(&super::nsswitch_conf(root.path()), path, "{case}");
+            }
+        };
+        let write = |path: &Path| std::fs::write(path, "hosts: files\n").expect("write");
+        let unreadable = |path: &Path| {
+            write(path);
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        };
+
+        check("neither", &|_, _| {}, None);
+        check("only /etc", &|etc, _| write(etc), Some(ETC));
+        check("only /usr/etc", &|_, usr_etc| write(usr_etc), Some(USR_ETC));
+        let both = |etc: &Path, usr_etc: &Path| {
+            write(etc);
+            write(usr_etc);
+        };
+        check("both", &both, Some(ETC));
+        let link_to_file = |etc: &Path, usr_etc: &Path| {
+            write(&etc.with_file_name("real"));
+            symlink("real", etc).expect("symlink");
+            write(usr_etc);
+        };
+        check("/etc links to a file", &link_to_file, Some(ETC));
+        let link_into_usr_etc = |etc: &Path, usr_etc: &Path| {
+            symlink(usr_etc, etc).expect("symlink");
+            write(usr_etc);
+        };
+        check("/etc links into /usr/etc", &link_into_usr_etc, Some(ETC));
+        let dangling = |etc: &Path, usr_etc: &Path| {
+            symlink("missing", etc).expect("symlink");
+            write(usr_etc);
+        };
+        check("/etc dangles", &dangling, Some(USR_ETC));
+        let link_loop = |etc: &Path, usr_etc: &Path| {
+            symlink("nsswitch.conf", etc).expect("symlink");
+            write(usr_etc);
+        };
+        check("/etc links to itself", &link_loop, Some(USR_ETC));
+        // These open, so glibc looks no further.
+        let empty = |etc: &Path, usr_etc: &Path| {
+            std::fs::write(etc, "").expect("write");
+            write(usr_etc);
+        };
+        check("/etc empty", &empty, Some(ETC));
+        let directory = |etc: &Path, usr_etc: &Path| {
+            std::fs::create_dir(etc).expect("dir");
+            write(usr_etc);
+        };
+        check("/etc a directory", &directory, Some(ETC));
+
+        // Root opens it whatever its mode.
+        // SAFETY: no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            let etc_unreadable = |etc: &Path, usr_etc: &Path| {
+                unreadable(etc);
+                write(usr_etc);
+            };
+            check("/etc unreadable", &etc_unreadable, Some(USR_ETC));
+            check("only /etc, unreadable", &|etc, _| unreadable(etc), None);
+            check(
+                "only /usr/etc, unreadable",
+                &|_, usr_etc| unreadable(usr_etc),
+                Some(USR_ETC),
+            );
         }
     }
 
