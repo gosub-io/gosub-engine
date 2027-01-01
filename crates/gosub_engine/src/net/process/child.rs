@@ -1172,6 +1172,222 @@ mod overrides_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // test-only
+mod asker_tests {
+    use super::{configured, DnsChains, LinkAsker};
+    use crate::net::process::protocol::FromNet;
+    use crate::zone::DnsCache;
+    use gosub_config::settings::Setting;
+    use gosub_dns::{FallbackAnswer, Name, Purpose, ResolveError, Resolver, Resolving};
+    use parking_lot::Mutex;
+    use std::sync::mpsc::Receiver;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// What the broker is sent: a question with its id and host, or the id of one taken back.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Sent {
+        Asked(u64, String),
+        Withdrawn(u64),
+        /// What [`Process::sent_so_far`] ends on.
+        End,
+    }
+
+    /// A system resolver that answers once the test says so.
+    struct Held(tokio::sync::watch::Receiver<bool>);
+
+    impl Resolver for Held {
+        fn resolve(&self, _name: &Name, _purpose: Purpose) -> Resolving {
+            let mut go = self.0.clone();
+            Box::pin(async move {
+                let _ = go.wait_for(|go| *go).await;
+                Err(ResolveError::NotFound)
+            })
+        }
+
+        fn blocks(&self, _name: &Name) -> bool {
+            false
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// The network process's resolver and asker, without the process, and the broker's end.
+    struct Process {
+        asker: Arc<LinkAsker>,
+        dns: Arc<DnsChains>,
+        sent: Receiver<Sent>,
+        /// Lets the system resolver of `chains` answer.
+        go: tokio::sync::watch::Sender<bool>,
+        port: u16,
+        _closed: gosub_dns::test_server::ClosedPort,
+    }
+
+    impl Process {
+        fn new() -> Process {
+            let (ours, theirs) = gosub_ipc::channel::Channel::pair().unwrap();
+            let (link_tx, link_rx) = gosub_ipc::Endpoint::from_channel(ours).unwrap().split();
+            let (broker_tx, mut broker_rx) = gosub_ipc::Endpoint::from_channel(theirs).unwrap().split();
+            let (sent_tx, sent) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                // Kept: the link is whole while the test runs.
+                let _ends = (link_rx, broker_tx);
+                while let Ok(msg) = broker_rx.recv::<FromNet>() {
+                    let _ = sent_tx.send(match msg {
+                        FromNet::AskDnsFallback { id, question } => Sent::Asked(id, question.host),
+                        FromNet::DnsFallbackWithdrawn { id } => Sent::Withdrawn(id),
+                        FromNet::Pong => Sent::End,
+                        other => panic!("{other:?}"),
+                    });
+                }
+            });
+            let (_closed, port) = gosub_dns::test_server::closed_port().unwrap();
+            let asker = Arc::new(LinkAsker::new(Arc::new(Mutex::new(link_tx))));
+            let settings = crate::net::FetcherSettings::default();
+            let (_, dns) = configured(&settings, Some(asker.clone()), Arc::new(|_, _, _| {}));
+            let process = Process {
+                asker,
+                dns: Arc::new(dns),
+                sent,
+                go: tokio::sync::watch::channel(false).0,
+                port,
+                _closed,
+            };
+            process.change("doh", 2);
+            process
+        }
+
+        /// The chains for `mode` at a DoH server that refuses the connection.
+        fn chains(&self, mode: &str, timeout: usize) -> gosub_dns::Chains {
+            let cfg = crate::engine::settings_store::default_config();
+            let storage = gosub_config::storage::MemoryStorageAdapter::new();
+            let url = format!("https://dns.test:{}/q", self.port);
+            for (key, value) in [
+                ("dns.mode", Setting::String(mode.into())),
+                ("dns.remote.doh.url", Setting::String(url)),
+                ("dns.remote.bootstrap", Setting::Map(vec!["127.0.0.1".into()])),
+                ("dns.remote.fallback", Setting::String("ask".into())),
+                ("dns.remote.timeout", Setting::UInt(timeout)),
+            ] {
+                gosub_config::StorageAdapter::set(&storage, key, value).unwrap();
+            }
+            cfg.set_storage(Box::new(storage));
+            let mut config = crate::net::FetcherSettings::from_config(&cfg).dns;
+            config.prompt = true;
+            let system = Arc::new(Held(self.go.subscribe()));
+            gosub_dns::build_asking_with(&config, Some(self.asker.clone()), None, system)
+        }
+
+        /// What the process does with changed `dns.*` settings.
+        fn change(&self, mode: &str, timeout: usize) {
+            self.dns.replace(self.chains(mode, timeout));
+        }
+
+        /// Looks `host` up, which fails waiting for the answer.
+        async fn waits(&self, host: &str) {
+            let result = gosub_dns::lookup(&*self.dns.get(DnsCache::Shared), host, Purpose::Page).await;
+            assert!(
+                matches!(result, Err(ResolveError::FallbackPending { .. })),
+                "{host}: {result:?}"
+            );
+        }
+
+        fn sent(&self) -> Sent {
+            self.sent.recv_timeout(Duration::from_secs(5)).unwrap()
+        }
+
+        /// The id of the question sent now, about `host`.
+        fn asked(&self, host: &str) -> u64 {
+            match self.sent() {
+                Sent::Asked(id, about) if about == host => id,
+                other => panic!("want a question about {host}, got {other:?}"),
+            }
+        }
+
+        /// All that was sent and not read yet.
+        fn sent_so_far(&self) -> Vec<Sent> {
+            self.asker.link_tx.lock().send(&FromNet::Pong).unwrap();
+            std::iter::from_fn(|| Some(self.sent()).filter(|sent| *sent != Sent::End)).collect()
+        }
+    }
+
+    /// Changed settings take the question of the resolver before them back at once when no lookup
+    /// runs on it, whatever the mode they change to, and for each change.
+    #[tokio::test]
+    async fn a_settings_change_takes_the_open_question_back() {
+        let process = Process::new();
+        for (mode, timeout) in [("doh", 3), ("doh", 4), ("system", 4)] {
+            process.waits("a.test").await;
+            let id = process.asked("a.test");
+            process.change(mode, timeout);
+            assert_eq!(process.sent(), Sent::Withdrawn(id), "{mode}, {timeout}");
+            assert!(process.asker.waiting.lock().is_empty());
+        }
+        // Nothing out.
+        process.change("doh", 2);
+        process.change("doh", 3);
+        assert_eq!(process.sent_so_far(), []);
+    }
+
+    /// A lookup that still runs on the replaced resolver keeps its question out, also when the
+    /// new resolver has asked its own by then, which stays.
+    #[tokio::test]
+    async fn a_running_lookup_keeps_the_question_of_its_resolver() {
+        let process = Process::new();
+        process.waits("a.test").await;
+        let first = process.asked("a.test");
+        process.asker.answered(first, FallbackAnswer::ThisName);
+        // Allowed, so this one waits for the system resolver.
+        let chain = process.dns.get(DnsCache::Shared);
+        let running = tokio::spawn(async move { gosub_dns::lookup(&*chain, "a.test", Purpose::Page).await });
+        process.waits("b.test").await;
+        let old = process.asked("b.test");
+
+        process.change("doh", 3);
+        process.change("doh", 4);
+        process.waits("c.test").await;
+        let new = process.asked("c.test");
+        assert_eq!(process.sent_so_far(), []);
+
+        process.go.send(true).unwrap();
+        assert!(running.await.unwrap().is_err());
+        assert_eq!(process.sent(), Sent::Withdrawn(old));
+        let out: Vec<u64> = process.asker.waiting.lock().keys().copied().collect();
+        assert_eq!(out, [new]);
+        assert_eq!(process.sent_so_far(), []);
+    }
+
+    /// An answer that comes in with the change: the next name's question goes out or it does
+    /// not, but none is left behind, and none is taken back before it was put.
+    #[tokio::test]
+    async fn an_answer_during_the_change_leaves_no_question_behind() {
+        let process = Process::new();
+        for _ in 0..50 {
+            process.waits("a.test").await;
+            process.waits("b.test").await;
+            let first = process.asked("a.test");
+            let new = process.chains("doh", 2);
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    process.asker.answered(first, FallbackAnswer::ThisName);
+                });
+                start.wait();
+                process.dns.replace(new);
+            });
+            assert!(process.asker.waiting.lock().is_empty());
+            match process.sent_so_far().as_slice() {
+                [] => {}
+                [Sent::Withdrawn(id)] => assert_eq!(*id, first),
+                [Sent::Asked(id, host), Sent::Withdrawn(gone)] => assert_eq!((id, host.as_str()), (gone, "b.test")),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod reply_tests {
     use super::{failure, reply_headers};
     use crate::net::process::protocol::FetchOutcome;

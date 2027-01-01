@@ -7,9 +7,9 @@ use std::sync::Arc;
 pub trait AskFallback: Send + Sync {
     fn ask(&self, question: FallbackQuestion, reply: FallbackReply);
 
-    /// The server answered again while a question was out: its reply is no longer wanted, see
-    /// [`FallbackReply::wanted`]. Called after the reply stopped being wanted, under no lock of
-    /// the resolver.
+    /// The server answered again while a question was out, or the resolver was replaced and its
+    /// last lookup ended: its reply is no longer wanted, see [`FallbackReply::wanted`]. Called
+    /// after the reply stopped being wanted, under no lock of the resolver.
     fn withdrawn(&self) {}
 }
 

@@ -566,7 +566,7 @@ pub enum FromNet {
         question: gosub_dns::FallbackQuestion,
     },
     /// The question with this id is no longer waited for: the server answered again, or its
-    /// resolver was replaced. Sent before the next question.
+    /// resolver was replaced and the last lookup on it ended.
     DnsFallbackWithdrawn {
         id: u64,
     },

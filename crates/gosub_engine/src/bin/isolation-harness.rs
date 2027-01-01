@@ -2077,7 +2077,18 @@ fn engine_dns_ask() -> i32 {
                 .settings()
                 .set("dns.remote.timeout", Setting::UInt(3))
                 .map_err(|e| format!("could not set dns.remote.timeout: {e}"))?;
-            // The change reaches the network process through the I/O thread.
+            // The change reaches the network process through the I/O thread. No lookup runs on
+            // the resolver it replaces, which takes the question back.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while let Some(question) = engine.dns_fallback_question() {
+                if std::time::Instant::now() > deadline {
+                    return Err(format!(
+                        "the question about {} is still out after the settings change",
+                        question.host
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
             let mut second = (false, false);
             for _ in 0..20 {
                 tab.navigate("http://b.invalid/")

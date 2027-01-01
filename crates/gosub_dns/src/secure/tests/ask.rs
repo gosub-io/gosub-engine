@@ -467,6 +467,39 @@ async fn a_dropped_resolver_no_longer_wants_its_answer() {
     assert!(fallback.asked().is_empty());
 }
 
+/// A resolver that goes with its question out says so once. One with nothing out, as the
+/// server answered or the user did, says nothing more.
+#[tokio::test]
+async fn a_dropped_resolver_takes_its_open_question_back() {
+    let withdrawn = |asker: &Asker| asker.withdrawn.load(std::sync::atomic::Ordering::Relaxed);
+    let (_closed, port) = closed_port().unwrap();
+    let (ca, _) = certificates(&["dns.test"], true);
+    let remote_closed = remote(port, &ca, true, LOOPBACK, Fallback::Off);
+    for (answers, want) in [(0, 1), (1, 1), (2, 0)] {
+        let (dns, _fallback, asker) = asking(&remote_closed, true, PROBE_EVERY, false);
+        for host in ["a.test", "b.test"] {
+            let waits = lookup(&dns, host, Purpose::Page).await;
+            assert_eq!(waits, Err(pending(FallbackReason::Unreachable)), "{host}");
+        }
+        for _ in 0..answers {
+            asker.answer(FallbackAnswer::ThisName);
+        }
+        assert_eq!(withdrawn(&asker), 0, "{answers} answered");
+        drop(dns);
+        assert_eq!(withdrawn(&asker), want, "{answers} answered");
+    }
+
+    let server = serve(false, &["dns.test"], Behaviour::Silent).await;
+    let probe_every = Duration::from_millis(600);
+    let remote_back = remote(server.port, &server.ca, false, LOOPBACK, Fallback::Off);
+    let (dns, _fallback, asker) = asking(&remote_back, false, probe_every, false);
+    let _ = lookup(&dns, "a.test", Purpose::Page).await;
+    recover(&server, &dns, probe_every).await;
+    assert_eq!(withdrawn(&asker), 1);
+    drop(dns);
+    assert_eq!(withdrawn(&asker), 1, "taken back twice");
+}
+
 /// The answer is taken before `answer` returns: a lookup made right after it goes to the
 /// system's resolver, without waiting for a task to run. The engine loads the tabs that
 /// waited again right after.
