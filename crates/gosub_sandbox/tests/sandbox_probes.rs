@@ -288,6 +288,7 @@ mod probe_inventory {
         "tgkill-other-process",
         "net-socket-af-unix",
         "net-socket-inet",
+        "net-access",
         "net-namespaces",
         "net-clone-newuser",
         "net-thread",
@@ -518,6 +519,15 @@ mod sandbox_enforcement {
         assert!(st.success(), "expected AF_UNIX refused with an errno, got {st:?}");
         let st = probe("net-socket-inet");
         assert!(st.success(), "expected AF_INET/AF_INET6 to work, got {st:?}");
+    }
+
+    /// `access`, `faccessat` and `faccessat2` fail with `EACCES` in the net role,
+    /// also for a path that exists (an errno, not a kill, because
+    /// `nss-myhostname` calls `access`).
+    #[test]
+    fn net_role_access_is_refused_with_an_errno() {
+        let st = probe("net-access");
+        assert!(st.success(), "expected access refused with EACCES, got {st:?}");
     }
 
     /// The net role's `ioctl` reaches the socket requests it makes and nothing
