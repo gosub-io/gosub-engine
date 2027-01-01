@@ -61,6 +61,10 @@ const PINCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 /// realm keeps the same count (`gosub_js_api::history::MAX_ENTRIES`).
 const MAX_DOCUMENT_ENTRIES: usize = 50;
 
+/// The state key a realm is given for an entry another document made: it keeps no state for
+/// it (`gosub_js_api::history::NOT_THIS_DOCUMENTS`).
+const NOT_THIS_DOCUMENTS: u64 = u64::MAX;
+
 /// The bit of the state keys the tab makes for entries of a document's own that its scripts
 /// did not make (a fragment the user followed); the realm's keys count up from 0.
 const TAB_STATE_KEYS: u64 = 1 << 63;
@@ -2564,12 +2568,15 @@ impl<C: RenderConfiguration> TabWorker<C> {
             script::test_gate::pass(&gate);
         });
 
-        let storage = script::page_storage(
+        #[cfg(feature = "js")]
+        let storage = Some(script::page_storage(
             Arc::clone(&self.services.storage),
             self.services.partition_policy,
             self.zone_id,
             self.tab_id,
-        );
+        ));
+        #[cfg(not(feature = "js"))]
+        let storage = None;
 
         // what the page's scripts ask of the tab comes back with the thread they ran on, so the
         // asks of a page that is gone are told apart
@@ -2583,7 +2590,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         });
 
         let thread = Arc::new(script::ScriptThread::new(
-            Box::new(move || script::page_host::<C>(limits, &navigator, console, Some(storage), Some(navigate))),
+            Box::new(move || script::page_host::<C>(limits, &navigator, console, storage, Some(navigate))),
             crate::engine::page_lender::<C>(),
             origin,
         ));
@@ -3083,7 +3090,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 // the entry names another state here
                 HistoryIntent::Traverse(entry) => match self.history.entry(entry) {
                     Some(e) if e.document == Some(self.script_page) => e.state,
-                    _ => Some(gosub_js_api::history::NOT_THIS_DOCUMENTS),
+                    _ => Some(NOT_THIS_DOCUMENTS),
                 },
                 // the new entry's, which the realm counts; the replaced one keeps its own, so
                 // the realm stays where it is
@@ -5058,6 +5065,15 @@ mod tests {
         );
         let plain = form_request_body(FormBody::UrlEncoded("a=1".into()));
         assert_eq!(plain.content_type.as_deref(), Some("application/x-www-form-urlencoded"));
+    }
+
+    /// The engine and the realm count a document's history alike and agree on the key of an
+    /// entry another document made; with `js` the realm's constants are there to compare.
+    #[cfg(feature = "js")]
+    #[test]
+    fn the_history_constants_are_the_realms() {
+        assert_eq!(super::MAX_DOCUMENT_ENTRIES, gosub_js_api::history::MAX_ENTRIES);
+        assert_eq!(super::NOT_THIS_DOCUMENTS, gosub_js_api::history::NOT_THIS_DOCUMENTS);
     }
 
     /// The failure of a cancelled navigation can be on its way when the cancel comes in.

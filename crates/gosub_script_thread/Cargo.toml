@@ -1,0 +1,23 @@
+[package]
+name = "gosub_script_thread"
+version = "0.1.0"
+edition = "2021"
+authors = ["Gosub Community <info@gosub.io>"]
+license = "MIT"
+description = "The thread a page's document lives on, and its scripts if it has any: no script engine of its own"
+
+[features]
+# `ScriptThread::execute`, for the tests of other crates (gosub_js_host runs it on V8).
+testing = []
+
+[dependencies]
+gosub_interface = { version = "0.1.2", registry = "gosub", path = "../gosub_interface" }
+log = { workspace = true }
+parking_lot = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

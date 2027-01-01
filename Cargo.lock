@@ -3456,6 +3456,7 @@ dependencies = [
  "gosub_renderer_cairo",
  "gosub_renderer_skia",
  "gosub_sandbox",
+ "gosub_script_thread",
  "gosub_shared",
  "http",
  "image",
@@ -3610,6 +3611,7 @@ dependencies = [
  "gosub_js_api",
  "gosub_js_dom",
  "gosub_js_v8",
+ "gosub_script_thread",
  "gosub_shared",
  "log",
  "parking_lot",
@@ -3757,6 +3759,16 @@ dependencies = [
  "serde",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "gosub_script_thread"
+version = "0.1.0"
+dependencies = [
+ "gosub_interface",
+ "log",
+ "parking_lot",
+ "tokio",
 ]
 
 [[package]]

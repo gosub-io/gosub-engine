@@ -292,6 +292,13 @@ jobs:
         run: |
           missing=$(grep -rlE 'GosubEngine(::<|<|::new)' examples bin --include='*.rs' | xargs grep -L 'child_process::dispatch' || true)
           if [ -n "$missing" ]; then echo "missing child_process::dispatch():"; echo "$missing"; exit 1; fi
+      - name: The engine without js links no JavaScript
+        # With the `js` feature off (the default) no JavaScript crate is in the engine's tree.
+        # A document still gets its thread, from gosub_script_thread.
+        run: |
+          tree=$(cargo tree --locked -p gosub_engine -e normal --prefix none)
+          js=$(echo "$tree" | grep -E '^gosub_js' | sort -u || true)
+          if [ -n "$js" ]; then echo "linked without js:"; echo "$js"; exit 1; fi
       - name: Clippy with all features
         run: cargo clippy --locked --all --all-targets --all-features -- -D warnings
       # v8's build script puts librusty_v8.a in a gn_out dir under target/debug, which

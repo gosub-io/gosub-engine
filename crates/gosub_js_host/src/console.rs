@@ -2,14 +2,10 @@
 //! namespace, on the global object.
 
 use std::fmt;
-use std::sync::Arc;
 
-use gosub_interface::script::ConsoleLevel;
+use gosub_interface::script::{ConsoleLevel, ConsoleSink};
 use gosub_js::{JsResult, PropertyFlags, Runtime, Scope};
 use gosub_js_api::console::{ConsoleObject, LogLevel, Printer};
-
-/// Where a page's console output goes. Called on the script thread.
-pub type ConsoleSink = Arc<dyn Fn(ConsoleLevel, String) + Send + Sync>;
 
 /// Puts `console` on the global object. Its output goes to `sink`.
 pub(crate) fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, sink: ConsoleSink) -> JsResult<()> {
