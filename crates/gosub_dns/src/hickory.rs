@@ -2,6 +2,7 @@
 //! `dot` share with it.
 
 use crate::config::Remote;
+use crate::hosts::Hosts;
 use crate::proxy::{Route, Runtime};
 use crate::{Answer, Name, Purpose, ResolveError, Resolver, Resolving, Source};
 use futures_util::future::BoxFuture;
@@ -13,7 +14,7 @@ use hickory_resolver::net::{DnsError, NetError, NoRecords};
 use hickory_resolver::proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Edns, Query, ResponseCode};
 use hickory_resolver::proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use hickory_resolver::proto::rr::{RData, RecordType};
-use hickory_resolver::{ConnectionProvider, Hosts, NameServerPool, PoolContext, TlsConfig};
+use hickory_resolver::{ConnectionProvider, NameServerPool, PoolContext, TlsConfig};
 use parking_lot::Mutex;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
@@ -207,16 +208,7 @@ pub(crate) fn client(
 
 /// The hosts file the broker read, when it is used.
 pub(crate) fn hosts(remote: &Remote) -> Option<Arc<Hosts>> {
-    remote.hosts.as_ref().map(|contents| {
-        let mut hosts = Hosts::default();
-        // hickory stops at the first line that is not UTF-8, so the contents go in lossy.
-        // Lines that do not parse are skipped, as the system's own resolver does.
-        let contents = String::from_utf8_lossy(contents);
-        if let Err(e) = hosts.read_hosts_conf(contents.as_bytes()) {
-            log::warn!("the hosts file was not read to the end: {e}");
-        }
-        Arc::new(hosts)
-    })
+    remote.hosts.as_ref().map(|contents| Arc::new(Hosts::parse(contents)))
 }
 
 impl Resolver for Hickory {
@@ -239,7 +231,7 @@ impl Resolver for Hickory {
         let finished = Arc::clone(&self.finished);
         spawned(async move {
             let answer = match query_name(&name) {
-                Ok(query_name) => match from_hosts(hosts.as_deref(), &query_name) {
+                Ok(query_name) => match from_hosts(hosts.as_deref(), &name) {
                     Some(answer) => Ok(answer),
                     None => {
                         let reachable = match &route {
@@ -348,17 +340,10 @@ pub(crate) fn query_name(name: &str) -> Result<hickory_resolver::proto::rr::Name
 }
 
 /// The hosts file's addresses for `name`, if it has any.
-pub(crate) fn from_hosts(hosts: Option<&Hosts>, name: &hickory_resolver::proto::rr::Name) -> Option<Answer> {
-    let addrs: Vec<SocketAddr> = [RecordType::AAAA, RecordType::A]
+pub(crate) fn from_hosts(hosts: Option<&Hosts>, name: &str) -> Option<Answer> {
+    let addrs: Vec<SocketAddr> = hosts?
+        .addresses(name)
         .into_iter()
-        .filter_map(|kind| hosts?.lookup_static_host(&Query::query(name.clone(), kind)))
-        .flat_map(|lookup| {
-            lookup
-                .answers()
-                .iter()
-                .filter_map(|record| ip(&record.data))
-                .collect::<Vec<_>>()
-        })
         .map(|ip| SocketAddr::new(ip, 0))
         .collect();
     (!addrs.is_empty()).then_some(Answer {
@@ -1113,6 +1098,112 @@ mod tests {
             assert_eq!(ips(&answer), [ip.parse::<IpAddr>().unwrap()], "{name}");
         }
         assert!(server.asked(RecordType::A).is_empty());
+    }
+
+    /// A `Hickory` that asks `server`, with `hosts` as its hosts file.
+    fn with_hosts(server: &Server, hosts: &[u8]) -> Hickory {
+        let remote = Remote {
+            hosts: Some(hosts.to_vec()),
+            ..remote(server)
+        };
+        Hickory::new(&remote, None).unwrap()
+    }
+
+    /// As hosts(5) has it: an address, its names, comments. A line that does not parse is
+    /// skipped, and the rest of the file counts.
+    #[tokio::test]
+    async fn the_hosts_file_gives_each_name_its_addresses() {
+        let server = server(zone(&[])).await;
+        let hosts = "\u{feff}192.0.2.1 first.test\r\n\
+            \t192.0.2.2\tTabs.Test  alias.test. # comment.test\r\n\
+            #192.0.2.3 off.test\n\
+            \n\
+            192.0.2.4\n\
+            192.0.2.5 two.test\n\
+            2001:db8::5 two.test v6.test\n\
+            192.0.2.6 two.test\n\
+            192.0.2.5 TWO.test\n\
+            2001:db8::4 two.test\n\
+            fe80::1%lo0 scoped.test\n\
+            localhost bad.test\n\
+            192.0.2.7 a..test b.test.. good.test\n\
+            192.0.2.8 b\u{fc}cher.test _x.B\u{dc}cher.test\n\
+            192.0.2.10 1a.\u{5d0}.test a\u{3002}c.test\n\
+            192.0.2.9 last.test";
+        let dns = with_hosts(&server, hosts.as_bytes());
+        for (name, addrs) in [
+            ("first.test", &["192.0.2.1"][..]),
+            ("FIRST.test.", &["192.0.2.1"]),
+            ("tabs.test", &["192.0.2.2"]),
+            ("alias.test", &["192.0.2.2"]),
+            // IPv6 first, each family in the order of the file.
+            (
+                "two.test",
+                &["2001:db8::5", "2001:db8::4", "192.0.2.5", "192.0.2.6", "192.0.2.5"],
+            ),
+            ("v6.test", &["2001:db8::5"]),
+            ("good.test", &["192.0.2.7"]),
+            ("xn--bcher-kva.test", &["192.0.2.8"]),
+            ("_x.xn--bcher-kva.test", &["192.0.2.8"]),
+            // A right-to-left label next to one that starts with a digit.
+            ("1a.xn--4db.test", &["192.0.2.10"]),
+            ("last.test", &["192.0.2.9"]),
+        ] {
+            let answer = lookup(&dns, name, Purpose::Page).await.unwrap();
+            let addrs: Vec<IpAddr> = addrs.iter().map(|ip| ip.parse().unwrap()).collect();
+            assert_eq!((answer.source, ips(&answer)), (Source::Hosts, addrs), "{name}");
+            assert_eq!(answer.valid_until, None, "{name}");
+        }
+        assert!(server.asked(RecordType::A).is_empty());
+        for name in [
+            "comment.test",
+            "off.test",
+            "scoped.test",
+            "bad.test",
+            "b.test",
+            "a.c.test",
+            "test",
+        ] {
+            let answer = lookup(&dns, name, Purpose::Page).await;
+            assert_eq!(answer, Err(ResolveError::NotFound), "{name}");
+        }
+        // In the file, but no name DNS can carry.
+        let answer = lookup(&dns, "a..test", Purpose::Page).await;
+        assert_eq!(answer, Err(ResolveError::InvalidName));
+    }
+
+    /// A name on many lines: each address is added, and those before it are not copied.
+    #[tokio::test]
+    async fn a_hosts_name_repeated_many_times_loads_in_linear_time() {
+        let server = server(zone(&[])).await;
+        let hosts = b"192.0.2.9 i.test\n".repeat(10_000);
+        let started = Instant::now();
+        let dns = with_hosts(&server, &hosts);
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        let answer = lookup(&dns, "i.test", Purpose::Page).await.unwrap();
+        assert_eq!(answer.addrs.len(), 10_000);
+    }
+
+    /// An ASCII label is kept as written, as in a query, also next to one that is not ASCII.
+    #[tokio::test]
+    async fn a_hosts_name_is_taken_as_written() {
+        let server = server(zone(&[])).await;
+        let names = [
+            "-a.test",
+            "a!b.test",
+            "a+b.test",
+            "~user.test",
+            "a\\.b.test",
+            "_dmarc.test",
+        ];
+        let dns = with_hosts(
+            &server,
+            format!("192.0.2.1 {} -a.b\u{fc}cher.test\n", names.join(" ")).as_bytes(),
+        );
+        for name in names.into_iter().chain(["-a.xn--bcher-kva.test"]) {
+            let answer = lookup(&dns, name, Purpose::Page).await;
+            assert_eq!(answer.map(|answer| answer.source), Ok(Source::Hosts), "{name}");
+        }
     }
 
     /// The servers are a set, not a list in order: a silent one is passed over, and two are
