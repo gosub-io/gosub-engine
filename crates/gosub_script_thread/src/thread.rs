@@ -1698,9 +1698,15 @@ mod tests {
 
         // A parse that ran a script, which starts the watch, and then runs none for a while,
         // as one waiting for a stylesheet. Measured from inside it. Other tests' watches may
-        // count too, which only makes this stricter.
+        // count too, which only makes this stricter. With a limit of 0 the watch may end that
+        // script: the watch is there either way.
         let (used, took) = parse_with(&source, |host| {
-            assert!(host.execute("abc", &ScriptOrigin::default()).is_ok());
+            let ran = host.execute("abc", &ScriptOrigin::default());
+            assert!(
+                ran.as_ref()
+                    .map_or_else(|e| e.kind == ScriptErrorKind::Terminated, |_| true),
+                "{ran:?}"
+            );
             std::thread::sleep(Duration::from_millis(100));
             let before = cpu_by_thread("gosub-script-watch");
             let since = std::time::Instant::now();
