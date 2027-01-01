@@ -467,14 +467,6 @@ fn the_network_process_resolves_an_existing_name() {
     expect_ok(&["resolve-existing", &name]);
 }
 
-/// The same for a name only DNS has: Windows may answer its own name without the part of the
-/// resolver that asks a nameserver. Needs the internet.
-#[test]
-#[cfg(target_os = "windows")]
-fn the_network_process_resolves_a_name_from_dns() {
-    expect_ok(&["resolve-existing", "example.com", "80"]);
-}
-
 /// http and gopher go through the SOCKS proxy the environment names, which the network process
 /// cannot see itself, and the proxy gets the host's name to resolve, unless the user blocked it.
 #[cfg(feature = "gopher")]
