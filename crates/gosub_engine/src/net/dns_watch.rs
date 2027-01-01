@@ -209,6 +209,7 @@ fn start(
 mod tests {
     use super::DnsWatch;
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -226,13 +227,15 @@ mod tests {
     }
 
     /// Sets the watch on `files` again, telling a new channel: whether it changed, and that
-    /// channel.
+    /// channel. Only changes made after this returns count, on the channel and for the next
+    /// update.
     fn rewatch(watch: &mut DnsWatch, files: &[PathBuf]) -> (bool, mpsc::Receiver<()>) {
         let (tx, rx) = mpsc::channel();
         let tx = parking_lot::Mutex::new(tx);
         let changed = watch.update(files, move || {
             let _ = tx.lock().send(());
         });
+        settle(watch, &rx);
         (changed, rx)
     }
 
@@ -241,9 +244,15 @@ mod tests {
     }
 
     /// Lets the changes made before the watch was set go by: FSEvents reports the writes of
-    /// the last moment too, inotify only what comes after.
-    fn settle(rx: &mpsc::Receiver<()>) {
+    /// the last moment too, inotify only what comes after. Windows is not known to report them,
+    /// but waits as well.
+    fn settle(watch: &DnsWatch, rx: &mpsc::Receiver<()>) {
+        if cfg!(target_os = "linux") {
+            return;
+        }
         while heard(rx, Duration::from_millis(500)) {}
+        // A directory made before the watch marks it stale as one made again does.
+        watch.stale.store(false, Ordering::Release);
     }
 
     /// Lets the rest of the events of one change go by.
@@ -276,7 +285,6 @@ mod tests {
         let file = dir.join("hosts");
         std::fs::write(&file, "127.0.0.1 a.test\n").unwrap();
         let (_watch, rx) = watch(std::slice::from_ref(&file));
-        settle(&rx);
 
         std::fs::read(&file).unwrap();
         assert!(!heard(&rx, Duration::from_millis(500)), "a read was taken for a change");
@@ -289,7 +297,6 @@ mod tests {
         let file = dir.join("hosts");
         std::fs::write(&file, "127.0.0.1 a.test\n").unwrap();
         let (_watch, rx) = watch(std::slice::from_ref(&file));
-        settle(&rx);
 
         std::fs::write(dir.join("hosts.allow"), "ALL: LOCAL\n").unwrap();
         assert!(
