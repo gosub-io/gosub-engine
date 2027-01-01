@@ -45,6 +45,7 @@ async fn redraw_wakeup_fires_and_tab_state_is_readable() {
     tab.send(TabCommand::LoadHtml {
         html: PAGE_ONE.to_string(),
         base_url: "https://example.test/one".to_string(),
+        failed_nav_id: None,
     })
     .await
     .unwrap();
@@ -89,6 +90,7 @@ async fn redraw_wakeup_fires_and_tab_state_is_readable() {
     tab.send(TabCommand::LoadHtml {
         html: PAGE_TWO.to_string(),
         base_url: "https://example.test/two".to_string(),
+        failed_nav_id: None,
     })
     .await
     .unwrap();

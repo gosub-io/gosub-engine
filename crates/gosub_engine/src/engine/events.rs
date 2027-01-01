@@ -281,6 +281,11 @@ pub enum TabCommand {
     LoadHtml {
         html: String,
         base_url: String,
+        /// For the shell's error page: the `nav_id` of the [`NavigationEvent::Failed`] it is
+        /// for. The page is not shown if that navigation was started again since, as it is
+        /// when the user allows the DNS fallback. `None` for any other HTML, which is always
+        /// shown: an error page sent without the id cancels the load that was started again.
+        failed_nav_id: Option<NavigationId>,
     },
     /// Reload current URL (with or without cache)
     Reload {

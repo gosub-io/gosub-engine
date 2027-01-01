@@ -38,6 +38,7 @@ use gosub_render_pipeline::render::backend::{
 use gosub_render_pipeline::render::Viewport;
 use gosub_sonar::CacheMode;
 use http::{HeaderMap, Method};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::select;
 use tokio::sync::{mpsc, oneshot};
@@ -289,19 +290,10 @@ struct DnsWait {
     self_tx: mpsc::WeakSender<TabMessage>,
     /// The navigation that failed waiting for that answer, if the last one did.
     retry: Option<DnsRetry>,
-    /// The address of that failure, until the shell's page for it comes in.
-    page_due: Option<Url>,
-    /// The address of a failure whose navigation started again before the shell's page for it
-    /// came in. That page is dropped when it does: it would cancel the navigation.
-    page_late: Option<Url>,
-}
-
-impl DnsWait {
-    fn clear(&mut self) {
-        self.retry = None;
-        self.page_due = None;
-        self.page_late = None;
-    }
+    /// The failed navigations that were started again. The shell's page for one is dropped
+    /// whenever it comes in: it would replace what the tab loads or shows since. One per
+    /// allow, so never cleared.
+    started_again: HashSet<NavigationId>,
 }
 
 /// What a navigation does to the tab's session history once it commits.
@@ -586,8 +578,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             dns_wait: DnsWait {
                 self_tx,
                 retry: None,
-                page_due: None,
-                page_late: None,
+                started_again: HashSet::new(),
             },
             context,
             state: TabState::Idle,
@@ -1228,11 +1219,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 }
                 self.state = TabState::Failed(error.to_string());
                 self.runtime.dirty = true;
-                // A navigation started again failed too: the shell's page for this failure is
-                // shown, late page or not.
-                if self.active_nav.as_ref().is_some_and(|a| a.nav_id == nav_id) {
-                    self.dns_wait.page_late = None;
-                }
 
                 let url = self
                     .active_nav
@@ -1253,7 +1239,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         },
                     );
                     if waits {
-                        self.dns_wait.page_due = Some(url.clone());
                         self.dns_wait.retry = Some(DnsRetry {
                             nav_id,
                             url: nav.url.clone(),
@@ -1896,8 +1881,12 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.navigate_to(&url, CacheMode::Default, HistoryIntent::Push);
                 ControlFlow::Continue
             }
-            TabCommand::LoadHtml { html, base_url } => {
-                self.load_html(html, base_url);
+            TabCommand::LoadHtml {
+                html,
+                base_url,
+                failed_nav_id,
+            } => {
+                self.load_html(html, base_url, failed_nav_id);
                 ControlFlow::Continue
             }
             TabCommand::Reload { ignore_cache } => {
@@ -3372,15 +3361,15 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// `TabCommand::LoadHtml`: caller-supplied HTML as a fresh navigation to `base_url`.
     /// HTML at the address of the failed load the tab shows is the shell's page for that
     /// failure: the tab's security state stays the failure's, as nothing came over the network.
-    fn load_html(&mut self, html: String, base_url: String) {
+    /// The page for a navigation that was started again since is not shown.
+    fn load_html(&mut self, html: String, base_url: String, failed_nav_id: Option<NavigationId>) {
         let url = match self.parse_url(base_url) {
             Ok(u) => u,
             Err(_) => return,
         };
-        self.dns_wait.page_due = None;
-        if self.dns_wait.page_late.take().is_some_and(|late| late == url) {
+        if failed_nav_id.is_some_and(|id| self.dns_wait.started_again.contains(&id)) {
             log::debug!(
-                "tab {:?}: the page for a failure that is loading again is not shown",
+                "tab {:?}: the page for a navigation that was started again is not shown",
                 self.tab_id
             );
             return;
@@ -3407,7 +3396,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             HistoryIntent::Push if shown_at(&retry.url) => HistoryIntent::Replace,
             history => history,
         };
-        let page_due = self.dns_wait.page_due.take();
+        self.dns_wait.started_again.insert(nav_id);
         // Fetched again whatever its fragment: the document shown is not the one it asked for.
         self.navigate_request_with(
             retry.url,
@@ -3419,32 +3408,23 @@ impl<C: RenderConfiguration> TabWorker<C> {
             retry.start.cache_mode,
             Some(retry.reach),
         );
-        self.dns_wait.page_late = page_due;
     }
 
-    /// A navigation starts: one that failed waiting for the DNS fallback answer is not started
-    /// again when the user allows it.
-    fn drop_dns_retry(&mut self) {
-        self.zone_context.engine_context.dns_fallback.forget(self.tab_id);
-        self.dns_wait.retry = None;
-    }
-
-    /// [`Self::drop_dns_retry`], and the shell's page for the failure is no longer waited for.
+    /// A navigation that failed waiting for the DNS fallback answer is not started again when the
+    /// user allows it.
     fn clear_dns_wait(&mut self) {
         self.zone_context.engine_context.dns_fallback.forget(self.tab_id);
-        self.dns_wait.clear();
+        self.dns_wait.retry = None;
     }
 
     /// A fresh navigation to locally supplied HTML (LoadHtml, or a rendered download offer).
     /// Right after a load of the current entry failed, HTML at that entry's address is the
     /// shell's page for the failure: it stands in for the entry instead of adding one.
     fn begin_local_load(&mut self, source: HtmlSource, url: Url) {
-        self.dns_wait.page_due = None;
-        self.dns_wait.page_late = None;
         // The shell's page for the failure keeps it: the allow still starts the failed
         // navigation again.
         if !self.sink.security.shows_failure_at(&url) {
-            self.drop_dns_retry();
+            self.clear_dns_wait();
         }
         let intent = if self.is_error && self.history.current_entry().is_some_and(|e| e.url == url) {
             HistoryIntent::StandIn

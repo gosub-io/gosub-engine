@@ -66,7 +66,7 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 |---|---|
 | **Navigation and lifecycle** | |
 | `Navigate { url }` | A fragment-only change of the current document does not refetch. |
-| `LoadHtml { html, base_url }` | Bypasses the network; `base_url` resolves relative subresources. |
+| `LoadHtml { html, base_url, failed_nav_id }` | Bypasses the network; `base_url` resolves relative subresources. For an error page, `failed_nav_id` is the `nav_id` of the `NavigationEvent::Failed` it is for: the page is not shown if that navigation was started again since, after the user allowed the DNS fallback. Without it the page is always shown, and one that is late cancels that new load. `None` for any other HTML. |
 | `Reload { ignore_cache }` | Always refetches, fragment or not. |
 | `SetCacheDisabled { disabled }` | Devtools "Disable cache": while set, every request of the tab skips the HTTP cache (no read, no revalidation; responses are still stored), with or without the network process. Per tab, off for a new tab. |
 | `SetMediaOverrides { overrides }` | Devtools media emulation: what the tab's `@media`, `light-dark()` and engine-drawn controls answer to instead of the user's settings, per feature (media type incl. `print`, `prefers-color-scheme`, `prefers-reduced-motion`, `prefers-contrast`, `forced-colors`; `None` follows the setting). Replaces the earlier set; the page is styled again at once, in process or in its renderer process. Per tab, none for a new tab. `print` and `forced-colors: active` only change what `@media` matches. |

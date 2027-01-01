@@ -2651,6 +2651,7 @@ mod tests {
         tab.send(TabCommand::LoadHtml {
             html: "<html><head><title>Default</title></head><body></body></html>".into(),
             base_url: "https://example.test/".into(),
+            failed_nav_id: None,
         })
         .await
         .expect("load");
@@ -4158,6 +4159,7 @@ mod tests {
         tab.send(TabCommand::LoadHtml {
             html: "<html><head><title>Problem loading page</title></head><body>offline</body></html>".into(),
             base_url,
+            failed_nav_id: None,
         })
         .await
         .expect("load html");
@@ -5053,6 +5055,7 @@ mod tests {
             tab.send(TabCommand::LoadHtml {
                 html: page.into(),
                 base_url: base.into(),
+                failed_nav_id: None,
             })
             .await
             .expect("load");
@@ -5145,6 +5148,7 @@ mod tests {
             tab.send(TabCommand::LoadHtml {
                 html: page.into(),
                 base_url: base.into(),
+                failed_nav_id: None,
             })
             .await
             .expect("load");
@@ -5250,6 +5254,7 @@ mod tests {
             tab.send(TabCommand::LoadHtml {
                 html: page(when),
                 base_url: base.into(),
+                failed_nav_id: None,
             })
             .await
             .expect("load");
@@ -8188,6 +8193,7 @@ mod tests {
         back.send(TabCommand::LoadHtml {
             html: "<html><body>offline</body></html>".into(),
             base_url: dead.into(),
+            failed_nav_id: None,
         })
         .await
         .expect("error page");
@@ -8230,6 +8236,7 @@ mod tests {
         tab.send(TabCommand::LoadHtml {
             html: "<html><body>offline</body></html>".into(),
             base_url: format!("{dead}#x"),
+            failed_nav_id: None,
         })
         .await
         .expect("error page");
@@ -8272,6 +8279,7 @@ mod tests {
         tab.send(TabCommand::LoadHtml {
             html: "<html><body>offline</body></html>".into(),
             base_url: dead.into(),
+            failed_nav_id: None,
         })
         .await
         .expect("error page");
@@ -8395,6 +8403,7 @@ mod tests {
         tab.send(TabCommand::LoadHtml {
             html: "<html><head><title>Problem loading page</title></head><body>offline</body></html>".into(),
             base_url: dead.into(),
+            failed_nav_id: None,
         })
         .await
         .expect("error page");
@@ -8453,6 +8462,7 @@ mod tests {
         tab.send(TabCommand::LoadHtml {
             html: "<html><body>offline</body></html>".into(),
             base_url: page("sent"),
+            failed_nav_id: None,
         })
         .await
         .expect("error page");
@@ -9835,6 +9845,7 @@ mod tests {
         tab.send(TabCommand::LoadHtml {
             html: html.to_owned(),
             base_url: "https://example.test/".into(),
+            failed_nav_id: None,
         })
         .await
         .expect("load");
@@ -9980,6 +9991,7 @@ mod tests {
         tab.send(crate::events::TabCommand::LoadHtml {
             html: "<html><body><p>next</p></body></html>".to_owned(),
             base_url: "https://example.test/next.html".into(),
+            failed_nav_id: None,
         })
         .await
         .expect("load");
@@ -10055,6 +10067,7 @@ mod tests {
         tab.send(TabCommand::LoadHtml {
             html: format!("<script>for (let i = 0; i < {lines}; i++) console.log(i)</script>"),
             base_url: "https://example.test/".into(),
+            failed_nav_id: None,
         })
         .await
         .expect("load");
@@ -10121,6 +10134,7 @@ mod tests {
         tab.send(TabCommand::LoadHtml {
             html: html.to_owned(),
             base_url: "https://example.test/page.html".into(),
+            failed_nav_id: None,
         })
         .await
         .expect("load");
@@ -10280,6 +10294,7 @@ mod tests {
         tab.send(TabCommand::LoadHtml {
             html: "<script>for (;;) {}</script><script>var after = 1</script>".to_owned(),
             base_url: "https://example.test/".into(),
+            failed_nav_id: None,
         })
         .await
         .expect("load");
