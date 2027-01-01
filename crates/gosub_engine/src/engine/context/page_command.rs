@@ -4,7 +4,7 @@
 //! [`PageCommand`] is what a renderer process will take over its channel too; what only this
 //! process can hand over (a rasterizer, the fonts a load kept back) is a [`PageLocal`].
 
-use super::document::{DocumentState, Hover};
+use super::document::{DocumentState, Hover, MediaPreferences};
 use super::page_update::{PageUpdate, Repaint};
 use super::{InputProvenance, PageWheel};
 use crate::engine::input::{EventHost as _, InputHost};
@@ -29,6 +29,8 @@ pub(crate) enum PageCommand {
     /// A new display scale.
     Scale(f64),
     Media(crate::tab::MediaOverrides),
+    /// The user's preferences changed.
+    Preferences(MediaPreferences),
     DevicePixelRatio(Option<f32>),
     /// Scroll to where the tab has the page; answered with where the document half put it.
     Scroll {
@@ -104,6 +106,10 @@ impl<C: RenderConfiguration> DocumentState<C> {
             }
             PageCommand::Media(overrides) => {
                 self.set_media_overrides(overrides);
+                PageUpdate::Nothing
+            }
+            PageCommand::Preferences(preferences) => {
+                self.set_preferences(preferences);
                 PageUpdate::Nothing
             }
             PageCommand::DevicePixelRatio(dpr) => {

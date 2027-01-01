@@ -73,7 +73,10 @@ pub(crate) mod script_layout;
 mod webfont_tests;
 mod zoom_tiles;
 
-use document::{DocumentSetup, DocumentState, FallbackFontSystem, Frame, FrameContent, PageFacts};
+pub(crate) use document::MediaPreferences;
+use document::{
+    DocumentState, FallbackFontSystem, Frame, FrameContent, PageFacts, PageResources, PageSettings, PageSetup,
+};
 use page_command::{PageCommand, PageLocal, RenderKind};
 use page_thread::PageThread;
 #[cfg(test)]
@@ -440,10 +443,15 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     remote_media_landed: Option<std::time::Instant>,
     /// The input state of the last document parsed here, kept while a renderer process
-    /// shows the page, for the next one; see `DocumentSetup::input`.
+    /// shows the page, for the next one; see `PageResources::input`.
     spare_input: PageInput,
     /// One per tab, handed to each document half.
     fallback_font_system: FallbackFontSystem,
+    /// Whether the document half was set up with mobile viewport handling.
+    mobile_viewport: bool,
+    /// The user's preferences as they were last read, which the document half has too; see
+    /// [`Self::follow_preferences`].
+    preferences: MediaPreferences,
 }
 
 /// The document half's thread has ended: nothing posted to it is answered any more. Why, as
@@ -513,6 +521,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // Read here rather than passed in: it is a property of how the engine was
         // configured, not of this tab.
         let decoder = image_decoder_from(&config_store);
+        let preferences = MediaPreferences::of(&config_store);
         Self {
             page: None,
             frame: None,
@@ -609,6 +618,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             remote_media_landed: None,
             spare_input: PageInput::default(),
             fallback_font_system: FallbackFontSystem::default(),
+            mobile_viewport: false,
+            preferences,
         }
     }
 
@@ -893,10 +904,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             self.spare_input = input;
             return self.reset_tab_document(url, source);
         };
-        let setup = self.document_setup(input);
+        let (setup, resources) = self.document_setup(input);
+        self.mobile_viewport = setup.settings.mobile_viewport;
         // Its facts come with the answer to the set-up, the document's own command.
         self.page = Some(PageThread::set_up(thread, self.seq, move || {
-            DocumentState::new(doc, setup)
+            DocumentState::new(doc, setup, resources)
         }));
         // The new document half starts at the tab's epoch, so its first render moves the tab's
         // on and no frame of it is taken for one already presented.
@@ -907,12 +919,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     /// What a new document half starts from: this tab as it is now, and `input`.
-    fn document_setup(&self, input: PageInput) -> DocumentSetup {
-        DocumentSetup {
-            config_store: self.config_store.clone(),
-            rasterizer: self.rasterizer.clone(),
-            raster_strategy: self.raster_strategy,
-            media_store: Arc::clone(&self.media_store),
+    fn document_setup(&self, input: PageInput) -> (PageSetup, PageResources) {
+        let setup = PageSetup {
+            settings: PageSettings::of(&self.config_store),
+            preferences: self.preferences,
             device_viewport: self.device_viewport,
             scroll: (self.scroll_x, self.scroll_y),
             scroll_scale: self.scroll_scale,
@@ -920,11 +930,17 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             media_overrides: self.media_overrides,
             dpr_override: self.dpr_override,
             scene_epoch: self.scene_epoch,
+        };
+        let resources = PageResources {
             timing_scope: self.timing_scope,
+            rasterizer: self.rasterizer.clone(),
+            raster_strategy: self.raster_strategy,
+            media_store: Arc::clone(&self.media_store),
             telemetry_tab: self.telemetry_tab().to_owned(),
             input,
             fallback_font_system: Arc::clone(&self.fallback_font_system),
-        }
+        };
+        (setup, resources)
     }
 
     /// The tab half's part of `replace_document`.
@@ -1335,12 +1351,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// is the result.
     pub fn set_viewport(&mut self, screen: Viewport) {
         let page_shown = self.page_shown();
-        // The document half is told of a change only: a new screen, or a page scale other than
-        // the one last resolved with it (mobile viewport handling turned on or off). Told on
-        // every draw, it would stand in the way of skipping a render nothing was posted for
-        // (`render_page`).
-        let told = (self.device_viewport.width, self.device_viewport.height) == (screen.width, screen.height)
-            && self.resolve_page_scale() == self.page_scale;
+        // The document half is told of a new screen only. Told on every draw, it would stand in
+        // the way of skipping a render nothing was posted for (`render_page`).
+        let told = (self.device_viewport.width, self.device_viewport.height) == (screen.width, screen.height);
         if page_shown && !told {
             self.send_page(PageCommand::Viewport(screen));
         }
@@ -1365,6 +1378,22 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         if layout_kept {
             self.drop_tiles_drawn_at_another_scale(drawn_at);
         }
+    }
+
+    /// Read the user's preferences ([`MediaPreferences`]) again, and style the page again when
+    /// they changed what it sees. Whether they changed.
+    pub(crate) fn follow_preferences(&mut self) -> bool {
+        let preferences = MediaPreferences::of(&self.config_store);
+        if self.preferences == preferences {
+            return false;
+        }
+        let before = self.media_environment();
+        self.preferences = preferences;
+        self.send_page(PageCommand::Preferences(preferences));
+        if self.media_environment() != before {
+            self.restyle_for_media();
+        }
+        true
     }
 
     /// Answer `@media`, `light-dark()` and the engine-drawn controls with `overrides` over the
@@ -1424,20 +1453,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     fn resolve_page_scale(&self) -> PageScale {
         let (width, height) = (self.device_viewport.width, self.device_viewport.height);
         match self.facts {
-            Some(facts) if self.mobile_viewport() => PageScale::resolve(width, height, facts.viewport_meta.as_ref()),
+            Some(facts) if self.mobile_viewport => PageScale::resolve(width, height, facts.viewport_meta.as_ref()),
             _ => PageScale::identity(width, height),
         }
-    }
-
-    /// Whether the embedder asked for mobile viewport handling (`useragent.viewport.mobile`).
-    fn mobile_viewport(&self) -> bool {
-        self.config_store.get_bool("useragent.viewport.mobile")
     }
 
     /// Whether the layout viewport came from the page's viewport `<meta>`, and so may be zoomed
     /// into: mobile viewport handling, on a document parsed here.
     pub(crate) fn mobile_layout(&self) -> bool {
-        self.page.is_some() && self.mobile_viewport()
+        self.page.is_some() && self.mobile_viewport
     }
 
     /// How the layout viewport was made from the screen, and the scale the embedder shows it at.
@@ -1557,7 +1581,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     pub(crate) fn media_environment(&self) -> MediaEnvironment {
         // the document's own flag, not the tab's setting now: it is what the parser went by
         media_environment(
-            &self.config_store,
+            self.preferences,
             &self.viewport,
             &self.device_viewport,
             self.document_scripting,
@@ -3175,8 +3199,7 @@ impl<C: RenderConfiguration> HasConfig for BrowsingContext<C> {
 }
 
 /// The device description that `@media` conditions - and viewport-relative units - resolve
-/// against. Rebuilt per style pass rather than cached, so a settings change takes effect on the
-/// next render without any invalidation plumbing.
+/// against. Rebuilt per style pass rather than cached, so it follows the viewport and the tab.
 ///
 /// `width`/`height` are the layout viewport. `device-width`/`device-height` are the surface
 /// the embedder renders into: the engine is never told the size of the screen itself, which
@@ -3185,10 +3208,10 @@ impl<C: RenderConfiguration> HasConfig for BrowsingContext<C> {
 /// handling the two differ, as on a phone: a page laid out at 980px still sees the screen's
 /// 360 as its `device-width`. `scripting` is the document's own flag.
 ///
-/// The user's preferences come from the settings, with the tab's
-/// [`MediaOverrides`](crate::tab::MediaOverrides) over them.
+/// `preferences` are the user's settings; the tab's
+/// [`MediaOverrides`](crate::tab::MediaOverrides) go over them.
 fn media_environment(
-    config: &Config,
+    preferences: MediaPreferences,
     viewport: &Viewport,
     device_viewport: &Viewport,
     scripting: bool,
@@ -3196,20 +3219,6 @@ fn media_environment(
     dpr_override: Option<f32>,
     display_scale: f64,
 ) -> MediaEnvironment {
-    let color_scheme =
-        overrides
-            .color_scheme
-            .unwrap_or_else(|| match config.get_string("renderer.prefers_color_scheme").as_str() {
-                "dark" => ColorScheme::Dark,
-                _ => ColorScheme::Light,
-            });
-    let reduced_motion = overrides.reduced_motion.unwrap_or_else(|| {
-        if config.get_bool("renderer.prefers_reduced_motion") {
-            ReducedMotion::Reduce
-        } else {
-            ReducedMotion::NoPreference
-        }
-    });
     // The tab's override, else the scale the tab is shown at, page zoom included, as
     // browsers report a zoomed page's `devicePixelRatio`. Not the fit of a page laid out
     // wider than the screen, which is left out as pinch zoom is.
@@ -3230,8 +3239,8 @@ fn media_environment(
         device_height: device_viewport.height as f32,
         device_pixel_ratio: dpr,
         media_type: overrides.media_type.unwrap_or(MediaType::Screen),
-        color_scheme,
-        reduced_motion,
+        color_scheme: overrides.color_scheme.unwrap_or(preferences.color_scheme),
+        reduced_motion: overrides.reduced_motion.unwrap_or(preferences.reduced_motion),
         contrast,
         forced_colors,
         scripting,
@@ -3464,14 +3473,13 @@ fn pipeline_build_cache(
 fn pipeline_extend_raster(
     mut tile_list: TileList,
     page_height: f64,
-    mut prev_baked_tiles: Vec<BakedTile>,
+    prev_baked_tiles: Vec<BakedTile>,
     viewport: &Viewport,
     (scroll_x, scroll_y): (f64, f64),
     rasterizer: Option<&(dyn Rasterable + Send + Sync)>,
     strategy: RasterStrategy,
-    mut prev_tile_cache: TilePixelCache,
+    prev_tile_cache: TilePixelCache,
     media_store: Arc<MediaStore>,
-    tile_size: f64,
     scale: f64,
 ) -> PipelineCache {
     let layer_list = Arc::clone(&tile_list.layer_list);
@@ -3485,24 +3493,8 @@ fn pipeline_extend_raster(
     // damage, a viewport resize, a DPR change) drops the cache instead, so nothing stale can
     // reach here.
     let ts4 = timing_start!(gosub_shared::timing::Timing::PipelineExtendTiling);
-    let dimension = PipelineDimension::new(tile_size, tile_size);
-    let band = window_band(scroll_y, viewport.height as f64);
-    if tile_list.default_tile_dimension == dimension {
-        tile_list.reset_states();
-        tile_list.cover(band);
-    } else {
-        // `renderer.tile.size` changed under us, and the grid is a function of it.
-        tile_list = TileList::from_arc(Arc::clone(&layer_list), dimension).with_scale(scale);
-        tile_list.cover(band);
-        // Everything baked under the old size has to go with it. Both carry-over paths below
-        // match on the tile's origin - the baked tiles on `(page_x, page_y, layer_id)`, the
-        // pixel cache on that plus a hash of the paint commands - and neither says how big the
-        // tile was. A tile at the same origin would be marked `Ready` and handed pixels of the
-        // previous size, so the new grid would show the old tiling: gaps where a tile grew,
-        // overlap where it shrank, and no repaint to correct either.
-        prev_baked_tiles.clear();
-        prev_tile_cache = TilePixelCache::new();
-    }
+    tile_list.reset_states();
+    tile_list.cover(window_band(scroll_y, viewport.height as f64));
     timing_stop!(ts4);
 
     // Already-baked tiles are carried over; the rest of the window is painted below.
@@ -6935,10 +6927,11 @@ mod tests {
             );
         }
 
-        /// GPU tiles are placed at the size they were cut at, even once `renderer.tile.size` has
-        /// changed and they have not been cut again yet.
+        /// GPU tiles are cut and placed at the size the document was set up with, also once
+        /// `renderer.tile.size` has changed: when the window moves, and when the page is rendered
+        /// again.
         #[test]
-        fn gpu_tiles_are_placed_at_the_size_they_were_cut_at() {
+        fn gpu_tiles_keep_the_size_the_document_was_set_up_with() {
             use gosub_render_pipeline::common::texture::{GpuTile, TextureId};
             use gosub_render_pipeline::common::texture_store::TextureStore;
             use gosub_render_pipeline::render::backend::PixelFormat;
@@ -6978,14 +6971,23 @@ mod tests {
             ctx.config_store
                 .set("renderer.tile.size", gosub_config::settings::Setting::UInt(512))
                 .expect("tile size");
-            let view = CompositeView::unzoomed((768, 768), (0.0, 0.0), 1.5);
-            let placed = ctx.placed_gpu_tiles(&view);
-            assert!(!placed.is_empty());
-            assert!(
-                placed.iter().all(|t| t.width == 256.0 && t.height == 256.0),
-                "{:?}",
-                placed.iter().map(|t| (t.width, t.height)).collect::<Vec<_>>()
-            );
+            let assert_sizes = |ctx: &BrowsingContext<DefaultRenderConfig>, when: &str| {
+                let view = CompositeView::unzoomed((768, 768), ctx.scroll_xy(), 1.5);
+                let placed = ctx.placed_gpu_tiles(&view);
+                assert!(!placed.is_empty(), "{when}");
+                assert!(
+                    placed.iter().all(|t| t.width == 256.0 && t.height == 256.0),
+                    "{when}: {:?}",
+                    placed.iter().map(|t| (t.width, t.height)).collect::<Vec<_>>()
+                );
+            };
+            assert_sizes(&ctx, "not rendered since");
+            ctx.set_scroll(0.0, 1400.0);
+            ctx.render_and_wait();
+            assert_sizes(&ctx, "the window moved");
+            ctx.invalidate_render();
+            ctx.render_and_wait();
+            assert_sizes(&ctx, "rendered again");
         }
 
         /// Zoomed in past the scale its tiles were rasterized at, the page on screen is drawn again
@@ -7649,6 +7651,23 @@ mod tests {
                 "content far below the viewport must stay deferred"
             );
             assert_eq!(cache.cached_tiles.len(), cache.tiles.len());
+        }
+
+        /// A budget set while a page is shown evicts none of its tiles.
+        #[test]
+        fn a_page_keeps_the_tile_budget_it_was_set_up_with() {
+            let (mut ctx, _) = tall_page_context(128);
+            ctx.render_and_wait();
+            ctx.config_store
+                .set("renderer.tile.cache_budget_bytes", Setting::UInt(1))
+                .expect("the setting is known");
+            ctx.set_scroll(0.0, 5000.0);
+            ctx.render_and_wait();
+            let Some(cache) = ctx.peek(|page| page.pipeline_cache.clone()) else {
+                unreachable!("pipeline cache must exist after a render");
+            };
+            assert!(has_tile_near(&cache, 5000.0, 256.0), "the window moved");
+            assert!(has_tile_near(&cache, 0.0, 0.5), "what it left is kept");
         }
 
         #[test]
@@ -8365,12 +8384,16 @@ mod tests {
                 width: 800,
                 height: 600,
             });
+            ctx.set_document(document(body), thread);
+            ctx
+        }
+
+        fn document(body: &str) -> Arc<EngineDocument<DefaultRenderConfig>> {
             let html = format!("<!DOCTYPE html><html><body>{body}</body></html>");
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(&html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             doc.url = Some(Url::parse("http://test.local/").unwrap());
-            ctx.set_document(Arc::new(doc), thread);
-            ctx
+            Arc::new(doc)
         }
 
         /// [`context_on`] a script thread of its own.
@@ -9002,10 +9025,10 @@ mod tests {
             assert_eq!(posts_in_three_draws(&mut scene, scene_path).await, 0, "scene");
         }
 
-        /// The same screen is not posted again, but a page scale the document half does not
-        /// have is: mobile viewport handling turned on lays the page out at 980px.
+        /// The same screen is not posted again, also with mobile viewport handling turned on
+        /// meanwhile: that is for the next document, which is laid out at 980px.
         #[tokio::test(flavor = "current_thread")]
-        async fn the_same_screen_is_posted_again_only_for_a_new_page_scale() {
+        async fn the_same_screen_is_not_posted_again() {
             let screen = Viewport {
                 x: 0,
                 y: 0,
@@ -9023,9 +9046,79 @@ mod tests {
                 .set_transient("useragent.viewport.mobile", gosub_config::settings::Setting::Bool(true))
                 .expect("the setting is known");
             ctx.set_viewport(screen);
-            assert_eq!(ctx.page_seq(), posts + 1);
+            assert_eq!(ctx.page_seq(), posts, "a setting of the next document");
+            settle(&mut ctx).await;
+            assert_eq!(ctx.viewport().width, 800);
+
+            // both halves work the layout out again for a new screen
+            ctx.set_viewport(Viewport { width: 700, ..screen });
+            settle(&mut ctx).await;
+            assert_eq!(ctx.viewport().width, 700);
+            assert_eq!(ctx.peek(|page| page.viewport.width), 700);
+
+            ctx.set_test_document(document(TALL));
             settle(&mut ctx).await;
             assert_eq!(ctx.viewport().width, 980);
+        }
+
+        /// The preferences are followed by the page that is shown. One the tab overrides styles
+        /// nothing again, and is there once the override goes.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_shown_page_follows_the_users_preferences() {
+            use crate::tab::MediaOverrides;
+            use gosub_config::settings::Setting;
+
+            let (mut ctx, _thread) = on_thread(TALL);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let posts = ctx.page_seq();
+            assert!(!ctx.follow_preferences(), "nothing changed");
+            assert_eq!(ctx.page_seq(), posts);
+            for (key, value) in [
+                ("renderer.prefers_color_scheme", Setting::String("dark".into())),
+                ("renderer.prefers_reduced_motion", Setting::Bool(true)),
+            ] {
+                ctx.config_store.set(key, value).expect("the setting is known");
+            }
+            assert!(ctx.follow_preferences());
+            settle(&mut ctx).await;
+
+            let answers = |ctx: &Ctx| {
+                ctx.peek(|page| {
+                    let env = page.media_environment();
+                    (env.color_scheme, env.reduced_motion)
+                })
+            };
+            assert_eq!(answers(&ctx), (ColorScheme::Dark, ReducedMotion::Reduce));
+            assert!(ctx.page_needs_render());
+
+            ctx.set_media_overrides(MediaOverrides {
+                color_scheme: Some(ColorScheme::Dark),
+                ..MediaOverrides::default()
+            });
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.config_store
+                .set("renderer.prefers_color_scheme", Setting::String("light".into()))
+                .expect("the setting is known");
+            assert!(ctx.follow_preferences());
+            settle(&mut ctx).await;
+            assert_eq!(answers(&ctx).0, ColorScheme::Dark);
+            assert!(!ctx.page_needs_render(), "overridden");
+            ctx.set_media_overrides(MediaOverrides::default());
+            settle(&mut ctx).await;
+            assert_eq!(answers(&ctx).0, ColorScheme::Light);
+        }
+
+        /// Without a rasterizer that has one, layout measures with the font system the document
+        /// half was given, not with one the layouter makes.
+        #[tokio::test(flavor = "current_thread")]
+        async fn layout_uses_the_font_system_the_document_half_was_given() {
+            let (mut ctx, _thread) = on_thread(TALL);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let given = ctx.fallback_font_system.get().expect("made for the layout");
+            assert!(Arc::strong_count(given) > 1, "the retained layouter holds it");
         }
 
         /// Where each placed tile goes and how big it is drawn. Sorted: two renders of a page

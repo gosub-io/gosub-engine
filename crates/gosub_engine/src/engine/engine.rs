@@ -4988,6 +4988,7 @@ mod tests {
     async fn two_tabs_style_the_same_page_each_under_its_own_media() {
         use crate::events::{HitTestToken, TabCommand};
         use crate::tab::{ColorScheme, MediaOverrides, MediaType};
+        use gosub_config::settings::Setting;
 
         // Two rows, each showing one of two links: the hit test says which one is shown.
         let page = r#"<html><head><style>
@@ -5082,6 +5083,16 @@ mod tests {
             .expect("cleared");
         rows(&plain, ["screen", "dark"]).await;
         rows(&emulated, ["screen", "light"]).await;
+
+        // The user's own setting is followed by the page that is shown, where no override is.
+        for scheme in ["dark", "light"] {
+            engine
+                .settings()
+                .set("renderer.prefers_color_scheme", Setting::String(scheme.into()))
+                .expect("the setting is known");
+            rows(&emulated, ["screen", scheme]).await;
+            rows(&plain, ["screen", "dark"]).await;
+        }
         engine.shutdown().await.expect("shutdown");
     }
 
