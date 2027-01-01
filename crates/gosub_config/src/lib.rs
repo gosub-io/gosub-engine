@@ -85,9 +85,25 @@ impl Config {
         config
     }
 
-    /// Swaps in a new storage adapter, loading its persisted settings over the current ones.
+    /// Swaps in a new storage adapter, loading its persisted settings over the current ones and
+    /// notifying matching subscribers of each value that changes. A setting the storage does not
+    /// hold keeps its current value.
     pub fn set_storage(&self, storage: Box<dyn StorageAdapter>) {
-        self.0.write().set_storage(storage);
+        let changed = self.0.write().set_storage(storage);
+        for (key, value) in changed {
+            // Looked up per key: an earlier callback may have set this one again, which has
+            // notified already, or changed the subscriptions.
+            let callbacks = {
+                let store = self.0.read();
+                if store.settings.lock().get(&key) != Some(&value) {
+                    continue;
+                }
+                store.matching_callbacks(&key)
+            };
+            for callback in callbacks {
+                callback(&key, &value);
+            }
+        }
     }
 
     /// Merges every setting from `other` into this config under an optional namespace.
@@ -199,7 +215,8 @@ impl Config {
 
     /// Subscribes to changes on settings whose key matches `pattern` (a [`WildMatch`] pattern, so
     /// `*`/`?` wildcards work, e.g. `dns.*` or `*`). The callback fires whenever a matching
-    /// setting's value actually changes via `set` or `remove`. Returns an id used to unsubscribe.
+    /// setting's value actually changes, also when `set_storage` loads another one. Returns an id
+    /// used to unsubscribe.
     pub fn subscribe<F>(&self, pattern: &str, callback: F) -> SubscriptionId
     where
         F: Fn(&str, &Setting) + Send + Sync + 'static,
@@ -317,7 +334,9 @@ impl ConfigStore {
     /// Sets a new storage engine and updates all settings in the config store according to what
     /// is written in the storage. Note that it will overwrite any current settings in the config
     /// store. Take this into consideration when using this function to switch storage engines.
-    pub fn set_storage(&mut self, storage: Box<dyn StorageAdapter>) {
+    /// Returns the known settings whose value changed, with the new value.
+    pub fn set_storage(&mut self, storage: Box<dyn StorageAdapter>) -> Vec<(String, Setting)> {
+        let before = self.settings.lock().clone();
         self.storage = storage;
 
         // Find all keys, and add them to the configuration store
@@ -327,6 +346,15 @@ impl ConfigStore {
             }
             self.migrate_replaced(&all_settings);
         }
+
+        let settings = self.settings.lock();
+        self.setting_keys
+            .iter()
+            .filter_map(|key| {
+                let value = settings.get(key)?;
+                (before.get(key) != Some(value)).then(|| (key.clone(), value.clone()))
+            })
+            .collect()
     }
 
     /// Returns true when the storage knows about the given key
@@ -995,6 +1023,148 @@ mod test {
         cfg.set("dns.remote.doh.enabled", Setting::Bool(true)).unwrap();
 
         assert!(cfg.get_bool("dns.remote.dot.enabled"));
+    }
+
+    /// A storage adapter that holds `entries`.
+    fn stored(entries: &[(&str, Setting)]) -> Box<MemoryStorageAdapter> {
+        let storage = MemoryStorageAdapter::new();
+        for (key, value) in entries {
+            storage.set(key, value.clone()).unwrap();
+        }
+        Box::new(storage)
+    }
+
+    /// One notification per setting the storage changes. A value that is already there, a
+    /// setting the storage does not hold, and a key the schema does not know give none.
+    #[test]
+    fn set_storage_notifies_of_the_values_it_changes() {
+        let cfg = test_config();
+        cfg.set("dns.remote.retries", Setting::UInt(9)).unwrap();
+        cfg.set("dns.cache.max_entries", Setting::UInt(50)).unwrap();
+        let (captured, cb) = capturing_callback();
+        cfg.subscribe("*", cb);
+
+        cfg.set_storage(stored(&[
+            ("dns.local.enabled", Setting::Bool(false)),
+            ("dns.cache.max_entries", Setting::UInt(1000)),
+            ("dns.remote.timeout", Setting::UInt(5)),
+            ("dns.no_such_setting", Setting::Bool(true)),
+        ]));
+
+        // In schema order. `max_entries` is stored as its default, which is a change too.
+        assert_eq!(
+            *captured.lock(),
+            vec![
+                ("dns.local.enabled".to_string(), Setting::Bool(false)),
+                ("dns.cache.max_entries".to_string(), Setting::UInt(1000)),
+            ]
+        );
+        assert_eq!(cfg.get_uint("dns.remote.retries"), 9, "not in the storage, so kept");
+    }
+
+    #[test]
+    fn set_storage_notifies_only_matching_subscribers() {
+        let cfg = test_config();
+        let (dns, dns_cb) = capturing_callback();
+        let (page, page_cb) = capturing_callback();
+        let (tab, tab_cb) = capturing_callback();
+        cfg.subscribe("dns.*", dns_cb);
+        cfg.subscribe("useragent.default_page", page_cb);
+        cfg.subscribe("useragent.tab.*", tab_cb);
+
+        let home = Setting::String("gosub://home".into());
+        cfg.set_storage(stored(&[
+            ("dns.remote.retries", Setting::UInt(7)),
+            ("useragent.default_page", home.clone()),
+        ]));
+
+        assert_eq!(*dns.lock(), vec![("dns.remote.retries".to_string(), Setting::UInt(7))]);
+        assert_eq!(*page.lock(), vec![("useragent.default_page".to_string(), home)]);
+        assert!(tab.lock().is_empty());
+    }
+
+    /// The callback reads another loaded setting and writes a third, without a deadlock.
+    #[test]
+    fn a_callback_from_set_storage_can_reenter_the_store() {
+        let cfg = test_config();
+        let inner = cfg.clone();
+        cfg.subscribe("dns.local.enabled", move |_key, _value| {
+            let retries = inner.get("dns.remote.retries").unwrap().unwrap();
+            inner.set("dns.remote.timeout", retries).unwrap();
+        });
+
+        cfg.set_storage(stored(&[
+            ("dns.local.enabled", Setting::Bool(false)),
+            ("dns.remote.retries", Setting::UInt(7)),
+        ]));
+
+        assert_eq!(cfg.get_uint("dns.remote.timeout"), 7);
+    }
+
+    /// A callback sets a key that the same load changed: the last value subscribers hear of is
+    /// the live one.
+    #[test]
+    fn a_value_set_during_set_storage_is_the_last_one_notified() {
+        let cfg = test_config();
+        let (captured, cb) = capturing_callback();
+        let inner = cfg.clone();
+        cfg.subscribe("dns.*", move |key, value| {
+            cb(key, value);
+            if key == "dns.local.enabled" {
+                inner.set("dns.remote.retries", Setting::UInt(10)).unwrap();
+            }
+        });
+
+        cfg.set_storage(stored(&[
+            ("dns.local.enabled", Setting::Bool(false)),
+            ("dns.remote.retries", Setting::UInt(7)),
+        ]));
+
+        assert_eq!(
+            *captured.lock(),
+            vec![
+                ("dns.local.enabled".to_string(), Setting::Bool(false)),
+                ("dns.remote.retries".to_string(), Setting::UInt(10)),
+            ]
+        );
+        assert_eq!(cfg.get_uint("dns.remote.retries"), 10);
+    }
+
+    #[test]
+    fn a_callback_that_unsubscribes_during_set_storage_is_not_called_again() {
+        let cfg = test_config();
+        let (captured, cb) = capturing_callback();
+        let inner = cfg.clone();
+        let id = Arc::new(Mutex::new(None));
+        let own_id = id.clone();
+        *id.lock() = Some(cfg.subscribe("dns.*", move |key, value| {
+            cb(key, value);
+            assert!(inner.unsubscribe(own_id.lock().unwrap()));
+        }));
+
+        cfg.set_storage(stored(&[
+            ("dns.local.enabled", Setting::Bool(false)),
+            ("dns.remote.retries", Setting::UInt(7)),
+        ]));
+
+        assert_eq!(
+            *captured.lock(),
+            vec![("dns.local.enabled".to_string(), Setting::Bool(false))]
+        );
+    }
+
+    #[test]
+    fn set_storage_notifies_of_a_replaced_key_under_its_new_name() {
+        let cfg = renamed(Arc::new(MemoryStorageAdapter::new()));
+        let (captured, cb) = capturing_callback();
+        cfg.subscribe("tile.*", cb);
+
+        cfg.set_storage(stored(&[("tile.old_mb", Setting::UInt(64))]));
+
+        assert_eq!(
+            *captured.lock(),
+            vec![("tile.new_bytes".to_string(), Setting::UInt(64 * 1024 * 1024))]
+        );
     }
 
     #[test]
