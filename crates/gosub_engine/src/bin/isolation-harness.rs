@@ -2892,18 +2892,21 @@ impl gosub_engine::net::resource_loader::ResourceLoader for HarnessResourceLoade
                 content_type: Some("image/png".into()),
                 body: bytes::Bytes::from_static(SAMPLE_PNG),
                 final_url: None,
+                opaque: false,
             }),
             path if path.ends_with("/page.css") => Ok(LoadedResource {
                 status: 200,
                 content_type: Some("text/css".into()),
                 body: bytes::Bytes::from_static(HARNESS_CSS.as_bytes()),
                 final_url: None,
+                opaque: false,
             }),
             path if path.ends_with("/face.ttf") && !self.font.is_empty() => Ok(LoadedResource {
                 status: 200,
                 content_type: Some("font/ttf".into()),
                 body: bytes::Bytes::from(self.font.clone()),
                 final_url: None,
+                opaque: false,
             }),
             _ => Err(LoadError::Failed(format!("harness does not serve {url}"))),
         }

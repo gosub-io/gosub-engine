@@ -145,6 +145,19 @@ renderer process. Once the page has a host (its first script), a thread of its o
 navigation commits, so `ExecuteScript` sees what the page's scripts left. A failing page
 script is a `JavaScriptError` event.
 
+The page hears of it through an `error` event at the window, and of a promise rejected without
+a handler through `unhandledrejection`. A classic script that came from another origin, or by
+way of one, has muted errors (HTML 8.1.4.1): its `error` event says only `Script error.`,
+without a URL, line, column or error object. That follows the script that throws, so it holds
+in its timers and listeners too. A promise rejected while such a script runs fires nothing,
+whoever made the reason; one a promise job rejects by throwing does, as no script is running
+then. The console and the `JavaScriptError` event have the whole text. A `<script crossorigin>`
+is muted as well: no script is fetched with CORS yet. Module scripts are not muted, nor is what
+a script hands to `reportError`, which should be.
+
+A panic in a native function does not unwind into V8: it ends the script, as the time limit
+does, without running its `catch` or `finally`. The process and the page go on.
+
 External scripts come through `Html5ParserOptions::script_sources` (`ScriptSource`, the
 counterpart of `StylesheetSource`). A blocking `<script src>` is fetched and run at its
 end tag; `defer` and `async` scripts are collected and run in document order once the
@@ -292,6 +305,10 @@ call that lends the document to change, and claims it.
   (the default on Linux), runs only its parse's scripts, the listeners for the events the
   parse fires and `ExecuteScript` (see
   [In a renderer process](#in-a-renderer-process)).
+- Properties that reflect an attribute, on many elements: `disabled` on a `button`, `select`
+  or `textarea`, `href` on a `link`. Setting one makes a plain JS property, and nothing happens.
+- CORS for scripts: `crossorigin` is not looked at, so a module from another origin runs
+  without the server's permission.
 - `document.write`, `open` and `close` (see [html5.md](html5.md)); `document.cookie`.
 - `alert`, `confirm` and `prompt`.
 - `matchMedia`, `IntersectionObserver`, `ResizeObserver` and `MutationObserver`.

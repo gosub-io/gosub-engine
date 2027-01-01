@@ -4514,6 +4514,157 @@ fn check_modules<R: Runtime>() {
     });
 }
 
+/// What the host has not taken yet is bounded, in entries and in text.
+fn check_uncaught_cap<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let page = origin("https://example.test/page", 0);
+        let throws = |s: &mut R::Scope<'_>, count: u32, text: &str| {
+            let code = format!("for (let i = 0; i < {count}; i++) queueMicrotask(() => {{ throw {text} }})");
+            s.evaluate(&code, &page).unwrap();
+            s.run_jobs().unwrap();
+        };
+        install::<R>(s, "queueMicrotask", 1, |s, args| {
+            let job = s.as_function(args.get(0)).unwrap();
+            s.enqueue_job(job);
+            Ok(s.undefined())
+        });
+        throws(s, 5000, "'short'");
+        assert_eq!(s.take_uncaught().len(), 4096);
+        throws(s, 5, "'x'.repeat(1024 * 1024)");
+        assert_eq!(s.take_uncaught().len(), 3);
+        s.evaluate("for (let i = 0; i < 5000; i++) Promise.reject(i)", &page)
+            .unwrap();
+        assert_eq!(s.take_uncaught().len(), 4096);
+        // taking them makes room again
+        throws(s, 1, "'again'");
+        assert_eq!(s.take_uncaught().len(), 1);
+    });
+}
+
+/// Its every native panics.
+struct Broken;
+
+impl<R: Runtime> Class<R> for Broken {
+    type Data = Count;
+    const NAME: &'static str = "Broken";
+    const CONSTRUCTOR: Constructor<R> = Constructor::Native {
+        length: 0,
+        call: |_, _| panic!("constructor"),
+    };
+    const MEMBERS: &'static [Member<R>] = &[
+        Member::readonly_attribute("attribute", |_, _| panic!("getter")),
+        Member::operation("operation", 0, |_, _| panic!("operation")),
+    ];
+    const INDEXED: Option<IndexedProps<R>> = Some(IndexedProps {
+        len: |_, _| panic!("length"),
+        get: |_, _, _| panic!("indexed"),
+        set: None,
+    });
+    const NAMED: Option<NamedProps<R>> = Some(NamedProps {
+        names: |_, _| panic!("names"),
+        supports: None,
+        get: |_, _, _| panic!("named"),
+        set: None,
+        delete: None,
+        override_builtins: false,
+        unenumerable: false,
+    });
+}
+
+/// [`spin`], with a native that panics once the script it ran is ended.
+fn spin_and_panic<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    Ok(spin::<R>(s, args).unwrap())
+}
+
+thread_local! {
+    /// What `runs` saw end the script it ran.
+    static INNER: Cell<Option<Ended>> = const { Cell::new(None) };
+}
+
+/// A panic in a native ends the script that called it, and the process and the realm go on.
+fn check_panicking_natives<R: Runtime>() {
+    let mut realm = realm::<R>();
+    realm.enter(|s| {
+        install::<R>(s, "panics", 0, |_, _| panic!("function"));
+        install::<R>(s, "spinAndPanic", 0, spin_and_panic::<R>);
+        install::<R>(s, "runs", 1, |s, args| {
+            let code = s.to_string(args.get(0))?;
+            match s.try_catch(|s| s.evaluate(&code, &origin("inner.js", 0))) {
+                Ok(value) => Ok(value),
+                Err(Caught::Terminated(by)) => {
+                    // an assertion here would itself be a panic in a native
+                    INNER.set(Some(by));
+                    Err(Thrown::pending())
+                }
+                Err(Caught::Exception { value, .. }) => Err(s.throw(value)),
+            }
+        });
+        let class = s.constructor::<Broken>().unwrap();
+        put::<R>(s, "Broken", class.into());
+        let broken = s.new_instance::<Broken>(Count::default()).unwrap();
+        put::<R>(s, "broken", broken.into());
+        for code in [
+            "panics()",
+            "new Broken()",
+            "broken.attribute",
+            "broken.operation()",
+            "broken[0]",
+            "broken.name",
+            "Object.keys(broken)",
+            "[1].forEach(panics)",
+            "runs('panics()')",
+        ] {
+            // without a call or a loop after it, where V8 would look for a request by itself
+            let script = format!(
+                "globalThis.after = 0; try {{ {code} }} catch (e) {{ after = 1 }} finally {{ after = 2 }} after = 3"
+            );
+            assert_eq!(ended::<R>(s, &script), Some(Ended::Panicked), "{code}");
+            check!(s, "after === 0", "1 + 1 === 2");
+        }
+
+        assert_eq!(INNER.take(), Some(Ended::Panicked));
+
+        // in a promise job
+        eval::<R>(s, "Promise.resolve().then(panics).catch(() => { after = 4 }); 1");
+        assert_eq!(s.run_jobs(), Err(Ended::Panicked));
+        s.run_jobs().unwrap();
+        check!(s, "after === 0");
+    });
+
+    // called by the host itself, with nothing that catches: the next script is not ended for it
+    realm.enter(|s| {
+        let panics = eval::<R>(s, "panics");
+        let panics = s.as_function(panics).unwrap();
+        let global = s.global();
+        assert!(s.call(panics, global.into(), &[]).is_err());
+    });
+    realm.enter(|s| {
+        check!(
+            s,
+            "(() => { let n = 0; for (let i = 0; i < 1e5; i++) n++; return n === 1e5 })()"
+        )
+    });
+
+    // one in a script that is being ended already does not save it
+    let stopper = terminate_once_started::<R>(&realm);
+    realm.enter(|s| {
+        let code = "try { spinAndPanic() } catch (e) { after = 5 } after = 6";
+        assert!(ended::<R>(s, code).is_some());
+        check!(s, "after === 0");
+    });
+    assert!(stopper.join().unwrap());
+}
+
+#[test]
+fn uncaught_cap() {
+    check_uncaught_cap::<V8>();
+}
+
+#[test]
+fn panicking_natives() {
+    check_panicking_natives::<V8>();
+}
+
 #[test]
 fn values() {
     check_values::<V8>();

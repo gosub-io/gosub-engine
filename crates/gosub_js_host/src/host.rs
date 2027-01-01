@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gosub_interface::script::{
-    ConsoleSink, DocumentReadiness, DomEvent, ImageFetch, Lent, LentDocument, ModuleScript, MouseInput, PageFetch,
-    PageRequest, PageResponse, ScriptError, ScriptErrorKind, ScriptFetch, ScriptHost, ScriptLimits, ScriptNavigation,
-    ScriptOrigin, ScriptTerminator, ScriptValue,
+    ConsoleSink, DocumentReadiness, DomEvent, FetchedScript, ImageFetch, Lent, LentDocument, ModuleScript, MouseInput,
+    PageFetch, PageRequest, PageResponse, ScriptError, ScriptErrorKind, ScriptFetch, ScriptHost, ScriptLimits,
+    ScriptNavigation, ScriptOrigin, ScriptTerminator, ScriptValue,
 };
 use gosub_js::{
     Caught, Ended, JsResult, Position, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, Terminator, ValueKind,
@@ -80,12 +80,12 @@ impl Job {
     fn fetch(self) -> Came {
         match self {
             Job::Script { element, url, fetch } => {
-                let text = fetch(&url);
-                Came::Script(element, url, text)
+                let script = fetch(&url);
+                Came::Script(element, url, script)
             }
             Job::Module { url, fetch } => {
-                let text = fetch(&url);
-                Came::Module(url, text)
+                let script = fetch(&url);
+                Came::Module(url, script.map(|script| script.source))
             }
             Job::Image {
                 element,
@@ -113,8 +113,8 @@ impl Job {
 
 /// What a fetch thread brought back, for the script thread.
 enum Came {
-    /// The element, its script's URL, and the text, or `None` when it could not be had.
-    Script(NodeId, String, Option<String>),
+    /// The element, its script's URL, and the script, or `None` when it could not be had.
+    Script(NodeId, String, Option<FetchedScript>),
     /// A module's URL and its text, or `None` when it could not be had.
     Module(String, Option<String>),
     /// An `img` element, the generation of its request, and the image's natural size, or
@@ -683,9 +683,11 @@ impl<R: Runtime> JsHost<R> {
             let replies = &self.replies;
             let result = self.realm.enter(|s| {
                 let run = match &came {
-                    Came::Script(element, url, text) => {
-                        s.try_catch(|s| gosub_js_dom::run_loaded_script::<R>(s, *element, url, text.as_deref()))
-                    }
+                    Came::Script(element, url, script) => s.try_catch(|s| {
+                        let source = script.as_ref().map(|script| script.source.as_str());
+                        let muted = script.as_ref().is_some_and(|script| script.muted_errors);
+                        gosub_js_dom::run_loaded_script::<R>(s, *element, url, source, muted)
+                    }),
                     Came::Image(element, generation, size) => {
                         s.try_catch(|s| gosub_js_dom::image_loaded::<R>(s, *element, *generation, *size))
                     }
@@ -761,6 +763,7 @@ impl<R: Runtime> JsHost<R> {
         let origin = gosub_js::ScriptOrigin {
             url: origin.url.clone(),
             line: origin.line,
+            muted_errors: origin.muted_errors,
             ..Default::default()
         };
         let stringify = &self.stringify;
@@ -1153,7 +1156,10 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
     /// A `blob:` URL is read from the document's blob URLs, not handed to `fetch`.
     fn fetch_scripts_with(&mut self, fetch: ScriptFetch) {
         let blobs = self.blobs.clone();
-        let fetch: ScriptFetch = Arc::new(move |url| blob_text(&blobs, url).unwrap_or_else(|| fetch(url)));
+        let fetch: ScriptFetch = Arc::new(move |url| match blob_text(&blobs, url) {
+            Some(text) => text.map(Into::into),
+            None => fetch(url),
+        });
         *self.loads.fetch.lock() = Some(fetch);
     }
 
@@ -1433,7 +1439,7 @@ fn exception<'s, R: Runtime>(
 
 fn ended(by: Ended) -> ScriptError {
     let kind = match by {
-        Ended::Requested => ScriptErrorKind::Terminated,
+        Ended::Requested | Ended::Panicked => ScriptErrorKind::Terminated,
         Ended::OutOfMemory => ScriptErrorKind::OutOfMemory,
     };
     ScriptError::new(kind, by.to_string())
@@ -1494,6 +1500,7 @@ pub(crate) mod tests {
             url: "https://example.org/".to_owned(),
             line: 0,
             element: None,
+            muted_errors: false,
         }
     }
 
@@ -1515,7 +1522,7 @@ pub(crate) mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 at_once.fetch_sub(1, Ordering::SeqCst);
-                Some(url.to_owned())
+                Some(url.to_owned().into())
             })
         });
 
@@ -1534,7 +1541,7 @@ pub(crate) mod tests {
         assert_eq!(loads.next(), Some(LOAD_POLL), "the waiting ones are pending");
         // one inserted after the fetcher changed is fetched by the new one, also when it
         // waits for a thread the old one started
-        *loads.fetch.lock() = Some(Arc::new(|_: &str| Some("new".to_owned())));
+        *loads.fetch.lock() = Some(Arc::new(|_: &str| Some("new".to_owned().into())));
         loads.start(NodeId::from(scripts), Some("https://example.org/new.js".to_owned()));
 
         go.store(true, Ordering::SeqCst);
@@ -1545,12 +1552,16 @@ pub(crate) mod tests {
         let came = loads.came.lock();
         assert_eq!(came.len(), scripts + 1, "every script came");
         for came in came.iter() {
-            let Came::Script(element, url, text) = came else {
+            let Came::Script(element, url, script) = came else {
                 panic!("only scripts were fetched");
             };
             let fetched_by_new = usize::from(*element) == scripts;
             let expected = if fetched_by_new { "new" } else { url.as_str() };
-            assert_eq!(text.as_deref(), Some(expected), "{url}");
+            assert_eq!(
+                script.as_ref().map(|script| script.source.as_str()),
+                Some(expected),
+                "{url}"
+            );
         }
     }
 
@@ -1574,7 +1585,7 @@ pub(crate) mod tests {
                 Some((1, 1))
             })
         });
-        *loads.fetch.lock() = Some(Arc::new(|url: &str| Some(url.to_owned())));
+        *loads.fetch.lock() = Some(Arc::new(|url: &str| Some(url.to_owned().into())));
 
         let images = 3 * FETCHES_AT_ONCE;
         for n in 0..images {
@@ -2011,6 +2022,7 @@ pub(crate) mod tests {
             url: "https://example.org/page.html".to_owned(),
             line: 10,
             element: None,
+            muted_errors: false,
         };
 
         let error = host.execute("\n\n  missing()", &origin).unwrap_err();
@@ -3640,7 +3652,7 @@ pub(crate) mod tests {
         fn an_inserted_script_is_fetched_off_the_thread_and_runs_as_a_task() {
             let mut host = lending_host();
             host.fetch_scripts_with(std::sync::Arc::new(|url: &str| {
-                (url == "https://example.org/x.js").then(|| "window.fromX = 1".to_owned())
+                (url == "https://example.org/x.js").then(|| "window.fromX = 1".to_owned().into())
             }));
             let mut doc = parse(PAGE);
             doc.url = "https://example.org/page".parse().ok();
@@ -4360,6 +4372,159 @@ pub(crate) mod tests {
             );
         }
 
+        /// HTML "muted errors": the page learns that a script from another origin failed, and
+        /// nothing of how, whenever it throws; the console has it whole.
+        #[test]
+        fn the_errors_of_a_script_from_another_origin_are_muted() {
+            let mut doc = parse(CLICKS);
+            let (mut host, lines) = reporting(&mut doc);
+            let other = ScriptOrigin {
+                url: "https://other.test/secret.js".to_owned(),
+                muted_errors: true,
+                ..origin()
+            };
+            let muted = "onerror Script error.  0 0 |listener true true";
+
+            for code in ["throw new Error('secret')", "secret = = 1", "throw 'secret'"] {
+                let thrown = host.execute_with(code, &other, to_change(&mut doc));
+                assert!(
+                    thrown.unwrap_err().message.contains("ecret") || code.contains("= ="),
+                    "{code}"
+                );
+                assert_eq!(seen(&mut host, &mut doc), text(muted), "{code}");
+                host.execute_with("seen.length = 0", &origin(), to_change(&mut doc))
+                    .unwrap();
+            }
+
+            // what it leaves behind stays muted, called from the page's own scripts too
+            host.execute_with(
+                "setTimeout(() => { throw new Error('secret timer') }); \
+                 queueMicrotask(() => { throw new Error('secret job') }); \
+                 document.getElementById('b').addEventListener('click', () => { throw new Error('secret click') }); \
+                 Promise.reject('secret reason'); Promise.reject(new Error('secret error')); \
+                 (async () => { await null; throw new Error('secret async') })(); \
+                 globalThis.theirs = () => { throw new Error('secret call') }",
+                &other,
+                to_change(&mut doc),
+            )
+            .unwrap();
+            host.microtask_checkpoint_with(to_change(&mut doc)).unwrap();
+            while let Some(wait) = host.next_timer() {
+                std::thread::sleep(wait);
+                host.run_timers_with(to_change(&mut doc)).unwrap();
+            }
+            host.execute_with("document.getElementById('b').click()", &origin(), to_change(&mut doc))
+                .unwrap();
+            let _ = host.execute_with("theirs()", &origin(), to_change(&mut doc));
+            assert_eq!(seen(&mut host, &mut doc), text(&[muted; 4].join("|")));
+            let printed = format!("{:?}", lines.lock());
+            for what in ["timer", "job", "click", "reason", "error", "async"] {
+                assert!(printed.contains(&format!("secret {what}")), "{what}: {printed}");
+            }
+
+            // the page's own error is its own, in a callback it gave the other script
+            host.execute_with("globalThis.call = (f) => f()", &other, to_change(&mut doc))
+                .unwrap();
+            let _ = host.execute_with(
+                "seen.length = 0; call(() => { throw new Error('mine') })",
+                &origin(),
+                to_change(&mut doc),
+            );
+            let ScriptValue::String(own) = seen(&mut host, &mut doc).unwrap() else {
+                panic!("no text");
+            };
+            assert!(
+                own.starts_with("onerror Uncaught Error: mine https://example.org/"),
+                "{own}"
+            );
+        }
+
+        /// HTML HostPromiseRejectionTracker: a rejection is muted for the script running when it
+        /// happens, whoever made the reason, and not when none is running.
+        #[test]
+        fn a_rejection_is_muted_for_the_script_that_is_running() {
+            let mut doc = parse(PAGE);
+            let (mut host, lines) = reporting(&mut doc);
+            let other = ScriptOrigin {
+                url: "https://other.test/lib.js".to_owned(),
+                muted_errors: true,
+                ..origin()
+            };
+            host.execute_with(
+                "globalThis.lib = { parse() { throw new Error('theirs') }, \
+                   load() { return Promise.reject(new Error('theirs')) }, made: new Error('theirs') }",
+                &other,
+                to_change(&mut doc),
+            )
+            .unwrap();
+            host.execute_with("globalThis.mine = new Error('mine')", &origin(), to_change(&mut doc))
+                .unwrap();
+
+            let told = "rejection Error: theirs true";
+            for (code, by, expected) in [
+                ("(async () => { lib.parse() })()", &origin(), told),
+                ("(async () => { await lib.load() })()", &origin(), told),
+                (
+                    "(async () => { try { lib.parse() } catch (e) { throw e } })()",
+                    &origin(),
+                    told,
+                ),
+                ("Promise.reject(lib.made)", &origin(), told),
+                ("Promise.resolve().then(() => lib.parse())", &origin(), told),
+                ("Promise.reject(lib.made)", &other, ""),
+                ("Promise.reject(mine)", &other, ""),
+                ("Promise.reject('text')", &other, ""),
+                ("new Promise(() => lib.parse())", &other, ""),
+                ("(async () => { throw mine })()", &other, ""),
+                // the handler has returned when its promise is rejected: no script is running
+                ("Promise.resolve().then(() => { throw lib.made })", &other, told),
+            ] {
+                lines.lock().clear();
+                host.execute_with("seen.length = 0", &origin(), to_change(&mut doc))
+                    .unwrap();
+                host.execute_with(code, by, to_change(&mut doc)).unwrap();
+                host.microtask_checkpoint_with(to_change(&mut doc)).unwrap();
+                assert_eq!(seen(&mut host, &mut doc), text(expected), "{code} by {}", by.url);
+                assert_eq!(lines.lock().len(), 1, "{code} by {} on the console", by.url);
+            }
+        }
+
+        /// As a script of the parser's, one a script inserted is muted as its fetch says.
+        #[test]
+        fn an_inserted_script_from_another_origin_is_muted() {
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/page".parse().ok();
+            let (mut host, _) = reporting(&mut doc);
+            host.fetch_scripts_with(Arc::new(|url: &str| {
+                Some(gosub_interface::script::FetchedScript {
+                    source: "throw new Error('secret')".to_owned(),
+                    muted_errors: url.starts_with("https://other.test/"),
+                })
+            }));
+            for (src, expected) in [
+                (
+                    "https://other.test/a.js",
+                    "onerror Script error.  0 0 |listener true true",
+                ),
+                (
+                    "/b.js",
+                    "onerror Uncaught Error: secret https://example.org/b.js 1 1 secret|listener true true",
+                ),
+            ] {
+                host.execute_with(
+                    &format!(
+                        "seen.length = 0; var s = document.createElement('script'); s.src = '{src}'; \
+                         document.head.appendChild(s)"
+                    ),
+                    &origin(),
+                    to_change(&mut doc),
+                )
+                .unwrap();
+                run_due(&mut host, &mut doc, |host, doc| seen(host, doc) != text(""));
+                assert_eq!(seen(&mut host, &mut doc), text(expected), "{src}");
+            }
+        }
+
         #[test]
         fn a_rejection_without_a_handler_fires_unhandledrejection() {
             let mut doc = parse(PAGE);
@@ -4518,10 +4683,12 @@ pub(crate) mod tests {
         fn a_fetched_script_that_reaches_the_heap_limit_ends_the_turn() {
             let mut host = lending_host();
             host.fetch_scripts_with(std::sync::Arc::new(|url: &str| match url {
-                "https://example.org/a.js" => {
-                    Some("globalThis.kept = []; for (;;) kept.push(new Array(1000).fill(0));".to_owned())
-                }
-                "https://example.org/b.js" => Some("window.ranB = 1".to_owned()),
+                "https://example.org/a.js" => Some(
+                    "globalThis.kept = []; for (;;) kept.push(new Array(1000).fill(0));"
+                        .to_owned()
+                        .into(),
+                ),
+                "https://example.org/b.js" => Some("window.ranB = 1".to_owned().into()),
                 _ => None,
             }));
             let mut doc = parse(PAGE);
@@ -4635,7 +4802,7 @@ pub(crate) mod tests {
             let seen = Arc::clone(&fetched);
             host.fetch_scripts_with(Arc::new(move |url: &str| {
                 seen.lock().push(url.to_owned());
-                module_file(url)
+                module_file(url).map(Into::into)
             }));
             let mut doc = parse(PAGE);
             doc.url = "https://example.org/m/page".parse().ok();
@@ -4649,6 +4816,7 @@ pub(crate) mod tests {
                 url: "https://example.org/m/page".to_owned(),
                 line: 0,
                 element: None,
+                muted_errors: false,
             }
         }
 
@@ -4665,6 +4833,7 @@ pub(crate) mod tests {
                 url: url.to_owned(),
                 line: 0,
                 element: None,
+                muted_errors: false,
             };
             let fetch = |url: &str| {
                 fetched.lock().push(url.to_owned());

@@ -33,6 +33,9 @@ pub struct LoadedResource {
     pub body: bytes::Bytes,
     /// Where the response came from after any redirect; `None` when that is the URL asked for.
     pub final_url: Option<Url>,
+    /// The response is `opaque` (Fetch 2.2.5): it came from another origin, or by way of one,
+    /// without CORS. What it says is not for the page's scripts.
+    pub opaque: bool,
 }
 
 /// A subresource as the stylesheet, script and web-font paths take it.
@@ -43,6 +46,8 @@ pub struct Fetched {
     pub url: String,
     pub content_type: Option<String>,
     pub bytes: Vec<u8>,
+    /// As [`LoadedResource::opaque`].
+    pub opaque: bool,
 }
 
 impl LoadedResource {
@@ -115,6 +120,7 @@ pub trait ResourceLoader: Send + Sync + fmt::Debug {
                 url: resource.final_url.unwrap_or(url).into(),
                 content_type: resource.content_type,
                 bytes: resource.body.to_vec(),
+                opaque: resource.opaque,
             }),
             Ok(resource) => {
                 log::warn!("{url} returned status {}", resource.status);

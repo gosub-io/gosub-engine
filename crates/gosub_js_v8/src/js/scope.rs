@@ -56,14 +56,37 @@ impl<'s> V8Scope<'s> {
 
     /// Runs `f` as a native: a script it ends is not the outermost one
     /// ([`V8Scope::take_termination`]).
-    pub(crate) fn in_native<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+    ///
+    /// A panic in `f` may not unwind into V8, which would abort the process: it stops here, and
+    /// ends the script. What `f` had borrowed is released by then; what it was changing may be
+    /// half done.
+    pub(crate) fn in_native<T>(&mut self, f: impl FnOnce(&mut Self) -> JsResult<T>) -> JsResult<T> {
         let state = self.state();
         state.in_callback.set(state.in_callback.get() + 1);
-        // a panic does not unwind past V8's callback, it aborts
-        let result = f(self);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         state.in_callback.set(state.in_callback.get() - 1);
 
-        result
+        result.unwrap_or_else(|_| {
+            // the panic hook has printed what it was
+            log::error!("a native function panicked");
+            state.panicked.set(true);
+            self.end_script();
+            Err(Thrown::pending())
+        })
+    }
+
+    /// Ends the script that called the running native: no `catch` or `finally` of it runs. For
+    /// one that is being ended already, that stands.
+    fn end_script(&mut self) {
+        if self.0.is_execution_terminating() {
+            return;
+        }
+        self.0.terminate_execution();
+        // V8 looks at the request at a call or a loop's turn, and the script may come to neither:
+        // a call made here ends, and leaves the termination pending for the script
+        if let Some(source) = v8::String::new(&self.0, "(() => {})()") {
+            let _ = v8::Script::compile(&self.0, source, None).and_then(|script| script.run(&self.0));
+        }
     }
 
     /// Call when a try-catch saw the script end (`has_terminated()`). Says what ended it.
@@ -75,14 +98,22 @@ impl<'s> V8Scope<'s> {
     fn take_termination(&mut self) -> Ended {
         let state = self.state();
         if state.in_callback.get() > 0 {
-            let by_heap = state.heap.as_ref().is_some_and(|heap| heap.was_hit());
-            return if by_heap { Ended::OutOfMemory } else { Ended::Requested };
+            return if state.heap.as_ref().is_some_and(|heap| heap.was_hit()) {
+                Ended::OutOfMemory
+            } else if state.panicked.get() {
+                Ended::Panicked
+            } else {
+                Ended::Requested
+            };
         }
         self.0.cancel_terminate_execution();
         state.ended.set(false);
+        let panicked = state.panicked.replace(false);
 
         if state.heap.as_ref().is_some_and(|heap| heap.restore(&mut self.0)) {
             Ended::OutOfMemory
+        } else if panicked {
+            Ended::Panicked
         } else {
             Ended::Requested
         }
@@ -772,7 +803,19 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         let source = self.string(source)?;
         let url = self.string(&origin.url)?;
         let line = i32::try_from(origin.line).unwrap_or(i32::MAX);
-        let origin = v8::ScriptOrigin::new(&self.0, url.into(), line, 0, false, 0, None, false, false, false, None);
+        let origin = v8::ScriptOrigin::new(
+            &self.0,
+            url.into(),
+            line,
+            0,
+            false,
+            0,
+            None,
+            origin.muted_errors,
+            false,
+            false,
+            None,
+        );
         let script = v8::Script::compile(&self.0, source, Some(&origin));
         let script = self.check(script)?;
         let result = script.run(&self.0);
@@ -1065,7 +1108,9 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn take_uncaught(&mut self) -> Vec<Uncaught<'s, V8>> {
-        let pending = std::mem::take(&mut *self.state().uncaught.borrow_mut());
+        let state = self.state();
+        state.uncaught_units.set(0);
+        let pending = std::mem::take(&mut *state.uncaught.borrow_mut());
         pending
             .into_iter()
             .map(|pending| match pending {
@@ -1078,9 +1123,10 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
                     message,
                     position,
                 },
-                Pending::Rejection { promise, reason } => Uncaught::Rejection {
+                Pending::Rejection { promise, reason, muted } => Uncaught::Rejection {
                     promise: Local::new(&self.0, promise),
                     reason: Local::new(&self.0, reason),
+                    muted,
                 },
             })
             .collect()
@@ -1164,7 +1210,15 @@ pub(crate) fn message_text(scope: &v8::PinScope<'_, '_>, message: Local<'_, v8::
         .and(u32::try_from(message.get_start_column()).ok())
         .map(|column| column.saturating_add(1));
 
-    (text, Position { url, line, column })
+    (
+        text,
+        Position {
+            url,
+            line,
+            column,
+            muted: message.is_opaque(),
+        },
+    )
 }
 
 pub(crate) fn attributes(flags: PropertyFlags) -> v8::PropertyAttribute {

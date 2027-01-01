@@ -30,19 +30,22 @@ pub fn set_script_loader<'s, R: Runtime>(s: &mut R::Scope<'s>, loader: Rc<Loader
 
 /// Runs the script `element` asked for from `url`, as it came (`None`: it could not be
 /// had), and fires `load` at the element after it, or `error` instead. What the script or a
-/// listener throws is reported; only a termination is an error. For the host, outside any
-/// script.
+/// listener throws is reported, the script's own as `muted_errors` says
+/// ([`ScriptOrigin::muted_errors`]); only a termination is an error. For the host, outside
+/// any script.
 pub fn run_loaded_script<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     element: NodeId,
     url: &str,
     source: Option<&str>,
+    muted_errors: bool,
 ) -> JsResult<()> {
     let Some(source) = source else {
         return fire::<R>(s, FireAt::Node(element), "error", false);
     };
     let origin = ScriptOrigin {
         url: url.to_owned(),
+        muted_errors,
         ..Default::default()
     };
     run::<R>(s, element, source, &origin)?;

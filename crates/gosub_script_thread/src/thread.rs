@@ -1334,6 +1334,7 @@ mod tests {
             url: "https://example.test/page".to_owned(),
             line: 3,
             element: None,
+            muted_errors: false,
         };
 
         let (results, parsed_on) = parse_with(&source, move |host| {

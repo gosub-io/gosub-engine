@@ -13,9 +13,27 @@ use std::time::Duration;
 use crate::interaction::InteractionState;
 use gosub_shared::node::NodeId;
 
-/// Fetches the text of the script at an absolute URL, blocking until it has it; `None` for
-/// one that cannot be had. Called on a thread of the host's own, never the script thread.
-pub type ScriptFetch = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// A script as it was fetched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FetchedScript {
+    pub source: String,
+    /// See [`ScriptOrigin::muted_errors`].
+    pub muted_errors: bool,
+}
+
+/// A script whose errors the page may see.
+impl From<String> for FetchedScript {
+    fn from(source: String) -> Self {
+        Self {
+            source,
+            muted_errors: false,
+        }
+    }
+}
+
+/// Fetches the script at an absolute URL, blocking until it has it; `None` for one that
+/// cannot be had. Called on a thread of the host's own, never the script thread.
+pub type ScriptFetch = Arc<dyn Fn(&str) -> Option<FetchedScript> + Send + Sync>;
 
 /// A module script whose graph has been fetched ([`ScriptHost::fetch_module_graph`]), to run
 /// with [`ScriptHost::execute_module_with`]. What it holds is the host's name for the script's
@@ -67,6 +85,9 @@ pub struct ScriptOrigin {
     /// The script element the source is of, `None` for a script that is no element's: it is
     /// `document.currentScript` while the script runs.
     pub element: Option<NodeId>,
+    /// HTML 8.1.4.1, "muted errors": a classic script that came from another origin without
+    /// CORS. The page learns that it failed, not how: its text is not the page's to read.
+    pub muted_errors: bool,
 }
 
 /// What a script evaluated to, as data.
@@ -87,7 +108,7 @@ pub enum ScriptValue {
 pub enum ScriptErrorKind {
     /// The source did not compile, or the script threw.
     Exception,
-    /// Stopped through a [`ScriptTerminator`].
+    /// Stopped through a [`ScriptTerminator`], or because a native function it called panicked.
     Terminated,
     /// Reached the host's memory limit.
     OutOfMemory,

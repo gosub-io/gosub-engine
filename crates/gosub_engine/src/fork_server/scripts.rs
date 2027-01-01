@@ -14,8 +14,8 @@ use crate::net::resource_loader::ResourceLoader;
 use crate::net::types::ResourceKind;
 use gosub_html5::parser::ScriptSource;
 use gosub_interface::script::{
-    DocumentReadiness, DomEvent, Lent, ModuleScript, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin,
-    ScriptTerminator, ScriptValue,
+    DocumentReadiness, DomEvent, FetchedScript, Lent, ModuleScript, ScriptError, ScriptErrorKind, ScriptHost,
+    ScriptOrigin, ScriptTerminator, ScriptValue,
 };
 use parking_lot::Mutex;
 use std::cell::RefCell;
@@ -231,6 +231,7 @@ impl PageScripts {
             url: self.url.clone(),
             line: 0,
             element: None,
+            muted_errors: false,
         };
         self.reports.lock().origin = clip_script_text(origin.url.clone());
         let mut inner = self.inner.borrow_mut();
@@ -350,9 +351,9 @@ impl ScriptHost for Parsing {
 pub(super) struct LoaderScripts(pub Arc<dyn ResourceLoader>);
 
 impl ScriptSource for LoaderScripts {
-    fn fetch_blocking(&self, url: &str) -> Option<String> {
-        let bytes = self.0.fetch(url, ResourceKind::Script { blocking: true })?.bytes;
+    fn fetch_blocking(&self, url: &str) -> Option<FetchedScript> {
+        let fetched = self.0.fetch(url, ResourceKind::Script { blocking: true })?;
 
-        Some(crate::engine::resource_pipeline::html::script_text(&bytes))
+        Some(crate::engine::resource_pipeline::html::fetched_script(&fetched))
     }
 }

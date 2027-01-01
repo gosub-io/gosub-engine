@@ -37,6 +37,7 @@ fn main() -> Result<()> {
         url: file,
         line: 0,
         element: None,
+        muted_errors: false,
     };
 
     // As a page's script: its promise jobs run after it, also when it threw, but not when

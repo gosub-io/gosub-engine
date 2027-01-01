@@ -1479,6 +1479,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         for &node in &nodes {
             // a shadow root's registry goes with its last id
             self.unregister_named_id(node);
+            self.count_element_names(node, false);
             self.selectedness.remove(node);
             self.selectedness.forget_select(node);
             self.owners.remove(&node);
@@ -3911,8 +3912,10 @@ mod tests {
         assert!(!doc.free_tree(div), "a tree with a pinned node was freed");
         assert_eq!(doc.node_count(), count);
         doc.unpin(option);
+        assert!(doc.may_name("named"));
 
         assert!(doc.free_tree(div));
+        assert!(!doc.may_name("named"), "a freed element still counts as named");
         assert_eq!(doc.node_count(), count - 8);
         assert!([div, select, option, empty, disabled, later, shadow, named]
             .iter()
@@ -3922,6 +3925,27 @@ mod tests {
         assert!(!doc.selectedness.has_no_enabled(empty));
         assert!(!doc.named_ids_by_node.contains_key(&named));
         assert!(!doc.named_id_elements.contains_key(&shadow));
+    }
+
+    #[test]
+    fn free_tree_takes_its_names_out_of_the_count() {
+        let mut doc: DocumentImpl<Config> = Document::new(DocumentType::HTML, None);
+        let root = doc.root();
+        let named = |doc: &mut DocumentImpl<Config>| {
+            let mut attributes = Attributes::new();
+            attributes.insert("id".to_owned(), "i".to_owned());
+            attributes.insert("name".to_owned(), "n".to_owned());
+            doc.create_element("a", Some(HTML_NAMESPACE), attributes, Location::default())
+        };
+        let (kept, first, second) = (named(&mut doc), named(&mut doc), named(&mut doc));
+        doc.attach_node(kept, root, None).expect("an a goes in the document");
+        doc.attach_node(second, first, None).expect("an a goes in an a");
+
+        assert!(doc.free_tree(first));
+        assert!(doc.may_name("i") && doc.may_name("n"), "one element still has them");
+        doc.detach_node(kept);
+        assert!(doc.free_tree(kept));
+        assert!(!doc.may_name("i") && !doc.may_name("n"));
     }
 
     #[test]

@@ -339,6 +339,7 @@ fn share_large_body(
         headers,
         body,
         peer_addr,
+        opaque,
         certificates,
     } = outcome
     else {
@@ -352,6 +353,7 @@ fn share_large_body(
             headers,
             body,
             peer_addr,
+            opaque,
             certificates,
         });
     }
@@ -371,6 +373,7 @@ fn share_large_body(
         final_url,
         headers,
         peer_addr,
+        opaque,
         len: len as u64,
         certificates,
     };
@@ -783,14 +786,8 @@ async fn perform_protocol(
     let result = match served.result {
         // A streamed reply carries no certificates; none of the protocols that pin streams.
         FetchResult::Stream { meta, peek_buf, shared } if streaming && certificates.is_empty() => {
-            let head = FetchOutcome::Streaming {
-                status: meta.status,
-                status_text: meta.status_text,
-                final_url: meta.final_url.to_string(),
-                headers: flatten_headers(&meta.headers),
-                peek: peek_buf.as_ref().to_vec(),
-                peer_addr: meta.peer_addr,
-            };
+            let headers = flatten_headers(&meta.headers);
+            let head = streamed_reply(meta, headers, peek_buf.as_ref());
             return match platform::begin_stream(head, None, shared) {
                 Ok(streamed) => Performed::Streaming(streamed),
                 Err(e) => done(FetchOutcome::Error(format!("could not set up a body stream: {e}"))),
@@ -808,15 +805,10 @@ async fn perform_protocol(
         result => result,
     };
     done(match result {
-        FetchResult::Buffered { meta, body } => FetchOutcome::Ok {
-            status: meta.status,
-            status_text: meta.status_text,
-            final_url: meta.final_url.to_string(),
-            headers: flatten_headers(&meta.headers),
-            body: body.to_vec(),
-            peer_addr: meta.peer_addr,
-            certificates,
-        },
+        FetchResult::Buffered { meta, body } => {
+            let headers = flatten_headers(&meta.headers);
+            whole_reply(meta, headers, &body, certificates)
+        }
         FetchResult::Error(NetError::Tls(TlsError {
             message,
             fingerprint: Some(seen),
@@ -940,15 +932,10 @@ async fn perform_inner(
     };
     let reply_headers = |headers: &http::HeaderMap| reply_headers(headers, vaulted);
     match result {
-        Ok(FetchResult::Buffered { meta, body }) => done(FetchOutcome::Ok {
-            status: meta.status,
-            status_text: meta.status_text,
-            final_url: meta.final_url.to_string(),
-            headers: reply_headers(&meta.headers),
-            body: body.to_vec(),
-            peer_addr: meta.peer_addr,
-            certificates: Vec::new(),
-        }),
+        Ok(FetchResult::Buffered { meta, body }) => {
+            let headers = reply_headers(&meta.headers);
+            done(whole_reply(meta, headers, &body, Vec::new()))
+        }
         Ok(FetchResult::Stream { meta, peek_buf, shared }) => {
             // What `Content-Length` promises past the peek, when it says.
             let expected = meta
@@ -956,14 +943,8 @@ async fn perform_inner(
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
                 .map(|len| len.saturating_sub(peek_buf.len() as u64));
-            let head = FetchOutcome::Streaming {
-                status: meta.status,
-                status_text: meta.status_text,
-                final_url: meta.final_url.to_string(),
-                headers: reply_headers(&meta.headers),
-                peek: peek_buf.as_ref().to_vec(),
-                peer_addr: meta.peer_addr,
-            };
+            let headers = reply_headers(&meta.headers);
+            let head = streamed_reply(meta, headers, peek_buf.as_ref());
             match platform::begin_stream(head, expected, shared) {
                 Ok(streamed) => Performed::Streaming(streamed),
                 Err(e) => done(FetchOutcome::Error(format!("could not set up a body stream: {e}"))),
@@ -1061,6 +1042,42 @@ fn failure(e: &NetError) -> FetchOutcome {
     match e {
         NetError::BodyTooLarge { max } => FetchOutcome::TooLarge { max: *max },
         e => FetchOutcome::Error(e.to_string()),
+    }
+}
+
+/// A response whose body is there, as the reply to the broker.
+fn whole_reply(
+    meta: crate::net::types::FetchResultMeta,
+    headers: crate::net::process::protocol::HeaderList,
+    body: &[u8],
+    certificates: Vec<SeenCertificate>,
+) -> FetchOutcome {
+    FetchOutcome::Ok {
+        status: meta.status,
+        status_text: meta.status_text,
+        final_url: meta.final_url.to_string(),
+        headers,
+        body: body.to_vec(),
+        peer_addr: meta.peer_addr,
+        opaque: meta.tainting == gosub_sonar::ResponseTainting::Opaque,
+        certificates,
+    }
+}
+
+/// The head of a response whose body follows in a stream, as the reply to the broker.
+fn streamed_reply(
+    meta: crate::net::types::FetchResultMeta,
+    headers: crate::net::process::protocol::HeaderList,
+    peek: &[u8],
+) -> FetchOutcome {
+    FetchOutcome::Streaming {
+        status: meta.status,
+        status_text: meta.status_text,
+        final_url: meta.final_url.to_string(),
+        headers,
+        peek: peek.to_vec(),
+        peer_addr: meta.peer_addr,
+        opaque: meta.tainting == gosub_sonar::ResponseTainting::Opaque,
     }
 }
 
@@ -1212,5 +1229,44 @@ mod reply_tests {
             ]
         );
         assert_eq!(reply_headers(&headers, false).len(), 4, "not vaulted: all stay");
+    }
+
+    /// Every reply says whether the response is opaque: whole, as the head of a stream, and with
+    /// its body in shared memory.
+    #[test]
+    fn a_reply_says_whether_the_response_is_opaque() {
+        use super::{streamed_reply, whole_reply};
+
+        let meta = |tainting| {
+            let mut meta = crate::net::types::FetchResultMeta::synthetic("https://cdn.test/a.js".parse().unwrap());
+            meta.tainting = tainting;
+            meta
+        };
+        for (tainting, expected) in [
+            (gosub_sonar::ResponseTainting::Opaque, true),
+            (gosub_sonar::ResponseTainting::Basic, false),
+        ] {
+            let whole = whole_reply(meta(tainting), Vec::new(), b";", Vec::new());
+            assert!(matches!(whole, FetchOutcome::Ok { opaque, .. } if opaque == expected));
+            let head = streamed_reply(meta(tainting), Vec::new(), b";");
+            assert!(matches!(head, FetchOutcome::Streaming { opaque, .. } if opaque == expected));
+
+            #[cfg(target_os = "linux")]
+            {
+                use crate::net::process::protocol::FromNet;
+
+                let (ours, theirs) = gosub_ipc::channel::Channel::pair().unwrap();
+                let mut link = gosub_ipc::Endpoint::from_channel(ours).unwrap();
+                let mut broker = gosub_ipc::Endpoint::from_channel(theirs).unwrap();
+                let body = vec![b';'; super::MAX_IN_BAND_BODY + 1];
+                let whole = whole_reply(meta(tainting), Vec::new(), &body, Vec::new());
+                assert!(
+                    super::share_large_body(&mut link.tx, 1, whole).is_none(),
+                    "sent in the reply"
+                );
+                let reply = broker.recv::<FromNet>().unwrap();
+                assert!(matches!(reply, FromNet::SharedReply { opaque, .. } if opaque == expected));
+            }
+        }
     }
 }

@@ -1229,9 +1229,9 @@ mod tests {
         #[derive(Debug)]
         struct Sources(Seen);
         impl gosub_html5::parser::ScriptSource for Sources {
-            fn fetch_blocking(&self, _url: &str) -> Option<String> {
+            fn fetch_blocking(&self, _url: &str) -> Option<gosub_interface::script::FetchedScript> {
                 note(&self.0, "parse");
-                Some("external".to_owned())
+                Some("external".to_owned().into())
             }
         }
 

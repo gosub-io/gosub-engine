@@ -116,7 +116,8 @@ so `getComputedStyle` reports the unresolved form for those. A hovered
 element whose inherited `color` changes leaves its descendants' cached styles stale: subtree
 invalidation compares only custom properties. `<svg>` is on the list of elements that never get
 a computed style, so no selector reaches one. The CSS WPT component stands at 5,010 of 10,369
-subtests (`WPT_ROOT=... make wpt-css`), the property-parsing suites at 10,407 of 22,880
+subtests (`WPT_ROOT=... make wpt-css`). 2,909 of those passes compare `""` with `""` and say
+nothing of the engine (see [wpt.md](wpt.md)), so 2,101 are real. The property-parsing suites stand at 10,407 of 22,880
 (`make wpt-css-parsing`). Most of what the second fails are `-computed` suites: the runner
 lends no layout, so `getComputedStyle` gives `""` there.
 

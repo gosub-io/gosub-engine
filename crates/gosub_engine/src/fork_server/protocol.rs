@@ -874,6 +874,7 @@ pub enum ResourceReply {
         body: Vec<u8>,
         /// Where the body came from after any redirect, when not the URL asked for.
         final_url: Option<String>,
+        opaque: bool,
     },
     Failed(String),
     /// A deferred request the broker is still fetching; render without it.
@@ -886,6 +887,7 @@ pub enum ResourceReply {
         content_type: Option<String>,
         len: u64,
         final_url: Option<String>,
+        opaque: bool,
     },
 }
 

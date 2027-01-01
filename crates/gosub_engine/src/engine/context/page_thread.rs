@@ -466,6 +466,7 @@ mod tests {
             url: "http://test.local/".to_owned(),
             line: 1,
             element: None,
+            muted_errors: false,
         }
     }
 
