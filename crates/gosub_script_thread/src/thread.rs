@@ -159,6 +159,8 @@ struct Shared {
     /// The time limit of the page's scripts, set by its parse. The watch that holds them to it
     /// starts with the host: a page whose scripts never run has nothing to watch.
     limit: std::sync::OnceLock<Duration>,
+    /// Set when the watch starts: one per page.
+    watching: std::sync::OnceLock<()>,
 }
 
 impl Shared {
@@ -236,6 +238,7 @@ impl ScriptThread {
                 next_id: std::sync::atomic::AtomicU64::new(1),
                 make: Mutex::new(Some(make)),
                 limit: std::sync::OnceLock::new(),
+                watching: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -382,11 +385,18 @@ impl Host {
             }
             // after a parse, no script runs unwatched: a watch that cannot start leaves the
             // page without scripts
-            match shared.limit.get() {
-                Some(&limit) => host.and_then(|host| start_watch(shared, limit).map(|()| host)),
-                None => host,
-            }
+            host.and_then(|host| watch(shared).map(|()| host))
         })
+    }
+
+    /// Starts the watch for a host made before the parse set the limit (a script sent to the
+    /// thread first), as [`Host::get`] does for one made after.
+    fn watch_from_the_parse(&mut self, shared: &Arc<Shared>) {
+        if let Some(Ok(_)) = &self.made {
+            if let Err(e) = watch(shared) {
+                self.made = Some(Err(e));
+            }
+        }
     }
 
     /// Drops the host once one of its scripts reached the heap limit
@@ -400,6 +410,18 @@ impl Host {
             )));
         }
     }
+}
+
+/// Starts the page's watch once there are both a host and the limit of its parse, and not
+/// again.
+fn watch(shared: &Arc<Shared>) -> Result<(), ScriptError> {
+    let Some(&limit) = shared.limit.get() else {
+        return Ok(());
+    };
+    if shared.watching.set(()).is_err() {
+        return Ok(());
+    }
+    start_watch(shared, limit)
 }
 
 /// Starts the watch: a thread of its own, as the parse is, that ends a script of the parse or
@@ -507,6 +529,7 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>, lender: &Lend
                 (job.reply)(result);
             }
             Work::Parse(job) => {
+                host.borrow_mut().watch_from_the_parse(shared);
                 (job.parse)(Box::new(ParseHost {
                     host: Rc::clone(&host),
                     shared: Arc::clone(shared),
@@ -1502,6 +1525,23 @@ mod tests {
             .await;
         assert!(ran.is_ok(), "{ran:?}");
         assert_eq!(Arc::weak_count(&shared), held + 1, "a page with scripts is not watched");
+    }
+
+    /// A host made before the parse, for a script sent to the thread first, is watched from
+    /// the parse on: a runaway script of the parse is ended.
+    #[tokio::test]
+    async fn a_host_made_before_the_parse_is_watched_from_the_parse_on() {
+        let (thread, _) = stub_thread();
+        let first = thread.execute("1".to_owned(), ScriptOrigin::default(), LONG).await;
+        assert!(first.is_ok(), "{first:?}");
+        let (source, _) = document_scripts(thread, Duration::from_millis(100));
+        let spun = tokio::time::timeout(
+            Duration::from_secs(10),
+            parse_with(&source, |host| host.execute("spin", &ScriptOrigin::default())),
+        )
+        .await
+        .expect("the parse's runaway script was not ended");
+        assert_eq!(spun.map_err(|e| e.kind), Err(ScriptErrorKind::Terminated));
     }
 
     /// A parse that runs a script brings the watch with it.
