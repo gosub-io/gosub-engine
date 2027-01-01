@@ -284,6 +284,8 @@ mod tests {
             ("dns.remote.doh.url", url),
             ("dns.remote.bootstrap", "127.0.0.1"),
             ("dns.remote.fallback", "ask"),
+            // Windows reports the refusal only after about 2 s.
+            ("dns.remote.timeout", "5"),
         ]);
         let mut config = settings.config();
         assert!(config.errors().is_empty(), "{:?}", config.errors());

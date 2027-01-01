@@ -210,6 +210,15 @@ fn remote(port: u16, ca: &[u8], doh: bool, bootstrap: &[IpAddr], fallback: Fallb
     }
 }
 
+/// `remote` at a [`closed_port`], in a test that tells the refusal from a timeout: Windows
+/// reports a refusal only after about 2 s.
+fn refusing(remote: Remote) -> Remote {
+    Remote {
+        timeout: Duration::from_secs(5),
+        ..remote
+    }
+}
+
 const LOOPBACK: &[IpAddr] = &[IpAddr::V4(Ipv4Addr::LOCALHOST)];
 
 /// Both loopback addresses, for a server on each (`both_loopbacks`).
