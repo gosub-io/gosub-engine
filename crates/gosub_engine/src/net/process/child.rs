@@ -12,6 +12,7 @@ use crate::net::process::protocol::{
     RequestTag, SeenCertificate, ToNet,
 };
 use crate::net::protocols::known_hosts::CertPin;
+use crate::net::resettable_fetcher::ResettableFetcher;
 use crate::net::ssrf::{AddressSpace, ProxyNames};
 use crate::net::types::{FetchRequest, FetchResult, NetError, RequestBody};
 use crate::zone::DnsCache;
@@ -146,7 +147,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                 attached: Arc::clone(&attached),
             }),
         )
-        .map(Arc::new)
+        .map(ResettableFetcher::new)
     };
     // One fetcher per address space a document can be in (see `net::ssrf`):
     // loopback reaches anything the user navigates to, local refuses loopback,
@@ -174,13 +175,13 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
             }
         }
     }
-    let fetchers: HashMap<(AddressSpace, DnsCache), Arc<Fetcher>> = fetchers.into_iter().collect();
+    let fetchers: HashMap<(AddressSpace, DnsCache), ResettableFetcher> = fetchers.into_iter().collect();
 
     let shutdown = CancellationToken::new();
     // `run` opens each queue as it is called, before the loops are handed to the runtime.
     let loops: Vec<_> = fetchers
         .values()
-        .map(|fetcher| fetcher.clone().run(shutdown.clone()))
+        .map(|fetcher| fetcher.get().run(shutdown.clone()))
         .collect();
     runtime.spawn(async move {
         futures_util::future::join_all(loops).await;
@@ -217,7 +218,8 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                 }
             }
             // Requests in flight finish on their connection and their resolver; the next
-            // ones resolve again, through the new one.
+            // ones resolve again, through the new one. A fetcher that cannot drop its
+            // connections now does it before its next request.
             ToNet::Dns(config) => {
                 dns.replace(settings.dns_chains(&config, Some(asker.clone())));
                 for fetcher in fetchers.values() {
@@ -252,7 +254,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                 let previews = Arc::clone(&previews);
                 let fetcher = fetchers
                     .get(&(fetch.reach, fetch.dns_cache))
-                    .cloned()
+                    .map(ResettableFetcher::get)
                     .ok_or_else(|| unusable_proxy.clone().unwrap_or_default());
                 let link_tx = link_tx.clone();
                 let cancels = cancels.clone();

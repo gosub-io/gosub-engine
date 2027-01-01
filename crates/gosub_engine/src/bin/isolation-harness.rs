@@ -1196,14 +1196,18 @@ fn doh_config(url: &str) -> Result<gosub_dns::DnsConfig, String> {
 ///   the new table;
 /// - `large`: as `moved`, with names behind `a.test` that are over the message limit together.
 ///   The process starts, and takes the new table without a respawn.
+/// - `reset-fails <link>` (Linux): the trust store, a symlink that `SSL_CERT_FILE` names too,
+///   is gone while the table moves `a.test`, so no fetcher can drop its connections. Once it
+///   is back, the next request through each fetcher goes to the new address.
 fn dns_live() -> i32 {
     use gosub_engine::net::process::client::{NetProcess, Outbound};
     use gosub_engine::net::process::protocol::FetchOutcome;
     use gosub_engine::net::ssrf::AddressSpace;
 
     let variant = std::env::args().nth(2).unwrap_or_default();
-    if !["moved", "blocked", "respawn", "large"].contains(&variant.as_str()) {
-        eprintln!("unknown variant {variant:?}; one of moved, blocked, respawn, large");
+    let known = ["moved", "blocked", "respawn", "large"].contains(&variant.as_str());
+    if !known && !(cfg!(target_os = "linux") && variant == "reset-fails") {
+        eprintln!("unknown variant {variant:?}; one of moved, blocked, respawn, large, reset-fails");
         return 2;
     }
     let (v4, v6) = match loopback_pair() {
@@ -1250,10 +1254,11 @@ fn dns_live() -> i32 {
         eprintln!("could not start a runtime");
         return 1;
     };
-    let get = |net: &NetProcess| {
+    let get_by = |net: &NetProcess, dns_cache: gosub_engine::zone::DnsCache| {
         let cancel = tokio_util::sync::CancellationToken::new();
         let out = Outbound {
             reach: AddressSpace::Loopback,
+            dns_cache,
             ..Outbound::get(format!("http://a.test:{port}/"))
         };
         match runtime.block_on(net.fetch(out, &cancel, None)).outcome {
@@ -1261,6 +1266,7 @@ fn dns_live() -> i32 {
             other => Err(format!("{other:?}")),
         }
     };
+    let get = |net: &NetProcess| get_by(net, gosub_engine::zone::DnsCache::Shared);
 
     let result = (|| -> Result<String, String> {
         if get(&net)? != "first" {
@@ -1292,6 +1298,41 @@ fn dns_live() -> i32 {
                     Err(e) => Ok(format!("a.test is blocked: {e}")),
                     Ok(body) => Err(format!("a blocked a.test still loaded ({body})")),
                 }
+            }
+            #[cfg(target_os = "linux")]
+            "reset-fails" => {
+                use gosub_engine::zone::DnsCache::{Off, Shared};
+                let expect = |dns_cache, body: &str, when: &str| match get_by(&net, dns_cache)? {
+                    got if got == body => Ok(()),
+                    got => Err(format!("{when}: {got} answered, not {body} ({dns_cache:?})")),
+                };
+                let link = std::env::args().nth(3).ok_or("no link to the trust store given")?;
+                let io = |e: std::io::Error| format!("{link}: {e}");
+                let store = std::fs::read_link(&link).map_err(io)?;
+                let take_away = || std::fs::remove_file(&link).map_err(io);
+                let put_back = || std::os::unix::fs::symlink(&store, &link).map_err(io);
+
+                expect(Off, "first", "at the start")?;
+                take_away()?;
+                net.set_dns(config("a.test=::1"));
+                expect(Shared, "first", "no trust store")?;
+                expect(Shared, "first", "no trust store, second try")?;
+                put_back()?;
+                expect(Shared, "second", "the trust store is back")?;
+                take_away()?;
+                expect(Shared, "second", "nothing left to reset")?;
+                expect(Off, "first", "no trust store, the other fetcher")?;
+                put_back()?;
+                expect(Off, "second", "the trust store is back, the other fetcher")?;
+                take_away()?;
+                net.set_dns(config("a.test=127.0.0.1"));
+                expect(Shared, "second", "moved again, no trust store")?;
+                put_back()?;
+                expect(Shared, "first", "moved again, the trust store is back")?;
+                net.set_dns(config("a.test=::1"));
+                expect(Shared, "second", "moved with a trust store")?;
+                expect(Off, "second", "moved with a trust store")?;
+                Ok("every fetcher dropped its connections once it could".into())
             }
             _ => {
                 net.set_dns(config("a.test=::1"));
