@@ -1160,6 +1160,25 @@ async fn finished(events: &mut EngineEvents, url: &str) -> Result<(), String> {
     next_engine_event(events, deadline, url, done).await.map(|_| ())
 }
 
+/// Whether the broker logged that the hosts file was cut for the network process.
+struct HostsCut(std::sync::atomic::AtomicBool);
+
+static HOSTS_CUT: HostsCut = HostsCut(std::sync::atomic::AtomicBool::new(false));
+
+impl log::Log for HostsCut {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        if record.args().to_string().contains("the hosts file does not fit") {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 /// The DoH settings of the network process scenarios, for a server at `url`, with no
 /// fallback.
 fn doh_config(url: &str) -> Result<gosub_dns::DnsConfig, String> {
@@ -1194,7 +1213,9 @@ fn doh_config(url: &str) -> Result<gosub_dns::DnsConfig, String> {
 /// - `blocked`: the table then blocks `a.test`, and the next request fails;
 /// - `respawn`: the table points at ::1 and the process is ended; the respawned one keeps
 ///   the new table;
-/// - `large`: as `moved`, with names behind `a.test` that are over the message limit together.
+/// - `large`: as `moved`, with names behind `a.test`, and a hosts file, that are over the
+///   message limit together. Names come from the hosts file too, the broker logs that it was
+///   cut, and a respawned process is sent both again.
 ///   The process starts, and takes the new table without a respawn.
 /// - `reset-fails <link>` (Linux): the trust store, a symlink that `SSL_CERT_FILE` names too,
 ///   is gone while the table moves `a.test`, so no fetcher can drop its connections. Once it
@@ -1229,16 +1250,42 @@ fn dns_live() -> i32 {
     } else {
         String::new()
     };
+    let hosts = match variant.as_str() {
+        "large" => [
+            b"127.0.0.1 h.test\n".as_slice(),
+            // Comments: a long list of names takes a debug build too long to load.
+            &b"# a comment line\n".repeat(8 * 1024 * 1024 / 17 - 1),
+        ]
+        .concat(),
+        _ => Vec::new(),
+    };
     let config = |table: &str| {
         gosub_dns::DnsConfig::from_settings_and_files(
             |key| match key {
                 "dns.local.enabled" => "true".to_string(),
                 "dns.local.table" => format!("{table}{more}"),
+                "dns.mode" if variant == "large" => "nameservers".to_string(),
+                "dns.remote.nameservers" if variant == "large" => "192.0.2.1".to_string(),
+                "dns.remote.timeout" if variant == "large" => "2".to_string(),
+                "dns.remote.retries" if variant == "large" => "1".to_string(),
+                "dns.remote.use_hosts_file" if variant == "large" => "true".to_string(),
                 _ => String::new(),
             },
-            |_| Ok(Vec::new()),
+            |_| Ok(hosts.clone()),
         )
     };
+    if variant == "large" {
+        let errors = config("a.test=127.0.0.1").errors().to_vec();
+        if !errors.is_empty() {
+            eprintln!("the DNS settings have errors: {errors:?}");
+            return 1;
+        }
+        if log::set_logger(&HOSTS_CUT).is_err() {
+            eprintln!("a logger is already installed");
+            return 1;
+        }
+        log::set_max_level(log::LevelFilter::Warn);
+    }
     let settings = gosub_engine::net::FetcherSettings {
         dns: config("a.test=127.0.0.1"),
         ..gosub_engine::net::FetcherSettings::default()
@@ -1281,15 +1328,43 @@ fn dns_live() -> i32 {
                 }
             }
             "large" => {
+                let cut = || HOSTS_CUT.0.swap(false, std::sync::atomic::Ordering::Relaxed);
+                if !cut() {
+                    return Err("the cut at the start was not logged".into());
+                }
                 let pid = net.pid();
                 net.set_dns(config("a.test=::1"));
+                if !cut() {
+                    return Err("the cut on the change was not logged".into());
+                }
                 let body = get(&net)?;
                 if net.pid() != pid {
                     return Err("the network process was respawned".into());
                 }
-                match body.as_str() {
-                    "second" => Ok("a.test moved to ::1 in a large table".into()),
-                    other => Err(format!("a.test still answered from 127.0.0.1 ({other})")),
+                if body != "second" {
+                    return Err(format!("a.test still answered from 127.0.0.1 ({body})"));
+                }
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let out = Outbound {
+                    reach: AddressSpace::Loopback,
+                    ..Outbound::get(format!("http://h.test:{port}/"))
+                };
+                match runtime.block_on(net.fetch(out, &cancel, None)).outcome {
+                    FetchOutcome::Ok { status: 200, .. } => {}
+                    other => return Err(format!("h.test did not come from the hosts file: {other:?}")),
+                }
+                net.condemn();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while net.is_alive() {
+                    if std::time::Instant::now() > deadline {
+                        return Err("the broker did not notice the kill".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                net.ensure_alive();
+                match get(&net)?.as_str() {
+                    "second" => Ok("a.test moved to ::1 in a large table, also after a respawn".into()),
+                    other => Err(format!("the respawned process went back to 127.0.0.1 ({other})")),
                 }
             }
             "blocked" => {

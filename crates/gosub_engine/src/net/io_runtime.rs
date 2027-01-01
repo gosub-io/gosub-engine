@@ -240,7 +240,7 @@ impl IoRouter {
     }
 
     /// A router resolving through `dns`, built from `dns_config`; the network process is
-    /// handed the same configuration.
+    /// handed the same configuration, its hosts file cut where it does not fit the message.
     fn build(
         engine_ctx: Arc<EngineContext>,
         dns: gosub_dns::Chains,

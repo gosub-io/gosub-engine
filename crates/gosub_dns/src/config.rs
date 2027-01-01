@@ -450,13 +450,13 @@ impl DnsConfig {
 
     /// Takes at least `by` bytes off the end of the hosts file, in whole lines, with a warning:
     /// for a configuration too large to send. A hosts file shorter than that stays whole, as
-    /// cutting it does not help.
-    pub fn shorten_hosts(&mut self, by: usize) {
+    /// cutting it does not help. Whether it was cut; the warning is then the last one.
+    pub fn shorten_hosts(&mut self, by: usize) -> bool {
         let Some(hosts) = &mut self.remote.hosts else {
-            return;
+            return false;
         };
         let Some(max) = hosts.len().checked_sub(by) else {
-            return;
+            return false;
         };
         cut_at_line(hosts, max);
         let end = hosts.len();
@@ -466,6 +466,7 @@ impl DnsConfig {
             "dns.remote.use_hosts_file",
             format!("the hosts file does not fit next to the other DNS settings; only its first {end} bytes are used"),
         ));
+        true
     }
 
     /// Trust `der`, a certificate, instead of the platform's trust store when checking the
@@ -947,7 +948,7 @@ pub(crate) mod tests {
             ("192.0.2.9 h.test\n192.0.2.9 i.test\n", 1, "192.0.2.9 h.test\n"),
         ] {
             let mut config = settings.config_with(&[(hosts.as_str(), contents)], &Mutex::default());
-            config.shorten_hosts(by);
+            assert_eq!(config.shorten_hosts(by), contents != kept);
             assert_eq!(config.remote.hosts.as_deref(), Some(kept.as_bytes()));
             assert_eq!(
                 config.warnings().is_empty(),
