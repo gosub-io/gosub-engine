@@ -9,9 +9,12 @@ use std::sync::Arc;
 const SETTING: &str = "dns.local.table";
 
 /// Entries after this many are left out. The table goes to the network process in one
-/// message, capped at 16 MiB; 100000 entries of normal names take 3 to 5 MiB. Very long names
-/// can still go over.
+/// message, capped at 16 MiB; 100000 entries of normal names take 3 to 5 MiB.
 const MAX_ENTRIES: usize = 100_000;
+
+/// How long the names in the table may be together, in bytes. A name that does not fit is
+/// left out.
+const MAX_NAMES_LEN: usize = 8 * 1024 * 1024;
 
 /// What a table entry resolves to.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -31,8 +34,9 @@ pub struct OverrideTable {
 }
 
 impl OverrideTable {
-    /// Parses `dns.local.table`: comma-separated `name=address` entries. Bad entries, and
-    /// entries after the first [`MAX_ENTRIES`], are skipped and reported as warnings.
+    /// Parses `dns.local.table`: comma-separated `name=address` entries. Bad entries,
+    /// entries after the first [`MAX_ENTRIES`] and names over [`MAX_NAMES_LEN`] are skipped
+    /// and reported as warnings.
     pub(crate) fn parse(text: &str) -> (OverrideTable, Vec<SettingError>) {
         let mut warnings = Vec::new();
         let mut warn = |entry: &str, problem: &str| {
@@ -43,6 +47,8 @@ impl OverrideTable {
         let mut names: Vec<(Key, (bool, Vec<IpAddr>))> = Vec::new();
         let mut index: HashMap<Key, usize> = HashMap::new();
         let mut seen: HashSet<(usize, IpAddr)> = HashSet::new();
+        let mut names_len = 0;
+        let mut too_long = 0;
         let mut entries = text.split(',').map(str::trim).filter(|e| !e.is_empty());
         for entry in entries.by_ref().take(MAX_ENTRIES) {
             let Some((name, addr)) = entry.split_once('=') else {
@@ -68,10 +74,19 @@ impl OverrideTable {
                     }
                 }
             };
-            let at = *index.entry(key.clone()).or_insert_with(|| {
-                names.push((key, (false, Vec::new())));
-                names.len() - 1
-            });
+            let at = match index.get(&key) {
+                Some(&at) => at,
+                None if names_len + key.1.len() > MAX_NAMES_LEN => {
+                    too_long += 1;
+                    continue;
+                }
+                None => {
+                    names_len += key.1.len();
+                    names.push((key.clone(), (false, Vec::new())));
+                    index.insert(key, names.len() - 1);
+                    names.len() - 1
+                }
+            };
             let (blocked, addrs) = &mut names[at].1;
             match addr {
                 None => *blocked = true,
@@ -83,12 +98,6 @@ impl OverrideTable {
             }
         }
         let skipped = entries.count();
-        if skipped > 0 {
-            warnings.push(SettingError::new(
-                SETTING,
-                format!("only the first {MAX_ENTRIES} entries are used; {skipped} more are left out"),
-            ));
-        }
 
         let mut table = OverrideTable::default();
         for ((wildcard, name), (blocked, addrs)) in names {
@@ -97,10 +106,7 @@ impl OverrideTable {
                 (false, false) => Target::Addrs(addrs),
                 _ => {
                     let shown = if wildcard { format!("*.{name}") } else { name.clone() };
-                    warnings.push(SettingError::new(
-                        SETTING,
-                        format!("'{shown}' is left out: it is both blocked and given an address"),
-                    ));
+                    warn(&shown, "it is both blocked and given an address");
                     continue;
                 }
             };
@@ -109,6 +115,19 @@ impl OverrideTable {
             } else {
                 table.exact.insert(name, target);
             }
+        }
+        crate::config::list_first(&mut warnings, SETTING);
+        if too_long > 0 {
+            warnings.push(SettingError::new(
+                SETTING,
+                format!("the names are over 8 MiB together; entries that do not fit and are left out: {too_long}"),
+            ));
+        }
+        if skipped > 0 {
+            warnings.push(SettingError::new(
+                SETTING,
+                format!("only the first {MAX_ENTRIES} entries are used; {skipped} more are left out"),
+            ));
         }
         (table, warnings)
     }
@@ -247,6 +266,7 @@ impl Resolver for Overrides {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::MAX_LISTED;
     use crate::lookup;
     use crate::testing::{ips, Fake};
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -511,6 +531,108 @@ mod tests {
         let past = format!("n{MAX_ENTRIES}.test");
         lookup(&dns, &past, Purpose::Page).await.unwrap();
         assert_eq!(upstream.asked(), [past]);
+    }
+
+    fn problems(warnings: &[SettingError]) -> Vec<&str> {
+        warnings.iter().map(|w| w.problem.as_str()).collect()
+    }
+
+    /// The names stop at the byte limit, before the entry limit. A name in the table already
+    /// takes no more room, so a block for it still counts.
+    #[test]
+    fn names_over_the_byte_limit_are_left_out() {
+        // 200 bytes each.
+        let name = |i: usize| format!("{i:06}{}.test", "a".repeat(189));
+        let mut entries: Vec<String> = (0..MAX_ENTRIES - 1).map(|i| format!("{}=127.0.0.1", name(i))).collect();
+        entries.push(format!("{}=", name(0)));
+        let (table, warnings) = OverrideTable::parse(&entries.join(","));
+        let fit = MAX_NAMES_LEN / 200;
+        assert_eq!(
+            problems(&warnings),
+            [
+                format!("'{}' is left out: it is both blocked and given an address", name(0)),
+                format!(
+                    "the names are over 8 MiB together; entries that do not fit and are left out: {}",
+                    MAX_ENTRIES - 1 - fit
+                ),
+            ]
+        );
+        assert_eq!(table.exact.len(), fit - 1);
+        assert!(table.exact.contains_key(&name(fit - 1)));
+        assert!(!table.exact.contains_key(&name(fit)));
+    }
+
+    /// A name over the limit on its own does not take the entries after it along.
+    #[test]
+    fn a_huge_name_is_left_out_alone() {
+        for name in [
+            "a".repeat(18 * 1024 * 1024),
+            format!("*.{}", "a.".repeat(9 * 1024 * 1024)),
+        ] {
+            let (table, warnings) = OverrideTable::parse(&format!("{name}=,ads.test="));
+            assert_eq!(
+                problems(&warnings),
+                ["the names are over 8 MiB together; entries that do not fit and are left out: 1"]
+            );
+            assert_eq!(table, OverrideTable::parse("ads.test=").0);
+        }
+    }
+
+    /// What counts is the name as it is kept: U+338F is three bytes and becomes `kg`, U+4F8B
+    /// is three and becomes `xn--fsq`.
+    #[test]
+    fn names_count_as_they_are_kept() {
+        for (room, name, kept) in [(2, "\u{338f}", 1), (3, "\u{4f8b}", 0)] {
+            let long = "a".repeat(MAX_NAMES_LEN - room);
+            let (table, warnings) = OverrideTable::parse(&format!("{long}=,{name}="));
+            assert_eq!(table.exact.len(), 1 + kept, "{name}");
+            assert_eq!(warnings.len(), 1 - kept, "{name}");
+        }
+    }
+
+    /// A list of a few MiB goes whole.
+    #[test]
+    fn a_normal_block_list_is_kept_whole() {
+        let entries: Vec<String> = (0..MAX_ENTRIES)
+            .map(|i| format!("ads{i:06}.metrics.tracker-network.example.com="))
+            .collect();
+        let text = entries.join(",");
+        assert!(text.len() > 4 * 1024 * 1024);
+        let (table, warnings) = OverrideTable::parse(&text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(table.exact.len(), MAX_ENTRIES);
+    }
+
+    /// Many refused entries are counted, and a long one is quoted in part.
+    #[test]
+    fn warnings_stay_short() {
+        let refused: Vec<String> = (0..MAX_ENTRIES).map(|i| format!("{i:06}{}", "j".repeat(149))).collect();
+        let (_, warnings) = OverrideTable::parse(&refused.join(","));
+        assert_eq!(warnings.len(), MAX_LISTED + 1);
+        assert_eq!(
+            warnings[0].problem,
+            format!("'{}' is left out: not name=address", refused[0])
+        );
+        assert_eq!(
+            warnings[MAX_LISTED].problem,
+            format!("{} more like these are not listed", MAX_ENTRIES - MAX_LISTED)
+        );
+
+        // Three bytes a character: with one byte in front the cuts fall inside one.
+        for front in ["", "a"] {
+            let entry = format!("{front}{}", "\u{4f8b}".repeat(6 * 1024 * 1024));
+            let (_, warnings) = OverrideTable::parse(&entry);
+            let [warning] = &warnings[..] else {
+                panic!("{} warnings", warnings.len());
+            };
+            assert!(warning.problem.len() <= 520, "{}", warning.problem.len());
+            assert!(warning.problem.starts_with(&format!("'{front}\u{4f8b}")), "{warning}");
+            assert!(warning.problem.contains("\u{4f8b}...\u{4f8b}"), "{warning}");
+            assert!(
+                warning.problem.ends_with("' is left out: not name=address"),
+                "{warning}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -17,7 +17,7 @@ pub fn fetcher_config_from(cfg: &gosub_config::Config) -> FetcherConfig {
 pub(crate) fn dns_config_from(cfg: &gosub_config::Config, files: &gosub_dns::SystemFiles) -> gosub_dns::DnsConfig {
     // `value_string` because `get_string` warns on a setting that is not a string, and
     // dns.local.* are a bool and a map.
-    gosub_dns::DnsConfig::from_settings_in(
+    let dns = gosub_dns::DnsConfig::from_settings_in(
         |key| match cfg.get(key) {
             Ok(Some(value)) => value.value_string(),
             Ok(None) => String::new(),
@@ -27,7 +27,26 @@ pub(crate) fn dns_config_from(cfg: &gosub_config::Config, files: &gosub_dns::Sys
             }
         },
         files,
-    )
+    );
+    #[cfg(feature = "process-isolation")]
+    let dns = fit_message(dns);
+    dns
+}
+
+/// Kept free in the message that carries the DNS configuration, for the other settings in it.
+#[cfg(feature = "process-isolation")]
+const OTHER_SETTINGS_LEN: u64 = 1024 * 1024;
+
+/// Shortens the hosts file in `dns` until the network process can be sent it, at its start and
+/// on a later change. The override table is bounded where it is read.
+#[cfg(feature = "process-isolation")]
+fn fit_message(mut dns: gosub_dns::DnsConfig) -> gosub_dns::DnsConfig {
+    let max = u64::from(gosub_ipc::MAX_FRAME_LEN) - OTHER_SETTINGS_LEN;
+    match gosub_ipc::frame_len(&dns) {
+        Ok(len) if len > max => dns.shorten_hosts((len - max) as usize),
+        _ => {}
+    }
+    dns
 }
 
 /// What the `net.*` and `dns.*` settings set on a fetcher, as read from the settings store.
@@ -583,6 +602,97 @@ mod settings_tests {
         let dns = FetcherSettings::from_config(&cfg).dns;
         let errors: Vec<String> = dns.errors().iter().map(ToString::to_string).collect();
         assert_eq!(errors, ["dns.mode: 'doq' is not a mode this engine has"]);
+    }
+
+    /// The DNS configuration read from `table` and, in `mode`, from `hosts`.
+    #[cfg(feature = "process-isolation")]
+    fn dns_from(mode: &str, table: &str, hosts: &[u8]) -> gosub_dns::DnsConfig {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = gosub_dns::SystemFiles {
+            resolv_conf: tmp.path().join("resolv.conf"),
+            hosts: tmp.path().join("hosts"),
+        };
+        std::fs::write(&files.hosts, hosts).unwrap();
+        let cfg = default_config();
+        for (key, value) in [
+            ("dns.mode", Setting::String(mode.into())),
+            ("dns.local.table", Setting::Map(vec![table.into()])),
+            ("dns.remote.nameservers", Setting::Map(vec!["192.0.2.1".into()])),
+            (
+                "dns.remote.doh.url",
+                Setting::String("https://192.0.2.1/dns-query".into()),
+            ),
+        ] {
+            cfg.set_transient(key, value).unwrap();
+        }
+        let dns = dns_config_from(&cfg, &files);
+        assert!(dns.errors().is_empty(), "{:?}", dns.errors());
+        dns
+    }
+
+    /// Whether the network process can be sent `dns`, at its start and later.
+    #[cfg(feature = "process-isolation")]
+    fn fits(dns: &gosub_dns::DnsConfig) -> bool {
+        use crate::net::process::protocol::ToNet;
+        let settings = FetcherSettings::with_dns(&default_config(), dns.clone());
+        let (mut broker, _child) = gosub_ipc::local_pair();
+        broker.send(&ToNet::Configure(Box::new(settings))).is_ok()
+            && broker.send(&ToNet::Dns(Box::new(dns.clone()))).is_ok()
+    }
+
+    /// A full override table and a full hosts file are over the message limit together: the
+    /// hosts file is cut, at a line, and the table is not.
+    #[cfg(feature = "process-isolation")]
+    #[test]
+    fn a_hosts_file_is_cut_to_fit_the_message_next_to_the_table() {
+        // 83 bytes a name, just under what the table takes.
+        let table: Vec<String> = (0..100_000)
+            .map(|i| format!("{i:06}.{}test=", "a.".repeat(36)))
+            .collect();
+        let table = table.join(",");
+        let alone = dns_from("system", &table, b"");
+        assert!(alone.warnings().is_empty(), "{:?}", alone.warnings());
+        // Not UTF-8 either: the cut is at a line whatever is in it.
+        let line = b"192.0.2.9 h\xe9.test \xc3\xa9.test\n";
+        let hosts = line.repeat(8 * 1024 * 1024 / line.len());
+        for mode in ["nameservers", "doh"] {
+            let dns = dns_from(mode, &table, &hosts);
+            assert!(fits(&dns), "{mode}");
+            assert_eq!(dns.overrides, alone.overrides, "{mode}");
+            let [warning] = dns.warnings() else {
+                panic!("{mode}: {:?}", dns.warnings());
+            };
+            assert_eq!(warning.setting, "dns.remote.use_hosts_file");
+            let kept: usize = warning
+                .problem
+                .split_once("its first ")
+                .and_then(|(_, rest)| rest.split_once(' '))
+                .unwrap()
+                .0
+                .parse()
+                .unwrap();
+            assert_eq!(kept % line.len(), 0, "{mode}: cut inside a line");
+            // No more than needed: what is left free is less than a line.
+            let max = u64::from(gosub_ipc::MAX_FRAME_LEN) - OTHER_SETTINGS_LEN;
+            assert!(
+                gosub_ipc::frame_len(&dns).unwrap() > max - line.len() as u64,
+                "{mode}: {kept}"
+            );
+        }
+    }
+
+    /// A block list of a normal size and a full hosts file both go whole.
+    #[cfg(feature = "process-isolation")]
+    #[test]
+    fn a_normal_block_list_leaves_the_hosts_file_whole() {
+        let table: Vec<String> = (0..100_000)
+            .map(|i| format!("ads{i:06}.tracker.example.com="))
+            .collect();
+        let hosts = b"192.0.2.9 h.test\n".repeat(8 * 1024 * 1024 / 17);
+        let dns = dns_from("nameservers", &table.join(","), &hosts);
+        assert!(dns.warnings().is_empty(), "{:?}", dns.warnings());
+        assert!(gosub_ipc::frame_len(&dns).unwrap() > hosts.len() as u64);
+        assert!(fits(&dns));
     }
 
     /// Remembers which keys were asked for.

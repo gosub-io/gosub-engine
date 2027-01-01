@@ -1193,15 +1193,17 @@ fn doh_config(url: &str) -> Result<gosub_dns::DnsConfig, String> {
 ///   over the pooled connection;
 /// - `blocked`: the table then blocks `a.test`, and the next request fails;
 /// - `respawn`: the table points at ::1 and the process is ended; the respawned one keeps
-///   the new table.
+///   the new table;
+/// - `large`: as `moved`, with names behind `a.test` that are over the message limit together.
+///   The process starts, and takes the new table without a respawn.
 fn dns_live() -> i32 {
     use gosub_engine::net::process::client::{NetProcess, Outbound};
     use gosub_engine::net::process::protocol::FetchOutcome;
     use gosub_engine::net::ssrf::AddressSpace;
 
     let variant = std::env::args().nth(2).unwrap_or_default();
-    if !["moved", "blocked", "respawn"].contains(&variant.as_str()) {
-        eprintln!("unknown variant {variant:?}; one of moved, blocked, respawn");
+    if !["moved", "blocked", "respawn", "large"].contains(&variant.as_str()) {
+        eprintln!("unknown variant {variant:?}; one of moved, blocked, respawn, large");
         return 2;
     }
     let (v4, v6) = match loopback_pair() {
@@ -1217,11 +1219,17 @@ fn dns_live() -> i32 {
     };
     let first = serve_tagged(v4, "first");
     serve_tagged(v6, "second");
+    let more: String = if variant == "large" {
+        let rest = "a".repeat(190);
+        (0..100_000).map(|i| format!(",{i:06}{rest}.test=")).collect()
+    } else {
+        String::new()
+    };
     let config = |table: &str| {
         gosub_dns::DnsConfig::from_settings_and_files(
             |key| match key {
                 "dns.local.enabled" => "true".to_string(),
-                "dns.local.table" => table.to_string(),
+                "dns.local.table" => format!("{table}{more}"),
                 _ => String::new(),
             },
             |_| Ok(Vec::new()),
@@ -1263,6 +1271,18 @@ fn dns_live() -> i32 {
                 net.set_dns(config("a.test=::1"));
                 match get(&net)?.as_str() {
                     "second" => Ok(format!("a.test moved to ::1; 127.0.0.1 saw {first:?} requests")),
+                    other => Err(format!("a.test still answered from 127.0.0.1 ({other})")),
+                }
+            }
+            "large" => {
+                let pid = net.pid();
+                net.set_dns(config("a.test=::1"));
+                let body = get(&net)?;
+                if net.pid() != pid {
+                    return Err("the network process was respawned".into());
+                }
+                match body.as_str() {
+                    "second" => Ok("a.test moved to ::1 in a large table".into()),
                     other => Err(format!("a.test still answered from 127.0.0.1 ({other})")),
                 }
             }
