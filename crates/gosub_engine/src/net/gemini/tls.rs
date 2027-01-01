@@ -99,6 +99,7 @@ speak only 1.2, over which it would not be encrypted)",
     // rustls speaks is, is still held to it.
     if pin.is_some_and(|pin| *pin != certificate) {
         return Err(NetError::Tls(TlsError {
+            record: None,
             kind: TlsErrorKind::InvalidCertificate,
             host: host.to_string(),
             message: format!("{host}:{port} showed another certificate than the pinned one, unsigned"),
@@ -117,6 +118,7 @@ speak only 1.2, over which it would not be encrypted)",
 fn failure(host: &str, port: u16, pin: Option<&CertPin>, seen: Option<CertPin>, e: std::io::Error) -> NetError {
     let tls = |kind, message, fingerprint| {
         NetError::Tls(TlsError {
+            record: None,
             kind,
             host: host.to_string(),
             message,

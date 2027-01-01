@@ -108,7 +108,8 @@ pub enum SecurityOutcome {
         kind: TlsFailureKind,
         /// The host the handshake was with.
         host: String,
-        /// The SHA-256 of the certificate the server presented, when it presented one.
+        /// The SHA-256 of the new certificate, when a `gemini://` server showed another one than
+        /// the pinned one. `None` for any other failure.
         fingerprint: Option<[u8; 32]>,
     },
     /// Refused by policy before it was sent.
@@ -766,6 +767,7 @@ mod tests {
         rec.on_event(NetEvent::TlsFailed {
             url: url("https://bad.test/landing"),
             error: TlsError {
+                record: None,
                 kind: TlsErrorKind::UnknownIssuer,
                 host: "bad.test".into(),
                 message: "self-signed".into(),
@@ -977,6 +979,7 @@ mod tests {
         sub.on_event(NetEvent::TlsFailed {
             url: url("https://bad.test/d.js"),
             error: TlsError {
+                record: None,
                 kind: TlsErrorKind::Expired,
                 host: "bad.test".into(),
                 message: "expired".into(),

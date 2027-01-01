@@ -730,6 +730,7 @@ fn dispatch_to_net_process(
                 // Checked for form where the reply was received (`plausible_reply`).
                 let seen = crate::net::protocols::known_hosts::CertPin::parse(&seen).map(|pin| pin.digest());
                 FetchResult::Error(crate::net::types::NetError::Tls(gosub_sonar::net::tls::TlsError {
+                    record: None,
                     kind: gosub_sonar::net::tls::TlsErrorKind::InvalidCertificate,
                     host,
                     message,

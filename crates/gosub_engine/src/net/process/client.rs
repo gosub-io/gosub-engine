@@ -2493,6 +2493,9 @@ mod tests {
                 host: "site.test".into(),
                 elapsed_us: 1,
                 addr_count: 1,
+                addrs: vec!["192.0.2.1:0".parse().unwrap()],
+                source: None,
+                cached: false,
             });
         }
         let seen = seen.0.lock();
