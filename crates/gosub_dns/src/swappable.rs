@@ -21,7 +21,9 @@ impl Swappable {
     /// From the next lookup on, `resolver` answers. The old one is dropped once the lookups
     /// running on it end, and its cache with it.
     pub fn replace(&self, resolver: Arc<dyn Resolver>) {
-        *self.current.write() = resolver;
+        let old = std::mem::replace(&mut *self.current.write(), resolver);
+        // Not under the lock: the old resolver may take a question back as it goes.
+        drop(old);
     }
 }
 
@@ -96,6 +98,31 @@ mod tests {
             ips(&lookup(&*dns, "a.test", Purpose::Page).await.unwrap()),
             [IpAddr::from([192, 0, 2, 2])]
         );
+    }
+
+    /// A resolver that takes a question back as it goes may end up at the same `Swappable`.
+    #[test]
+    fn the_old_resolver_is_dropped_outside_the_lock() {
+        struct Going(std::sync::Weak<Swappable>, Arc<parking_lot::Mutex<Option<bool>>>);
+        impl Resolver for Going {
+            fn resolve(&self, _name: &Name, _purpose: Purpose) -> Resolving {
+                Box::pin(async { Err(crate::ResolveError::NotFound) })
+            }
+            fn blocks(&self, _name: &Name) -> bool {
+                false
+            }
+            fn flush(&self) {}
+        }
+        impl Drop for Going {
+            fn drop(&mut self) {
+                let dns = self.0.upgrade();
+                *self.1.lock() = dns.map(|dns| dns.current.try_read().is_some());
+            }
+        }
+        let free = Arc::default();
+        let dns = Arc::new_cyclic(|dns| Swappable::new(Arc::new(Going(dns.clone(), Arc::clone(&free)))));
+        dns.replace(one(2));
+        assert_eq!(*free.lock(), Some(true));
     }
 
     #[test]

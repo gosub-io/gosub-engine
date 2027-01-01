@@ -1123,6 +1123,35 @@ async fn ask_is_about_the_proxys_name_only() {
     }
 }
 
+/// The question about a proxy's name is taken back too once the chains are gone.
+#[tokio::test]
+async fn dropped_chains_take_the_question_about_the_proxys_name_back() {
+    #[derive(Default)]
+    struct Counting(Later, std::sync::atomic::AtomicUsize);
+    impl AskFallback for Counting {
+        fn ask(&self, question: FallbackQuestion, reply: FallbackReply) {
+            self.0.ask(question, reply);
+        }
+
+        fn withdrawn(&self) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let (_closed, closed) = closed_port().unwrap();
+    let (server, ca, _asked) = secure_server(true).await;
+    let proxy = proxy("proxy.test", server, Behaviour::Connect);
+    let mut config = secure_config(true, "127.0.0.1", "ask", closed, ca);
+    config.prompt = true;
+    let asker = Arc::new(Counting::default());
+    let chains = build_asking_with(&config, Some(asker.clone()), covering(&proxy), Fake::new(ANSWER));
+    let page = lookup(&*chains.cached, "page.test", Purpose::Page).await;
+    assert_eq!(page.map(|a| ips(&a)), Err(pending(FallbackReason::Unreachable)));
+    assert_eq!(asker.0 .0.lock().len(), 1);
+    drop(chains);
+    assert_eq!(asker.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!asker.0 .0.lock()[0].1.wanted());
+}
+
 /// The same with an address of the DNS server the proxy does not cover, which gives no answer:
 /// that the proxy's name waits for the user is found out while connecting. The user is asked
 /// about that name only, whatever they say, also when the lookup of it takes longer than the

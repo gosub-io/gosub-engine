@@ -118,6 +118,22 @@ struct Inner {
     logged: AtomicUsize,
 }
 
+/// A replaced resolver goes once its last lookup ends: no one waits for the answer to its
+/// question then.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let withdrawn = {
+            let mut consent = self.consent.lock();
+            let out = consent.asking.is_some();
+            consent.forget();
+            out
+        };
+        if let Some(question) = self.ask.as_ref().filter(|_| withdrawn) {
+            question.ask.withdrawn();
+        }
+    }
+}
+
 /// Takes a try off the list when the lookup that started it ends: also when it panics, or
 /// when its task is dropped with the runtime.
 struct Asking {
