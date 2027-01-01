@@ -65,7 +65,7 @@ pub enum DocumentError {
 }
 
 /// The parse of a document, given the host that runs the document's scripts.
-pub use gosub_js_host::DocumentParse;
+pub use gosub_script_thread::DocumentParse;
 
 /// Where a document is parsed: on the thread its scripts run on, whether or not they run.
 pub trait ScriptHostSource: Send + Sync + std::fmt::Debug {

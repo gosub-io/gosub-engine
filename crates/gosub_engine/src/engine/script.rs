@@ -1,8 +1,10 @@
 //! Running scripts for a tab's page.
 //!
-//! The host and the thread it runs on are `gosub_js_host`'s: written against `gosub_js`,
-//! they name no script engine. This picks the engine ([`page_host`]) and connects the
-//! thread to the parse of a document ([`DocumentScripts`]).
+//! The thread is `gosub_script_thread`'s and the host `gosub_js_host`'s, which is written
+//! against `gosub_js` and names no script engine. This picks the engine ([`page_host`]) and
+//! connects the thread to the parse of a document ([`DocumentScripts`]). Without the `js`
+//! feature no host is made and no JavaScript crate is linked: a document still gets its
+//! thread.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,15 +15,23 @@ use gosub_interface::script::{ConsoleLevel, ScriptError, ScriptHost, ScriptNavig
 
 use crate::html::DocumentParse;
 
-pub(crate) use gosub_js_host::{
-    fire_event, page_listens, unavailable, ConsoleSink, ErrorSink, Lender, ScriptLimits, ScriptThread, Scripts,
-};
+pub(crate) use gosub_interface::script::{ConsoleSink, ScriptLimits};
+pub(crate) use gosub_script_thread::{fire_event, page_listens, unavailable, ErrorSink, Lender, ScriptThread, Scripts};
 
+#[cfg(feature = "js")]
 mod storage;
 #[cfg(test)]
 pub(crate) mod test_gate;
 
+#[cfg(feature = "js")]
 pub(crate) use storage::page_storage;
+
+/// What a page's `localStorage` and `sessionStorage` open: the engine's storage areas for an
+/// origin. A build without a script engine has none to give.
+#[cfg(feature = "js")]
+pub(crate) type PageStorage = gosub_js_api::storage::Opener;
+#[cfg(not(feature = "js"))]
+pub(crate) type PageStorage = std::convert::Infallible;
 
 /// Where the history entries and traversals a page's scripts ask for go: the tab worker.
 pub(crate) type NavigationSink = Arc<dyn Fn(ScriptNavigation) + Send + Sync>;
@@ -34,7 +44,7 @@ pub(crate) fn page_host<C: crate::html::RenderConfiguration>(
     limits: ScriptLimits,
     navigator: &Navigator,
     console: ConsoleSink,
-    storage: Option<gosub_js_api::storage::Opener>,
+    storage: Option<PageStorage>,
     navigate: Option<NavigationSink>,
 ) -> Result<Box<dyn ScriptHost>, ScriptError> {
     // what the owner of a document lent to be changed holds in its place meanwhile
@@ -57,7 +67,7 @@ pub(crate) fn page_host<C: crate::html::RenderConfiguration>(
     _limits: ScriptLimits,
     _navigator: &Navigator,
     _console: ConsoleSink,
-    _storage: Option<gosub_js_api::storage::Opener>,
+    _storage: Option<PageStorage>,
     _navigate: Option<NavigationSink>,
 ) -> Result<Box<dyn ScriptHost>, ScriptError> {
     Err(unavailable("this build has no JavaScript engine (cargo feature `js`)"))

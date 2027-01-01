@@ -35,6 +35,7 @@ zone, sandboxed child processes for parsing and rendering, and an event bus. You
 | `gosub_js_api` | Browser Web API implementations (console, fetch, DOM, ...) |
 | `gosub_js_v8` | V8 JavaScript engine bindings |
 | `gosub_js_host` | The page script host, generic over the JavaScript engine |
+| `gosub_script_thread` | The thread each page lives on, with or without JavaScript |
 | `gosub_js_dom` | The DOM bindings: `document`, nodes, elements and events for page scripts |
 | `gosub_config` | Configuration store |
 | `gosub_sandbox` | OS-level sandboxing: syscall filters, namespaces, child-process spawning |

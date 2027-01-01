@@ -102,7 +102,7 @@ The transport between the broker and its children: byte channels, length-framed 
 
 ## JavaScript
 
-See [`javascript.md`](javascript.md) for how these crates stack together. With the cargo feature `js` (off by default) the engine runs a page's scripts in V8; a page's script thread (`gosub_js_host`) runs its timers and fires its events (a page in a renderer process has no timers or input events).
+See [`javascript.md`](javascript.md) for how these crates stack together. With the cargo feature `js` (off by default) the engine runs a page's scripts in V8; a page's script thread (`gosub_script_thread`) runs its timers and fires its events (a page in a renderer process has no timers or input events).
 
 ### gosub_js_v8
 
@@ -110,7 +110,11 @@ Rust bindings to the V8 JavaScript engine.
 
 ### gosub_js_host
 
-The page script host: a `ScriptHost` generic over a `gosub_js` runtime, with the page's globals, and the thread a page's scripts run on. Names no script engine; the engine picks `gosub_js_v8`.
+The page script host: a `ScriptHost` generic over a `gosub_js` runtime, with the page's globals. Names no script engine; the engine picks `gosub_js_v8`.
+
+### gosub_script_thread
+
+The thread a page lives on: its document is parsed there and kept there, and its script host, if it has one, is made there for the first script, with a watch that holds each script to its time limit. Links no JavaScript, so an engine without `js` still has a thread per document.
 
 ### gosub_js_dom
 
@@ -166,6 +170,7 @@ flowchart TD
     engine("gosub_engine ★")
     v8("gosub_js_v8")
     jshost("gosub_js_host")
+    scriptthread("gosub_script_thread")
     jsdom("gosub_js_dom")
     jsapi("gosub_js_api")
     webplatform("gosub_web_platform")
@@ -210,6 +215,9 @@ flowchart TD
     sandbox --> engine
 
     shared --> jsapi
+    interface --> scriptthread
+    scriptthread --> jshost
+    scriptthread --> engine
     interface --> jshost
     jsapi --> jshost
     jsapi --> jsdom

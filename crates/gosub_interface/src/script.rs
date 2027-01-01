@@ -138,6 +138,20 @@ pub enum ConsoleLevel {
     Error,
 }
 
+/// Where a page's console output goes. Called on the page's script thread.
+pub type ConsoleSink = Arc<dyn Fn(ConsoleLevel, String) + Send + Sync>;
+
+/// Limits for the host of one page.
+#[derive(Clone, Copy, Debug)]
+pub struct ScriptLimits {
+    /// Heap size in bytes at which a script is ended.
+    pub heap_bytes: usize,
+    /// The engine starts no thread of its own. For a renderer process, which may not
+    /// start any. The first initialization of the engine in the process decides: a host
+    /// that asks for this after the engine started with threads fails.
+    pub single_threaded: bool,
+}
+
 /// Stops the script a host is running. Can be used from any thread, which is the point:
 /// the thread running the script is busy.
 #[derive(Clone)]

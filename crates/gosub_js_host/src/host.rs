@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gosub_interface::script::{
-    DocumentReadiness, DomEvent, ImageFetch, Lent, LentDocument, ModuleScript, MouseInput, PageFetch, PageRequest,
-    PageResponse, ScriptError, ScriptErrorKind, ScriptFetch, ScriptHost, ScriptNavigation, ScriptOrigin,
-    ScriptTerminator, ScriptValue,
+    ConsoleSink, DocumentReadiness, DomEvent, ImageFetch, Lent, LentDocument, ModuleScript, MouseInput, PageFetch,
+    PageRequest, PageResponse, ScriptError, ScriptErrorKind, ScriptFetch, ScriptHost, ScriptLimits, ScriptNavigation,
+    ScriptOrigin, ScriptTerminator, ScriptValue,
 };
 use gosub_js::{
     Caught, Ended, JsResult, Position, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, Terminator, ValueKind,
@@ -18,9 +18,9 @@ use gosub_js_api::blob::BlobUrls;
 use gosub_js_dom::Lending;
 use gosub_shared::node::NodeId;
 
-use crate::console::{self, ConsoleSink};
+use crate::console;
 use crate::modules::{self, Modules};
-use crate::thread::unavailable;
+use gosub_script_thread::unavailable;
 
 /// The most timer callbacks one [`ScriptHost::run_timers_with`] runs.
 const TIMERS_PER_TURN: usize = 64;
@@ -403,17 +403,6 @@ impl Loads {
             None
         }
     }
-}
-
-/// Limits for the host of one page.
-#[derive(Clone, Copy, Debug)]
-pub struct ScriptLimits {
-    /// Heap size in bytes at which a script is ended.
-    pub heap_bytes: usize,
-    /// The engine starts no thread of its own. For a renderer process, which may not
-    /// start any. The first initialization of the engine in the process decides: a host
-    /// that asks for this after the engine started with threads fails.
-    pub single_threaded: bool,
 }
 
 /// A page's [`ScriptHost`] on the runtime `R`: one realm, with `console` and `DOMException`

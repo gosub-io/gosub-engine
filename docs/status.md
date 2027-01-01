@@ -240,8 +240,8 @@ for the user's clicks, keys, focus and form input, and the scripts it inserts; i
 `fetch` and `XMLHttpRequest` (same-origin only), web storage, `location` and `history`,
 custom elements and shadow roots, and what its scripts change in the document is rendered
 (see [javascript.md](javascript.md)). The crates: `gosub_js` (the engine-neutral traits),
-`gosub_js_macros` (binding macros), `gosub_js_v8` (V8), `gosub_js_host` (the page's host and
-its thread), `gosub_js_dom` (the DOM bindings and events), `gosub_js_api` (console, timers,
+`gosub_js_macros` (binding macros), `gosub_js_v8` (V8), `gosub_js_host` (the page's host),
+`gosub_script_thread` (the page's thread, with or without JavaScript), `gosub_js_dom` (the DOM bindings and events), `gosub_js_api` (console, timers,
 fetch, URL, location, history, storage, text encoding, base64, Blob, crypto, DOMException,
 navigator, performance), and `gosub_web_platform` (event loop, timers, listeners; not used).
 

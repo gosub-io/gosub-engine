@@ -8,7 +8,8 @@ inserts, for as long as the document lives (see [Scripts in a tab](#scripts-in-a
 scope and answers with `ScriptResult` or `JavaScriptError`. A page that lives in a renderer
 process runs only its parse's scripts, the listeners for the events the parse fires and
 `ExecuteScript` (see
-[In a renderer process](#in-a-renderer-process)). Without `js` the engine does not link V8.
+[In a renderer process](#in-a-renderer-process)). Without `js` the engine links no JavaScript crate
+and no V8; a document still gets its thread (`gosub_script_thread`).
 `gosub_html5` has no JS dependency. The other consumer is the `run-js` component tool
 (`src/bin/run-js.rs`, see [binaries.md](binaries.md)).
 
@@ -16,7 +17,10 @@ process runs only its parse's scripts, the listeners for the events the parse fi
 gosub_html5, gosub_engine
    |  ScriptHost (gosub_interface)          source in, plain data out
    v
-gosub_js_host            the page's host and its thread, generic over the runtime
+gosub_script_thread      the page's thread, JavaScript or not; names no engine
+   |  HostFactory                           makes the host for the first script
+   v
+gosub_js_host            the page's host, generic over the runtime
    |  gosub_js::Runtime                     the engine-neutral traits
    +--> gosub_js_dom     the DOM bindings: document, nodes, elements, events
    +--> gosub_js_api     Web APIs in plain Rust (console, ...), bound with gosub_js_macros
@@ -52,8 +56,8 @@ with the page's heap limit, and on its global object `console`, `DOMException`,
 Once the page lends its document it adds `document`, `window`, `location`, `history`, web
 storage, `fetch` and `XMLHttpRequest` (see [The document](#the-document)). It fetches the
 scripts the page inserts, its images and its requests on up to six threads of its own, and
-keeps the document's module map. `ScriptThread` is the thread a page's host runs on, with
-the time limit of each script. The engine picks the
+keeps the document's module map. It runs on `gosub_script_thread`'s `ScriptThread`, which
+holds each script to its time limit. The engine picks the
 runtime (`JsHost<gosub_js_v8::V8>`); this crate names no engine.
 
 ## `gosub_js_dom` - the DOM bindings
@@ -84,7 +88,7 @@ dedicated thread with a Tokio `LocalSet` and provides what the web platform expe
 a script runtime: timers (`WebTimers`, the `setTimeout`/`setInterval` machinery), event
 listeners, spawned futures, and `InputEvent` delivery (from `gosub_interface`). Its own
 doc comment says it serves "a JS or Lua runtime" — deliberately runtime-agnostic. Nothing
-uses it: a page's script thread (`gosub_js_host::ScriptThread`) runs its timers and fires its
+uses it: a page's script thread (`gosub_script_thread::ScriptThread`) runs its timers and fires its
 events itself.
 
 ## Scripts in a tab
@@ -95,7 +99,7 @@ source text in, plain data out (`ScriptValue`, `ScriptError`). No script value c
 
 `gosub_engine::engine::script` picks the host (`page_host`, the only place in the engine
 that names `gosub_js_v8`), `gosub_js_host::JsHost<V8>`, which runs on a
-`gosub_js_host::ScriptThread`: each document gets a thread of
+`gosub_script_thread::ScriptThread`: each document gets a thread of
 its own with one global scope, and the thread goes with the document. The document is
 parsed on it, with JavaScript on or off, and once the navigation commits the document half
 of the tab's browsing context lives there too (`engine/context/page_thread.rs`): the tab
