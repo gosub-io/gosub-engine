@@ -6,6 +6,7 @@ use gosub_html5::html_compile;
 use gosub_html5::parser::Html5Parser;
 use gosub_interface::config::ModuleConfiguration;
 use gosub_interface::document::Document;
+use gosub_shared::dom_string::DomString;
 use gosub_svg::SVGDocument;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +38,28 @@ fn an_inline_svg_with_escaped_values_and_foreign_html_decodes() -> Result<(), Bo
     let svg = SVGDocument::from_html_doc::<Config>(id, doc)?;
     assert_eq!(svg.tree.size().width(), 20.0);
     assert_eq!(svg.tree.size().height(), 10.0);
+    assert!(svg.tree.root().has_children(), "the rectangle must survive decoding");
+    Ok(())
+}
+
+/// Names that differ only in a lone surrogate have the same text. XML must not get the same
+/// name twice, or the decoder refuses the whole image, so such a name is left out of it.
+#[test]
+fn an_inline_svg_with_lone_surrogate_names_decodes() -> Result<(), Box<dyn std::error::Error>> {
+    let mut doc = html_compile::<Config>(
+        r#"<svg id="target" xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+          <rect width="20" height="10"/>
+        </svg>"#,
+    );
+    let id = doc.node_by_named_id("target").ok_or("inline SVG was not parsed")?;
+    doc.set_attribute(id, &DomString::from_utf16(&[0x61, 0xD800]), "1");
+    doc.set_attribute(id, &DomString::from_utf16(&[0x61, 0xDC00]), "2");
+    doc.set_attribute(id, "a\u{fffd}", "3");
+    let xml = doc.write_xml_from_node(id);
+    assert_eq!(xml.matches("a\u{fffd}=").count(), 1, "{xml}");
+    assert!(xml.contains("a\u{fffd}=\"3\""));
+    let svg = SVGDocument::from_html_doc::<Config>(id, doc)?;
+    assert_eq!(svg.tree.size().width(), 20.0);
     assert!(svg.tree.root().has_children(), "the rectangle must survive decoding");
     Ok(())
 }

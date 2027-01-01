@@ -23,7 +23,7 @@ use gosub_interface::node::{ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
 
 use gosub_interface::html5::ParserOptions;
 use gosub_interface::node::QuirksMode;
-use gosub_interface::script::ScriptHost;
+use gosub_interface::script::{DocumentReadiness, ScriptHost};
 use gosub_shared::byte_stream::{ByteStream, Encoding, Location};
 use gosub_shared::node::NodeId;
 use gosub_shared::timing::{self, Timer};
@@ -99,8 +99,8 @@ mod stylesheets;
 
 use formatting::ActiveElement;
 use scope::Scope;
-pub use scripts::ScriptSource;
-use scripts::ScriptTiming;
+pub use scripts::{is_classic_script_type, ScriptSource};
+use scripts::{Deferred, ScriptTiming};
 pub use stylesheets::StylesheetSource;
 
 pub struct Html5ParserOptions {
@@ -190,9 +190,9 @@ pub struct Html5Parser<'tokens, C: HasDocument> {
     /// What runs the document's scripts, if anything does.
     script_host: Option<Box<dyn ScriptHost>>,
     script_source: Option<Arc<dyn ScriptSource>>,
-    /// URLs of the `defer` and `async` scripts seen so far, in document order. They run
-    /// when the document has been parsed.
-    deferred_scripts: Vec<(String, ScriptTiming)>,
+    /// The `defer` and `async` scripts and the module scripts seen so far, in document order.
+    /// They run when the document has been parsed.
+    deferred_scripts: Vec<(NodeId, Deferred, ScriptTiming)>,
     /// Time spent running scripts and waiting for external ones, in microseconds: not part
     /// of the time the parse itself took.
     script_us: u64,
@@ -455,7 +455,9 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
             .saturating_sub(parser.script_us);
         timing::record(gosub_shared::timing::Timing::DecodeHtml, parse_us, Some(context));
 
+        parser.document_readiness(DocumentReadiness::Interactive);
         parser.run_deferred_scripts();
+        parser.document_readiness(DocumentReadiness::Complete);
         parser.document.shrink_to_fit();
 
         ret
@@ -648,7 +650,7 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
                 comment: value,
                 location,
                 ..
-            } => self.document.create_comment(value, *location),
+            } => self.document.create_comment(value.as_str(), *location),
             Token::Text {
                 text: value, location, ..
             } => self.document.create_text(value.as_str(), *location),
@@ -842,11 +844,13 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
             clonable: attributes.contains_key("shadowrootclonable"),
             serializable: attributes.contains_key("shadowrootserializable"),
             // A declarative shadow root is always named; only `attachShadow()` can ask for
-            // manual assignment, and that does not exist yet.
+            // manual assignment, and it does not read it yet.
             slot_assignment: SlotAssignmentMode::Named,
         };
 
-        self.document.attach_shadow_root(host, init, location)
+        let root = self.document.attach_shadow_root(host, init, location)?;
+        self.document.set_declarative_shadow_root(root, true);
+        Some(root)
     }
 
     /// Returns the NodeId of the adjusted current node.
@@ -1558,6 +1562,107 @@ mod test {
             r#"<html><head><link rel="stylesheet" href="/a.css"><script defer>1</script></head><body></body></html>"#,
         );
         assert_eq!(asked, vec!["http://example.test/a.css".to_string()]);
+    }
+
+    /// An SVG script waits as an HTML one does; Blink and Gecko send both through the same
+    /// parser-blocking path.
+    #[test]
+    fn an_svg_script_waits_for_the_stylesheets_before_it() {
+        let waits = [
+            r#"<svg><script>1</script></svg>"#,
+            r#"<svg><script type="text/javascript">1</script></svg>"#,
+            r#"<svg><script async>1</script></svg>"#,
+            r#"<svg><script href="/s.js"></script></svg>"#,
+            r#"<svg><script xlink:href="/s.js"></script></svg>"#,
+            r#"<svg><script href="/s.js"/></svg>"#,
+            r#"<svg><script xlink:href="/s.js"/></svg>"#,
+            r#"<svg><g><script>1</script></g></svg>"#,
+            r#"<div><svg><foreignObject><svg><script>1</script></svg></foreignObject></svg></div>"#,
+        ];
+        for body in waits {
+            let asked = sheets_awaited_by(&format!(
+                r#"<html><head><link rel="stylesheet" href="/a.css"></head><body>{body}</body></html>"#
+            ));
+            assert_eq!(asked, vec!["http://example.test/a.css".to_string()], "for {body}");
+        }
+    }
+
+    /// What "prepare the script element" gives up on never blocks: an empty script, a
+    /// module or data block, one in template contents. Nor does an external one marked
+    /// `async` or `defer`. A MathML `script` is not a script element at all.
+    #[test]
+    fn an_svg_script_that_does_not_block_waits_for_nothing() {
+        let no_wait = [
+            r#"<svg><script/></svg>"#,
+            r#"<svg><script></script></svg>"#,
+            r#"<svg><script type="application/json">{}</script></svg>"#,
+            r#"<svg><script type="module">1</script></svg>"#,
+            r#"<template><svg><script>1</script></svg></template>"#,
+            r#"<svg><script href="">1</script></svg>"#,
+            r#"<svg><script href="" xlink:href="/s.js"></script></svg>"#,
+            r#"<svg><script href="/s.js" async></script></svg>"#,
+            r#"<svg><script href="/s.js" defer></script></svg>"#,
+            r#"<svg><script xlink:href="/s.js" async></script></svg>"#,
+            r#"<math><script>1</script></math>"#,
+        ];
+        for body in no_wait {
+            let asked = sheets_awaited_by(&format!(
+                r#"<html><head><link rel="stylesheet" href="/a.css"></head><body>{body}</body></html>"#
+            ));
+            assert!(asked.is_empty(), "for {body}: expected no wait, got {asked:?}");
+        }
+    }
+
+    #[test]
+    fn an_svg_script_waits_for_nothing_with_scripting_off() {
+        let source = Arc::new(RecordingSheets::default());
+        let options = Html5ParserOptions {
+            scripting_enabled: false,
+            stylesheets: Some(source.clone()),
+            ..Default::default()
+        };
+        let mut stream = ByteStream::from_str(
+            r#"<html><head><link rel="stylesheet" href="/a.css"></head><body><svg><script>1</script></svg></body></html>"#,
+            Encoding::UTF8,
+        );
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(Some(
+            url::Url::parse("http://example.test/page.html").unwrap(),
+        ));
+        let _ = Html5Parser::<Config>::parse_document(&mut stream, &mut doc, Some(options));
+
+        let asked = source.asked.lock().clone();
+        assert!(asked.is_empty(), "expected no wait, got {asked:?}");
+    }
+
+    /// A fragment runs no scripts, so none of them block it.
+    #[test]
+    fn an_svg_script_in_a_fragment_waits_for_nothing() {
+        let source = Arc::new(RecordingSheets::default());
+        let options = Html5ParserOptions {
+            stylesheets: Some(source.clone()),
+            ..Default::default()
+        };
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(Some(
+            url::Url::parse("http://example.test/page.html").unwrap(),
+        ));
+        let context = doc.create_element("div", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+        let mut stream = ByteStream::from_str(
+            r#"<link rel="stylesheet" href="/a.css"><svg><script>1</script></svg>"#,
+            Encoding::UTF8,
+        );
+        let _ =
+            Html5Parser::<Config>::parse_fragment(&mut stream, &mut doc, context, Some(options), Location::default());
+
+        let asked = source.asked.lock().clone();
+        assert!(asked.is_empty(), "expected no wait, got {asked:?}");
+    }
+
+    #[test]
+    fn an_svg_script_does_not_wait_for_stylesheets_written_after_it() {
+        let asked = sheets_awaited_by(
+            r#"<html><head><link rel="stylesheet" href="/first.css"></head><body><svg><script>1</script></svg><link rel="stylesheet" href="/second.css"></body></html>"#,
+        );
+        assert_eq!(asked, vec!["http://example.test/first.css".to_string()]);
     }
 
     /// Only what came before it. A link after the script has not been seen yet when the

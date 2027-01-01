@@ -242,6 +242,7 @@ fn main() {
         "engine-renderer-reload-media" => with_font_backend!(engine_renderer_reload_media),
         "engine-remote-title" => with_font_backend!(engine_remote_title),
         "engine-remote-stand-in-title" => with_font_backend!(engine_remote_stand_in_title),
+        "engine-internal-pages" => with_font_backend!(engine_internal_pages),
         "engine-gpu-backend-parses" => with_font_backend!(engine_gpu_backend_parses),
         "renderer-soak" => with_font_backend!(renderer_soak),
         "engine-soak" => with_font_backend!(engine_soak),
@@ -4659,6 +4660,16 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             html("<html><body><script>var q = 5; console.log('quiet')</script></body></html>"),
             html("<html><body><script>var q = 50; console.log('other')</script></body></html>"),
         );
+        // a host function as the job: V8 runs it before it would see a request to end
+        let ended = html(
+            "<html><body><script>Promise.resolve('job of an ended script').then(console.log); \
+             for (;;) {}</script><script>console.log('after')</script></body></html>",
+        );
+        let threw = html(
+            "<html><body><script>Promise.resolve().then(() => console.log('job')); missing()</script>\
+             <script>Promise.resolve().then(() => { for (;;) {} }); missing()</script>\
+             <script>console.log('after')</script></body></html>",
+        );
         // Tall only where the noscript elements' contents are markup (the stylesheet in the
         // head) and shown (the paragraph it sizes): parsed and styled without scripting.
         let noscript = html(
@@ -4671,6 +4682,8 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             ("/late.js", late.0, late.1, late.2),
             ("/quiet", quiet.0, quiet.1, quiet.2),
             ("/other", other.0, other.1, other.2),
+            ("/ended", ended.0, ended.1, ended.2),
+            ("/threw", threw.0, threw.1, threw.2),
             ("/noscript", noscript.0, noscript.1, noscript.2),
             (
                 "/tall.css",
@@ -4810,6 +4823,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                     vec![r#"value: {"a":[1,"x"],"b":null}"#, "from a command"],
                 ),
                 ("throw new Error('boom')", vec!["error: Error: boom"]),
+                ("2n ** 100n", vec![r#"value: "1267650600228229401496703205376""#]),
                 ("var kept = 'kept'; undefined", vec!["value: null"]),
             ];
             // the answer, then the lines the script wrote ahead of it
@@ -4913,6 +4927,41 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             println!("page scripts, 24 commands and 2 runaway scripts ran in the renderer ({took:?} for the runaways)");
 
+            // A script that threw and whose promise jobs were ended: the ending is what
+            // comes back, so the page can tell it ran out of time.
+            run_script!("Promise.resolve().then(() => { for (;;) {} }); missing()");
+            match next_answer!("the answer of a script that threw before its runaway promise jobs") {
+                Ok(line) if line == "error: script execution was terminated" => {}
+                other => {
+                    eprintln!("a script that threw before its runaway promise jobs: {other:?}");
+                    return 1;
+                }
+            }
+
+            // The promise jobs of a script that was ended never run, also not in the
+            // checkpoint of a script after it: neither one that loops nor one that would
+            // change the page.
+            run_script!("Promise.resolve().then(() => { for (;;) {} }); for (;;) {}");
+            run_script!("1 + 1");
+            run_script!("seen = 0; Promise.resolve().then(() => { seen = 1 }); for (;;) {}");
+            run_script!("1");
+            run_script!("seen");
+            for expected in [
+                "error: script execution was terminated",
+                "value: 2.0",
+                "error: script execution was terminated",
+                "value: 1.0",
+                "value: 0.0",
+            ] {
+                match next_answer!("the answers around a script ended with promise jobs queued") {
+                    Ok(line) if line == expected => {}
+                    other => {
+                        eprintln!("after a script ended with promise jobs queued: {other:?} where {expected:?} was due");
+                        return 1;
+                    }
+                }
+            }
+
             // The time limit covers a script and its promise jobs together: one that
             // spends two thirds of it leaves its jobs the last third, not a limit of
             // their own.
@@ -5005,6 +5054,62 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             );
             run_script!(undrawn, "q");
             expect_said!("a script in the page that replaced it", "value: 50.0", "other");
+
+            // A script of the parse that is ended: the checkpoint the parser has after it
+            // runs none of its promise jobs.
+            if let Err(e) = engine.settings().set("scripting.max_run_ms", Setting::UInt(300)) {
+                eprintln!("could not set the script time limit: {e}");
+                return 1;
+            }
+            if undrawn.navigate(format!("http://127.0.0.1:{port}/ended")).await.is_err() {
+                eprintln!("navigate failed");
+                return 1;
+            }
+            finished!(undrawn);
+            run_script!(undrawn, "1");
+            expect_said!(
+                "a page whose script was ended with promise jobs queued",
+                "error: script execution was terminated"
+            );
+            expect_said!("a page whose script was ended with promise jobs queued", "value: 1.0", "after");
+            // Scripts of the parse that threw: the exception is reported, their promise jobs
+            // still run, and jobs that are ended report that as well, as in the script thread.
+            if undrawn.navigate(format!("http://127.0.0.1:{port}/threw")).await.is_err() {
+                eprintln!("navigate failed");
+                return 1;
+            }
+            finished!(undrawn);
+            run_script!(undrawn, "1");
+            expect_said!(
+                "a page whose scripts threw before their promise jobs",
+                "error: ReferenceError: missing is not defined"
+            );
+            expect_said!(
+                "a page whose scripts threw before their promise jobs",
+                "error: ReferenceError: missing is not defined"
+            );
+            expect_said!(
+                "a page whose scripts threw before their promise jobs",
+                "error: script execution was terminated"
+            );
+            expect_said!(
+                "a page whose scripts threw before their promise jobs",
+                "value: 1.0",
+                "job",
+                "after"
+            );
+            // and back, for what follows
+            if let Err(e) = engine.settings().set("scripting.max_run_ms", Setting::UInt(3000)) {
+                eprintln!("could not set the script time limit: {e}");
+                return 1;
+            }
+            if undrawn.navigate(format!("http://127.0.0.1:{port}/other")).await.is_err() {
+                eprintln!("navigate failed");
+                return 1;
+            }
+            finished!(undrawn);
+            run_script!(undrawn, "q");
+            expect_said!("the page that replaced it, again", "value: 50.0", "other");
 
             // JavaScript off: the renderer parses without scripting (a noscript element's
             // contents are markup, here a stylesheet and the paragraph it makes tall), shows
@@ -8074,6 +8179,220 @@ fn engine_remote_title<F: FontSystem + Default>() -> i32 {
                 }
             }
             println!("a title reported during a traversal stays with its own entry");
+            engine.close_zone(zone).await;
+            let _ = engine.shutdown().await;
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the renderer process exists only on Linux");
+        2
+    }
+}
+
+/// The engine's own pages under renderer isolation, on the null backend an
+/// isolated embedder uses: drawn in the broker, with the forked rasterizer, and
+/// never sent to a renderer. A tab that goes from a web page to one leaves its
+/// renderer. HTML handed over with `LoadHtml` is the embedder's page, also at an
+/// `about:` address: the broker does not parse it, its renderer does.
+fn engine_internal_pages<F: FontSystem + Default>() -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
+        use gosub_engine::GosubEngine;
+        use gosub_interface::font_system::Confinement;
+        use gosub_render_pipeline::render::backend::ExternalHandle;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-internal-pages needs a Full-tier font system");
+            return 2;
+        }
+        let page = "<html><head><title>Web</title></head><body><p>a web page</p></body></html>";
+        let Ok(port) = serve_routes(vec![(
+            "/",
+            "text/html",
+            page.as_bytes().to_vec(),
+            std::time::Duration::ZERO,
+        )]) else {
+            eprintln!("could not start the test server");
+            return 1;
+        };
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async move {
+            let compositor = Arc::new(DefaultCompositor::default());
+            let mut engine: GosubEngine<TileConfig<F>> =
+                GosubEngine::new(None, Arc::new(NullBackend::new()), Arc::clone(&compositor));
+            if let Err(e) = engine.settings().set("security.renderer_process", Setting::Bool(true)) {
+                eprintln!("could not enable the renderer process: {e}");
+                return 1;
+            }
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            let Some(pool) = engine.renderer_pool().cloned() else {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                eprintln!("the renderer pool did not start");
+                return 1;
+            };
+            // How many tabs the renderers hold between them.
+            let placed = || pool.snapshot().iter().map(|r| r.tabs).sum::<usize>();
+            let mut events = engine.subscribe_events();
+            let Ok(mut zone) = engine.zone_builder().create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+
+            // Each internal page in a tab of its own: no frame of an earlier page to mistake for it.
+            for url in ["gosub://help", "gosub://blank", "about:blank"] {
+                let Ok(tab) = zone.tab_builder().create().await else {
+                    eprintln!("could not create a tab");
+                    return 1;
+                };
+                let _ = tab
+                    .send(TabCommand::SetViewport {
+                        x: 0,
+                        y: 0,
+                        width: 800,
+                        height: 600,
+                    })
+                    .await;
+                let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+                if tab.navigate(url).await.is_err() {
+                    eprintln!("navigate to {url} failed");
+                    return 1;
+                }
+                let frame = loop {
+                    if tokio::time::Instant::now() >= deadline {
+                        eprintln!("{url}: no tile frame");
+                        return 1;
+                    }
+                    match compositor.frame_for(tab.tab_id) {
+                        Some(handle @ ExternalHandle::TileCache { .. }) => break handle,
+                        _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    }
+                };
+                let ExternalHandle::TileCache { tiles, page_height, .. } = frame else {
+                    return 1;
+                };
+                // the blank pages have nothing to draw
+                if url == "gosub://help" && (page_height <= 0.0 || tiles.is_empty()) {
+                    eprintln!(
+                        "{url}: an empty frame ({} tiles, page height {page_height})",
+                        tiles.len()
+                    );
+                    return 1;
+                }
+                if placed() != 0 {
+                    eprintln!("{url} went to a renderer: {:?}", pool.snapshot());
+                    return 1;
+                }
+                println!("{url}: drawn here, {} tiles, no renderer", tiles.len());
+            }
+
+            let Ok(tab) = zone.tab_builder().create().await else {
+                eprintln!("could not create a tab");
+                return 1;
+            };
+            let _ = tab
+                .send(TabCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                })
+                .await;
+            let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+            // Whether `want` came to hold before the deadline.
+            async fn wait_for(deadline: tokio::time::Instant, want: impl Fn() -> bool) -> bool {
+                while tokio::time::Instant::now() < deadline {
+                    if want() {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                false
+            }
+
+            // A web page places the tab in its site's renderer; an internal page after it takes
+            // the tab out again.
+            if tab.navigate(format!("http://127.0.0.1:{port}/")).await.is_err() {
+                eprintln!("navigate to the web page failed");
+                return 1;
+            }
+            if !wait_for(deadline, || placed() == 1).await {
+                eprintln!("the web page did not go to a renderer: {:?}", pool.snapshot());
+                return 1;
+            }
+            if tab.navigate("gosub://blank").await.is_err() {
+                eprintln!("navigate to gosub://blank failed");
+                return 1;
+            }
+            if !wait_for(deadline, || placed() == 0).await {
+                eprintln!(
+                    "an internal page left the tab in the web page's renderer: {:?}",
+                    pool.snapshot()
+                );
+                return 1;
+            }
+            println!("an internal page after a web page lets go of its renderer");
+
+            // `LoadHtml` at an `about:` address: the broker keeps only the source, so the entry
+            // is committed untitled and the renderer draws the page.
+            let _ = tab
+                .send(TabCommand::LoadHtml {
+                    html: "<html><head><title>Embedder page</title></head><body><p>x</p></body></html>".into(),
+                    base_url: "about:blank".into(),
+                })
+                .await;
+            let committed = loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(remaining, events.recv()).await {
+                    Ok(Ok(EngineEvent::Navigation {
+                        tab_id,
+                        event: NavigationEvent::HistoryChanged { history },
+                    })) if tab_id == tab.tab_id => {
+                        let current = history.current.and_then(|id| history.entries.get(id.0)).cloned();
+                        if let Some(entry) = current.filter(|e| e.url.as_str() == "about:blank") {
+                            break entry;
+                        }
+                    }
+                    Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    _ => {
+                        eprintln!("no history entry for the LoadHtml page");
+                        return 1;
+                    }
+                }
+            };
+            if committed.title.is_some() {
+                eprintln!("LoadHtml at about:blank was parsed in the broker: {committed:?}");
+                return 1;
+            }
+            if !wait_for(deadline, || placed() == 1).await {
+                eprintln!(
+                    "LoadHtml at about:blank did not go to a renderer: {:?}",
+                    pool.snapshot()
+                );
+                return 1;
+            }
+            println!("LoadHtml at about:blank goes to a renderer");
+
             engine.close_zone(zone).await;
             let _ = engine.shutdown().await;
             0

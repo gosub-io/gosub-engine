@@ -722,6 +722,9 @@ noframes, param, rp, script, style, template, title {
 input[type="hidden" i] {
     display: none !important;
 }
+[hidden]:not([hidden="until-found" i]):not(embed) {
+    display: none;
+}
 area:-webkit-any-link {
     cursor: pointer;
 }

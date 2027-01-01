@@ -7,6 +7,7 @@ use gosub_css3::system::Css3System;
 use gosub_html5::document::builder::DocumentBuilderImpl;
 use gosub_html5::document::document_impl::DocumentImpl;
 use gosub_html5::parser::Html5Parser;
+use gosub_html5::testing::tree_construction::generator::TreeOutputGenerator;
 use gosub_interface::config::ModuleConfiguration;
 use gosub_interface::document::Document;
 use gosub_shared::byte_stream::{ByteStream, Encoding};
@@ -31,8 +32,9 @@ fn parse(html: &str) -> DocumentImpl<Config> {
     doc
 }
 
-/// The deepest element below the document, and how many elements are called `tag`. Iterative, so
-/// it can measure a tree the cap failed to limit.
+/// The deepest element below the root of its tree, and how many elements are called `tag`.
+/// Iterative, so it can measure a tree the cap failed to limit. A template's contents are a tree of
+/// their own: counted, but measured from their fragment.
 fn depth_and_count(doc: &DocumentImpl<Config>, tag: &str) -> (usize, usize) {
     let mut deepest = 0;
     let mut count = 0;
@@ -43,6 +45,9 @@ fn depth_and_count(doc: &DocumentImpl<Config>, tag: &str) -> (usize, usize) {
             count += 1;
         }
         pending.extend(doc.children(id).iter().map(|&child| (child, depth + 1)));
+        if let Some(contents) = doc.template_contents(id) {
+            pending.push((contents, 0));
+        }
     }
     (deepest, count)
 }
@@ -65,7 +70,6 @@ fn deep_nesting_is_capped_without_losing_elements() {
         ("b", nested("<b>", "</b>", 20_000), 20_000),
         ("b", format!("<html><body>{}x", "<b>".repeat(20_000)), 20_000),
         ("td", nested("<table><tr><td>", "</td></tr></table>", 20_000), 20_000),
-        ("template", nested("<template>", "</template>", 20_000), 20_000),
         (
             "g",
             format!(
@@ -88,6 +92,38 @@ fn deep_nesting_is_capped_without_losing_elements() {
         // Placed beside their parent, not dropped.
         assert_eq!(count, levels, "<{tag}> x {levels}: elements went missing");
     }
+}
+
+#[test]
+fn nested_templates_are_a_chain_of_shallow_trees() {
+    // Each template's contents are a fragment of their own, which has no parent for the cap to
+    // move an insertion up to, so the cap does not limit this nesting. Each tree stays shallow,
+    // but a walk that follows template contents goes down the whole chain: every such walk is
+    // run here and must not recurse.
+    let mut doc = parse(&nested("<template>", "</template>", 20_000));
+    let (depth, count) = depth_and_count(&doc, "template");
+    assert_eq!(count, 20_000);
+    assert!(depth <= 5, "a tree is {depth} deep");
+
+    let written = doc.write();
+    assert_eq!(written.matches("<template>").count(), 20_000);
+    let _ = format!("{doc}");
+
+    let body = doc.children(doc.children(NodeId::root())[0])[1];
+    let outer = doc.children(body)[0];
+    let copy = doc.clone_node(outer);
+    assert_eq!(doc.write_from_node(copy), doc.write_from_node(outer));
+
+    // A copy of the document, then the chain adopted into it and back.
+    let copied_document = doc.clone_node(NodeId::root());
+    doc.attach(outer, copied_document, None).unwrap();
+    doc.attach(outer, body, None).unwrap();
+
+    // The dump indents each level, so 20,000 levels are gigabytes of spaces: 3,000 already
+    // overflowed the stack when the dump recursed.
+    let doc = parse(&nested("<template>", "</template>", 3_000));
+    let dump = TreeOutputGenerator::<Config>::new(doc).generate_from(NodeId::root());
+    assert_eq!(dump.iter().filter(|line| line.ends_with("content")).count(), 3_000);
 }
 
 #[test]

@@ -61,21 +61,14 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         let scope = (self.document.node_type(root) == NodeType::ShadowRootNode).then_some(root);
 
         C::CssSystem::set_stylesheet_scope(&mut stylesheet, scope);
-        self.document.add_stylesheet(stylesheet);
+        self.document.add_style_element_stylesheet(owner, stylesheet);
     }
 
     /// Whether `id` is in the contents of an ordinary `<template>`, which belong to a document
-    /// of their own. A declarative shadow root's template is not in the tree, so a shadow tree
-    /// is only in template contents when its host is.
+    /// of their own: the parsed document's inert one. A declarative shadow root's template is not
+    /// in the tree, so a shadow tree is only in template contents when its host is.
     pub(crate) fn in_template_contents(&self, id: NodeId) -> bool {
-        let mut node = Some(id);
-        while let Some(id) = node {
-            if self.document.template_contents(id) == Some(id) {
-                return true;
-            }
-            node = self.document.parent(id).or_else(|| self.document.shadow_host(id));
-        }
-        false
+        self.document.owner_document(id) != self.document.root()
     }
 
     /// Wait for every stylesheet linked so far, and put it in the cascade.
@@ -258,7 +251,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             return;
         }
 
-        let Some(rel) = attributes.get("rel").cloned() else {
+        let Some(rel) = attributes.get("rel").map(str::to_owned) else {
             log::debug!("link element without 'rel' attribute not supported yet");
             return;
         };
@@ -307,7 +300,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                 // Recorded, not fetched. The parser has no business opening sockets: the
                 // resource pipeline is already fetching this sheet (and everything else the
                 // document links), and it fills the slot in once the bytes are here.
-                let media = attributes.get("media").map(String::as_str);
+                let media = attributes.get("media");
                 self.document.add_pending_stylesheet(css_url.as_str(), media);
             }
             _ => {

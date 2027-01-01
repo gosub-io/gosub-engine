@@ -1344,6 +1344,25 @@ fn a_gpu_texture_tab_parses_its_own_documents() {
     );
 }
 
+/// The engine's own pages are drawn in the broker, with the forked rasterizer on a null
+/// backend, and never reach a renderer; a tab leaving a web page for one leaves its renderer.
+/// `LoadHtml` at an `about:` address is the embedder's page and goes to a renderer.
+#[cfg(target_os = "linux")]
+#[test]
+fn internal_pages_render_in_the_broker_and_load_html_does_not() {
+    let out = run("engine-internal-pages");
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "internal pages under isolation failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A remotely rendered page's history entry is titled by the renderer and
 /// published, also when its title equals the last page's.
 #[cfg(target_os = "linux")]

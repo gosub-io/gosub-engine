@@ -55,15 +55,13 @@ impl<C: RenderConfiguration> ResourcePipelines<C> {
         download_spool: crate::net::SpoolLimits,
         font_system: Arc<Mutex<C::FontSystem>>,
         media_environment: gosub_css3::media_query::MediaEnvironment,
-        capture_source: bool,
         source_only: bool,
         scripting: bool,
         scripts: Option<Arc<dyn crate::html::ScriptHostSource>>,
+        image_decoder: Option<Arc<dyn gosub_interface::media_decoder::ImageDecoder>>,
     ) -> Self {
         // A renderer process that will re-parse the document is also the only
-        // process that should parse it: keep just the source here. Not for the
-        // engine's own pages (`source_only` false), which may still render
-        // in-process when the renderer cannot, and need a document for that.
+        // process that should parse it: keep just the source here.
         Self {
             download_spool,
             max_document_bytes,
@@ -75,11 +73,12 @@ impl<C: RenderConfiguration> ResourcePipelines<C> {
                     accept_language,
                     max_document_bytes,
                     font_system,
-                    capture_source,
+                    source_only,
                 )
                 .source_only(source_only)
                 .scripting(scripting)
                 .scripts(scripts)
+                .image_decoder(image_decoder)
                 .media_environment(media_environment),
             ),
             css: Box::new(CssPipelineImpl {}),

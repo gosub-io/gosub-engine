@@ -15,6 +15,9 @@
 //!     > tests/wpt/expectations.txt
 //! ```
 
+// Panics are how a test helper fails.
+#![allow(clippy::panic, clippy::expect_used)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -24,11 +27,15 @@ fn workspace_file(relative: &str) -> PathBuf {
 
 #[test]
 fn suites_match_the_expectations() {
+    run_against("tests/wpt/expectations.txt");
+}
+
+fn run_against(baseline: &str) {
     let Ok(wpt_root) = std::env::var("WPT_ROOT") else {
         eprintln!("WPT_ROOT is not set, skipping the WPT conformance run");
         return;
     };
-    let expectations = workspace_file("tests/wpt/expectations.txt");
+    let expectations = workspace_file(baseline);
     assert!(
         expectations.exists(),
         "missing {} - the expectations file lists the suites to run",
@@ -60,9 +67,25 @@ fn suites_match_the_expectations() {
                     || line.contains(": ERROR ")
             })
             .collect();
-        panic!(
-            "WPT results no longer match tests/wpt/expectations.txt:\n{}",
-            interesting.join("\n")
-        );
+        // The run itself can die as well: on V8 a panic in a binding aborts the process instead
+        // of unwinding to the runner, so there is no CRASH line. Its message is the first
+        // `panicked at` on stderr; the backtrace the abort forces comes after it.
+        let died = output.status.code().is_none() || interesting.is_empty();
+        if died {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let lines: Vec<&str> = stderr.lines().collect();
+            let from = lines
+                .iter()
+                .position(|line| line.contains("panicked at"))
+                .unwrap_or(lines.len().saturating_sub(20));
+            let end = (from + 20).min(lines.len());
+            panic!(
+                "gosub-wpt ended ({}) against {baseline}:\n{}\n{}",
+                output.status,
+                interesting.join("\n"),
+                lines[from..end].join("\n")
+            );
+        }
+        panic!("WPT results no longer match {baseline}:\n{}", interesting.join("\n"));
     }
 }

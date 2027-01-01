@@ -1832,7 +1832,7 @@ fn run_platform_probe(probe: &str) {
 
         // What a script engine reaches for in a renderer: `uname` answers,
         // `pkey_alloc` is ENOSYS as on a kernel without protection keys, and
-        // the two files it probes are refused with EACCES rather than a kill.
+        // the files it probes are refused with EACCES rather than a kill.
         // Clean exit = pass.
         "script-probes" => {
             let errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -1842,7 +1842,12 @@ fn run_platform_probe(probe: &str) {
                 assert_eq!(libc::uname(&mut name), 0, "uname was refused");
                 assert_eq!(libc::syscall(libc::SYS_pkey_alloc, 0, 0), -1, "pkey_alloc gave a key");
                 assert_eq!(errno(), libc::ENOSYS, "pkey_alloc was not ENOSYS");
-                for path in [c"/proc/self/maps", c"/etc/localtime"] {
+                for path in [
+                    c"/proc/self/maps",
+                    c"/etc/localtime",
+                    c"/sys/devices/system/cpu/cpu0/tsc_freq_khz",
+                    c"/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq",
+                ] {
                     assert_eq!(libc::open(path.as_ptr(), libc::O_RDONLY), -1, "{path:?} was opened");
                     assert_eq!(errno(), libc::EACCES, "{path:?} was not refused with EACCES");
                 }
@@ -1850,7 +1855,7 @@ fn run_platform_probe(probe: &str) {
             std::process::exit(0);
         }
 
-        // ...and only those two: any other path is still fatal. We reach the
+        // ...and only those: any other path is still fatal. We reach the
         // exit only if the open was let through or answered.
         "script-probe-other-path" => unsafe {
             libc::open(c"/proc/self/mapsx".as_ptr(), libc::O_RDONLY);

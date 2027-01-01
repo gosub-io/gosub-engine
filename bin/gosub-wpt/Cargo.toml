@@ -11,11 +11,14 @@ name = "gosub-wpt"
 path = "main.rs"
 
 [dependencies]
-gosub_domjs = { path = "../../crates/gosub_domjs" }
+gosub_js = { path = "../../crates/gosub_js" }
+gosub_js_api = { path = "../../crates/gosub_js_api" }
+gosub_js_dom = { path = "../../crates/gosub_js_dom" }
+gosub_js_v8 = { path = "../../crates/gosub_js_v8" }
+gosub_css3 = { path = "../../crates/gosub_css3" }
 gosub_html5 = { path = "../../crates/gosub_html5" }
 gosub_interface = { path = "../../crates/gosub_interface" }
 gosub_shared = { path = "../../crates/gosub_shared" }
-rquickjs = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 cow-utils = { workspace = true }

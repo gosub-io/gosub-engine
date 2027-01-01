@@ -2434,10 +2434,17 @@ pub(crate) fn emulate_fd_stat(nr: i32, ctx: *mut libc::c_void) -> Option<i64> {
 }
 
 /// The paths a script engine probes and has a fallback for: the stack bounds of the main
-/// thread (glibc's `pthread_getattr_np`; V8 then takes `__libc_stack_end`) and the system
-/// time zone (set up before the lockdown by [`prime_time_zone`]).
+/// thread (glibc's `pthread_getattr_np`; V8 then takes `__libc_stack_end`), the system
+/// time zone (set up before the lockdown by [`prime_time_zone`]) and the CPU frequency
+/// (abseil in V8 since 158, when an isolate is created: the kernel's TSC frequency, then
+/// on other than x86 the cpufreq maximum).
 #[cfg(feature = "multi-process")]
-const SCRIPT_PROBE_PATHS: &[&[u8]] = &[b"/proc/self/maps", b"/etc/localtime"];
+const SCRIPT_PROBE_PATHS: &[&[u8]] = &[
+    b"/proc/self/maps",
+    b"/etc/localtime",
+    b"/sys/devices/system/cpu/cpu0/tsc_freq_khz",
+    b"/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq",
+];
 
 /// Traps of a script engine that do not end the process either: it gets an error it
 /// can handle instead of the thing it asked for.
@@ -2764,7 +2771,7 @@ pub fn apply_child_rlimits_with(data_limit: u64) -> std::io::Result<()> {
     // (see the architecture doc).
     set_rlimit(libc::RLIMIT_DATA, data_limit as libc::rlim_t)?;
     // A generous virtual ceiling on top: high enough to clear what V8 reserves
-    // at startup (about 48 GiB with v8 152, none of it committed), low enough
+    // at startup (tens of GiB, none of it committed), low enough
     // to catch a runaway reserving absurd address space.
     set_rlimit(libc::RLIMIT_AS, 64 * 1024 * 1024 * 1024)?;
     // A child needs only a handful of fds (its IPC socket + std streams).

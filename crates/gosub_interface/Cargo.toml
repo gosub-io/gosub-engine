@@ -12,6 +12,7 @@ anyhow = { workspace = true }
 parking_lot = { workspace = true }
 url = { workspace = true }
 bytes = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 
 # Mirrors the workspace lints, except unsafe_code is "deny" instead of "forbid":
 # ExternalHandle carries raw GPU/surface handles and needs unsafe Send/Sync impls,

@@ -55,9 +55,9 @@ impl FormBody {
 /// A connected control with a `form` attribute that names no form has no owner (HTML 4.10.17.3,
 /// "reset the form owner").
 pub fn form_owner<C: RenderConfiguration>(doc: &EngineDocument<C>, id: NodeId) -> Option<NodeId> {
-    if let Some(f) = doc.attribute(id, "form") {
+    if let Some(f) = doc.attributes(id).and_then(|a| a.get_dom("form")) {
         if is_connected(doc, id) {
-            let target = doc.node_by_named_id_in(doc.tree_root(id), f)?;
+            let target = doc.node_by_dom_id_in(doc.tree_root(id), f)?;
             return (doc.tag_name(target) == Some("form")).then_some(target);
         }
     }
@@ -341,9 +341,6 @@ pub fn default_submitter<C: RenderConfiguration>(doc: &EngineDocument<C>, form: 
     let mut text_fields = 0;
     let mut stack = vec![doc.tree_root(form)];
     while let Some(id) = stack.pop() {
-        if doc.tag_name(id) == Some("template") {
-            continue;
-        }
         stack.extend(doc.children(id).iter().rev());
         if form_owner(doc, id) != Some(form) {
             continue;
@@ -447,6 +444,32 @@ mod tests {
         assert_eq!(form_owner(&doc, unmatched), None);
     }
 
+    /// `form=` and the form's id compare code units: a lone surrogate in both matches, and U+FFFD
+    /// in its place is another id.
+    #[test]
+    fn a_form_attribute_with_a_lone_surrogate_finds_its_form() {
+        use gosub_shared::dom_string::DomString;
+        let mut doc = gosub_html5::html_compile::<crate::html::DefaultRenderConfig>(
+            r#"<form id="f"></form><form id="r"></form><form id="t"></form><input id="i"><input id="p" form="t">"#,
+        );
+        let [form, replaced, plain_form, input, plain] =
+            ["f", "r", "t", "i", "p"].map(|id| doc.node_by_named_id(id).unwrap());
+        let lone = DomString::from_utf16(&[0x66, 0xD800]);
+        doc.set_attribute(form, "id", lone.clone());
+        doc.set_attribute(replaced, "id", "f\u{FFFD}");
+        doc.set_attribute(input, "form", lone);
+        assert_eq!(form_owner(&doc, input), Some(form));
+        doc.set_attribute(input, "form", "f\u{FFFD}");
+        assert_eq!(form_owner(&doc, input), Some(replaced));
+        doc.remove_attribute(replaced, "id");
+        assert_eq!(
+            form_owner(&doc, input),
+            None,
+            "U+FFFD does not name the lone surrogate's form"
+        );
+        assert_eq!(form_owner(&doc, plain), Some(plain_form));
+    }
+
     /// A connected control whose `form` names no form has no owner, even inside a form.
     #[test]
     fn a_form_attribute_that_misses_does_not_fall_back_to_the_ancestor() {
@@ -471,5 +494,28 @@ mod tests {
         let base = url::Url::parse("gemini://h.test/search").unwrap();
         let submission = submission(&doc, &InteractionSnapshot::default(), form, None, &base).expect("a submission");
         assert_eq!(submission.url.as_str(), "gemini://h.test/search?");
+    }
+
+    /// A control in template contents is not connected, and the contents end at their fragment:
+    /// neither `form=` nor an ancestor form gives it an owner (HTML 4.10.17.3).
+    #[test]
+    fn a_control_in_template_contents_has_no_form_owner() {
+        let doc = gosub_html5::html_compile::<crate::html::DefaultRenderConfig>(
+            r#"<form id="f"></form><template><input id="i" form="f"></template><form id="g"><template><input id="j"></template></form>"#,
+        );
+        assert_eq!(form_owner(&doc, crate::engine::test_support::anywhere(&doc, "i")), None);
+        assert_eq!(form_owner(&doc, crate::engine::test_support::anywhere(&doc, "j")), None);
+    }
+
+    /// Template contents are no part of the form's tree, so the walks over it find neither the
+    /// required field nor the submit button in them.
+    #[test]
+    fn template_contents_hold_no_controls_of_the_form() {
+        let doc = gosub_html5::html_compile::<crate::html::DefaultRenderConfig>(
+            r#"<form id="f"><input name="a"><template><input name="b" required><button>go</button></template></form>"#,
+        );
+        let form = doc.node_by_named_id("f").unwrap();
+        assert!(validity::invalid_controls(&doc, &InteractionSnapshot::default(), form).is_empty());
+        assert_eq!(default_submitter(&doc, form), Some(None), "the one text field submits");
     }
 }

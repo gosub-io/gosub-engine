@@ -53,6 +53,10 @@ wildcards = "warn"
 deny = [
     # AI Fork of serde_yaml
     "serde_yml",
+    # A JavaScript engine is used through its own crate only; everything else goes through
+    # the engine-neutral layer.
+    { crate = "v8", wrappers = ["gosub_js_v8"], reason = "only gosub_js_v8 may use V8" },
+    { crate = "rquickjs", reason = "V8 is the only JavaScript engine; the QuickJS track was removed" },
 ]
 
 [sources]

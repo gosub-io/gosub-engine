@@ -25,7 +25,13 @@ impl Css3<'_> {
     fn parse_rule_internal(&mut self) -> CssResult<Node> {
         let loc = self.tokenizer.current_location();
 
-        let prelude = self.parse_selector_list()?;
+        // A selector the parser refuses drops its rule like one the converter refuses, and is
+        // reported the same way.
+        let prelude = self.parse_selector_list().inspect_err(|err| {
+            if self.config.ignore_errors {
+                self.note_skipped(gosub_interface::css3::CssDroppedKind::InvalidSelector, err);
+            }
+        })?;
 
         self.consume(TokenType::LCurly)?;
         self.consume_whitespace_comments();

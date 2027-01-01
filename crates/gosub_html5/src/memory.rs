@@ -65,6 +65,7 @@ impl HeapSize for NodeDataTypeInternal {
             NodeDataTypeInternal::Comment(data) => data.heap_size(walk),
             NodeDataTypeInternal::Element(data) => data.heap_size(walk),
             NodeDataTypeInternal::ShadowRoot(data) => data.heap_size(walk),
+            NodeDataTypeInternal::DocumentFragment { .. } => {}
         }
     }
 }
