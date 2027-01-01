@@ -401,7 +401,7 @@ impl Inner {
         if let Some(route) = self.route.as_ref().filter(|_| !failure.answered) {
             match route.found_since(&client.servers, sent).await {
                 // The user is asked about the proxy's name, and not about this one as well.
-                Err(ResolveError::FallbackPending) => return Err(ResolveError::FallbackPending.into()),
+                Err(e @ ResolveError::FallbackPending { .. }) => return Err(e.into()),
                 // `sent` stays: a reply to another name since the first try shows the server is
                 // there.
                 Ok(true) => {
@@ -648,6 +648,10 @@ impl Inner {
         let Some(question) = &self.ask else {
             return Err(error);
         };
+        let pending = || ResolveError::FallbackPending {
+            server: question.server.clone(),
+            reason,
+        };
         let reply = {
             let mut consent = self.consent.lock();
             // Checked under the consent's lock: a reply forgets the consent after it is heard,
@@ -664,10 +668,10 @@ impl Inner {
             } else if consent.asking.is_none() {
                 Some(consent.asked(&self.consent, question, host, reason))
             } else if consent.waiting.iter().any(|(n, r)| *n == host && *r == reason) {
-                return Err(ResolveError::FallbackPending);
+                return Err(pending());
             } else if consent.waiting.len() < MOST_WAITING {
                 consent.waiting.push((host, reason));
-                return Err(ResolveError::FallbackPending);
+                return Err(pending());
             } else {
                 return Err(error);
             }
@@ -681,7 +685,7 @@ impl Inner {
                 return Err(error);
             }
             if !consent.allows(&host, reason) {
-                return Err(ResolveError::FallbackPending);
+                return Err(pending());
             }
         }
         self.ask_system(name, purpose).await

@@ -154,7 +154,7 @@ impl Route {
             match self.look_up(&host, None).await {
                 Ok(_) => return Ok(()),
                 // The user is asked about the proxy's name; the page waits for that answer.
-                Err(ResolveError::FallbackPending) => failed = Some(ResolveError::FallbackPending),
+                Err(e @ ResolveError::FallbackPending { .. }) => failed = Some(e),
                 Err(e) => {
                     failed.get_or_insert_with(|| {
                         ResolveError::Upstream(format!("the proxy {host} did not resolve: {e}"))
@@ -239,7 +239,7 @@ impl Route {
         }
         let unanswered = matches!(
             error,
-            ResolveError::Timeout | ResolveError::Upstream(_) | ResolveError::FallbackPending
+            ResolveError::Timeout | ResolveError::Upstream(_) | ResolveError::FallbackPending { .. }
         );
         if !unanswered {
             found.remove(host);

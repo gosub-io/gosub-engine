@@ -570,10 +570,13 @@ pub enum FromNet {
     DnsFallbackWithdrawn {
         id: u64,
     },
-    /// A lookup of `host` failed waiting for that answer. Sent before the reply of the
-    /// request it failed, so the broker knows why the request failed when the reply comes.
+    /// A lookup of `host` failed waiting for the answer to the question with `server` and
+    /// `reason`. Sent before the reply of the request it failed, so the broker knows why the
+    /// request failed when the reply comes.
     DnsFallbackPending {
         host: String,
+        server: String,
+        reason: gosub_dns::FallbackReason,
     },
 }
 

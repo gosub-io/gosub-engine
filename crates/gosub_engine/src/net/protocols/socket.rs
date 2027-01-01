@@ -754,7 +754,10 @@ mod tests {
     #[tokio::test]
     async fn a_lookup_that_waits_for_the_answer_names_the_name() {
         let policy = ReachPolicy::new(
-            FakeDns::failing(gosub_dns::ResolveError::FallbackPending),
+            FakeDns::failing(gosub_dns::ResolveError::FallbackPending {
+                server: "dns.test".into(),
+                reason: gosub_dns::FallbackReason::Unreachable,
+            }),
             AddressSpace::Public,
         );
         let url = Url::parse("on70://Gopher.Test/").unwrap();

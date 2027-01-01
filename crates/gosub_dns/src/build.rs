@@ -169,8 +169,8 @@ mod tests {
     use crate::config::tests::{server_of, Settings};
     use crate::config::Fallback;
     use crate::test_server::closed_port;
-    use crate::testing::Fake;
-    use crate::{lookup, OverrideTable, Source};
+    use crate::testing::{pending, Fake};
+    use crate::{lookup, FallbackReason, OverrideTable, Source};
     use parking_lot::Mutex;
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -307,7 +307,7 @@ mod tests {
             );
             let result = lookup(&*chains.uncached, "a.test", Purpose::Page).await;
             if prompt && asker {
-                assert_eq!(result, Err(ResolveError::FallbackPending));
+                assert_eq!(result, Err(pending(FallbackReason::Unreachable)));
                 assert_eq!(*ask.asked.lock(), ["a.test"]);
                 assert_eq!(*ask.proxies.lock(), [proxy]);
             } else {

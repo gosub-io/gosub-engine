@@ -1,6 +1,6 @@
 //! What this crate's tests share.
 
-use crate::{Answer, Host, Name, Purpose, ResolveError, Resolver, Resolving, Source};
+use crate::{Answer, FallbackReason, Host, Name, Purpose, ResolveError, Resolver, Resolving, Source};
 use hickory_resolver::proto::op::{Message, Query};
 use hickory_resolver::proto::rr::rdata::opt::EdnsCode;
 use parking_lot::Mutex;
@@ -30,6 +30,14 @@ pub(crate) fn response_to(request: &Message, query: &Query) -> Message {
     response.metadata.recursion_available = true;
     response.add_query(query.clone());
     response
+}
+
+/// The error of a lookup that waits for the answer about `dns.test`.
+pub(crate) fn pending(reason: FallbackReason) -> ResolveError {
+    ResolveError::FallbackPending {
+        server: "dns.test".to_string(),
+        reason,
+    }
 }
 
 pub(crate) fn ips(answer: &Answer) -> Vec<IpAddr> {

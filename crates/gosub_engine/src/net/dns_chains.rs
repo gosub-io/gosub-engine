@@ -2,11 +2,12 @@
 //! looks names up through the one its [`DnsCache`] names.
 
 use crate::zone::DnsCache;
-use gosub_dns::{Name, Purpose, ResolveError, Resolver, Resolving, Swappable};
+use gosub_dns::{FallbackReason, Name, Purpose, ResolveError, Resolver, Resolving, Swappable};
 use std::sync::Arc;
 
-/// Told the name of each lookup that failed with [`ResolveError::FallbackPending`].
-pub(crate) type NotePending = Arc<dyn Fn(&str) + Send + Sync>;
+/// Told the name of each lookup that failed with [`ResolveError::FallbackPending`], and the
+/// server and reason of the question it waits for.
+pub(crate) type NotePending = Arc<dyn Fn(&str, &str, FallbackReason) + Send + Sync>;
 
 /// Both chains of [`gosub_dns::build`], each replaced in place when the DNS configuration
 /// changes, so the fetchers built on them follow.
@@ -65,8 +66,8 @@ impl Resolver for Noting {
         let (note, name) = (Arc::clone(&self.note), name.clone());
         Box::pin(async move {
             let result = lookup.await;
-            if result == Err(ResolveError::FallbackPending) {
-                note(name.as_str());
+            if let Err(ResolveError::FallbackPending { server, reason }) = &result {
+                note(name.as_str(), server, *reason);
             }
             result
         })
@@ -86,16 +87,20 @@ mod tests {
     use super::*;
     use parking_lot::Mutex;
 
-    /// A lookup that fails with `FallbackPending` is noted, through either chain; any other
-    /// result is not.
+    /// A lookup that fails with `FallbackPending` is noted with the question it waits for,
+    /// through either chain; any other result is not.
     #[tokio::test]
     async fn a_pending_lookup_is_noted() {
-        let noted: Arc<Mutex<Vec<String>>> = Arc::default();
+        let noted: Arc<Mutex<Vec<(String, String, FallbackReason)>>> = Arc::default();
         let note: NotePending = {
             let noted = Arc::clone(&noted);
-            Arc::new(move |name: &str| noted.lock().push(name.to_string()))
+            Arc::new(move |name, server, reason| noted.lock().push((name.to_string(), server.to_string(), reason)))
         };
-        let pending = crate::net::fake_dns::FakeDns::failing(ResolveError::FallbackPending);
+        let waits = ResolveError::FallbackPending {
+            server: "dns.test".to_string(),
+            reason: FallbackReason::CertificateRejected,
+        };
+        let pending = crate::net::fake_dns::FakeDns::failing(waits.clone());
         let chains = DnsChains::new(
             gosub_dns::Chains {
                 cached: pending.clone(),
@@ -105,7 +110,7 @@ mod tests {
         );
         for dns_cache in [DnsCache::Shared, DnsCache::Off] {
             let failed = gosub_dns::lookup(&*chains.get(dns_cache), "A.Test", Purpose::Page).await;
-            assert_eq!(failed, Err(ResolveError::FallbackPending));
+            assert_eq!(failed, Err(waits.clone()));
         }
         let other = crate::net::fake_dns::FakeDns::failing(ResolveError::NotFound);
         chains.replace(gosub_dns::Chains {
@@ -113,6 +118,11 @@ mod tests {
             uncached: other,
         });
         let _ = gosub_dns::lookup(&*chains.get(DnsCache::Shared), "b.test", Purpose::Page).await;
-        assert_eq!(*noted.lock(), ["a.test", "a.test"]);
+        let want = (
+            "a.test".to_string(),
+            "dns.test".to_string(),
+            FallbackReason::CertificateRejected,
+        );
+        assert_eq!(*noted.lock(), [want.clone(), want]);
     }
 }
