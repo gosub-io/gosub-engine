@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gosub_interface::script::{
@@ -74,7 +74,7 @@ struct ParseJob {
     parse: DocumentParse,
     on_error: ErrorSink,
     /// Dropped when `parse` has returned.
-    finished: mpsc::Sender<()>,
+    finished: oneshot::Sender<()>,
 }
 
 enum Work {
@@ -138,10 +138,9 @@ impl Scripts<'_> {
 struct Running {
     id: u64,
     since: std::time::Instant,
-    /// Run by a parse, whose watch ends it (see [`Shared::watch_parse`]).
+    /// Run by a parse, and ended by the watch ([`start_watch`]).
     by_parse: bool,
-    /// Run by the thread on its own (a timer), and ended by the watch the parse leaves behind
-    /// ([`watch_tasks`]).
+    /// Run by the thread on its own (a timer), and ended by the watch ([`start_watch`]).
     by_task: bool,
 }
 
@@ -157,6 +156,9 @@ struct Shared {
     /// Makes the host, on the thread, for the first script or the parse's first readiness
     /// step (the realm claims the document then). Taken then.
     make: Mutex<Option<HostFactory>>,
+    /// The time limit of the page's scripts, set by its parse. The watch that holds them to it
+    /// starts with the host: a page whose scripts never run has nothing to watch.
+    limit: std::sync::OnceLock<Duration>,
 }
 
 impl Shared {
@@ -172,15 +174,6 @@ impl Shared {
         let out = run(host);
         *self.running.lock() = None;
         out
-    }
-
-    /// Ends each script of a parse that is still running `limit` after it started, until
-    /// `done` says the parse has returned.
-    fn watch_parse(&self, limit: Duration, done: &mpsc::Receiver<()>) {
-        let mut wait = limit;
-        while let Err(mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(wait) {
-            wait = self.check(|running| running.by_parse, limit);
-        }
     }
 
     /// Terminates the running script if `ours` says it is the one watched and it has run
@@ -242,6 +235,7 @@ impl ScriptThread {
                 origin,
                 next_id: std::sync::atomic::AtomicU64::new(1),
                 make: Mutex::new(Some(make)),
+                limit: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -278,27 +272,13 @@ impl ScriptThread {
         limit: Duration,
         on_error: ErrorSink,
     ) -> Result<impl Future<Output = ()> + Send + 'static, ScriptError> {
-        // The watch is a thread of its own, as the parse is: it ends a runaway script of the
-        // parse whether or not anyone still waits for it, runtime or not.
-        let (finished, done) = mpsc::channel();
-        let (watched, ended) = oneshot::channel();
-        let shared = Arc::clone(&self.shared);
-        std::thread::Builder::new()
-            .name("gosub-script-watch".to_owned())
-            .spawn(move || {
-                shared.watch_parse(limit, &done);
-                let _ = watched.send(());
-                // from here on the thread's timers are watched, for as long as the thread is
-                let tasks = Arc::downgrade(&shared);
-                drop(shared);
-                watch_tasks(&tasks, limit);
-            })
-            .map_err(|e| unavailable(&format!("no script watch: {e}")))?;
-        // not queued: `finished` goes, and with it the watch
+        // the watch starts with the host, if the page gets one (see `start_watch`)
+        let _ = self.shared.limit.set(limit);
+        let (finished, done) = oneshot::channel();
         self.submit_parse(parse, on_error, finished)?;
 
         Ok(async move {
-            let _ = ended.await;
+            let _ = done.await;
         })
     }
 
@@ -322,7 +302,7 @@ impl ScriptThread {
         &self,
         parse: DocumentParse,
         on_error: ErrorSink,
-        finished: mpsc::Sender<()>,
+        finished: oneshot::Sender<()>,
     ) -> Result<(), ScriptError> {
         self.queue(Work::Parse(ParseJob {
             parse,
@@ -393,14 +373,19 @@ struct Host {
 }
 
 impl Host {
-    fn get(&mut self, shared: &Shared) -> &mut Result<Box<dyn ScriptHost>, ScriptError> {
+    fn get(&mut self, shared: &Arc<Shared>) -> &mut Result<Box<dyn ScriptHost>, ScriptError> {
         self.made.get_or_insert_with(|| {
             let make = shared.make.lock().take();
             let host = make.map_or_else(|| Err(unavailable("the script thread did not start")), |make| make());
             if let Ok(host) = &host {
                 let _ = shared.terminator.set(host.terminator());
             }
-            host
+            // after a parse, no script runs unwatched: a watch that cannot start leaves the
+            // page without scripts
+            match shared.limit.get() {
+                Some(&limit) => host.and_then(|host| start_watch(shared, limit).map(|()| host)),
+                None => host,
+            }
         })
     }
 
@@ -417,14 +402,22 @@ impl Host {
     }
 }
 
-/// Ends a timer callback that is still running `limit` after it started, until the thread
-/// is gone.
-fn watch_tasks(shared: &Weak<Shared>, limit: Duration) {
-    while let Some(watched) = shared.upgrade() {
-        let wait = watched.check(|running| running.by_task, limit);
-        drop(watched);
-        std::thread::sleep(wait);
-    }
+/// Starts the watch: a thread of its own, as the parse is, that ends a script of the parse or
+/// a timer still running `limit` after it started, whether or not anyone waits for it, until
+/// the script thread is gone. Scripts queued with [`ScriptThread::submit`] have a watch each.
+fn start_watch(shared: &Arc<Shared>, limit: Duration) -> Result<(), ScriptError> {
+    let shared = Arc::downgrade(shared);
+    std::thread::Builder::new()
+        .name("gosub-script-watch".to_owned())
+        .spawn(move || {
+            while let Some(watched) = shared.upgrade() {
+                let wait = watched.check(|running| running.by_parse || running.by_task, limit);
+                drop(watched);
+                std::thread::sleep(wait);
+            }
+        })
+        .map(drop)
+        .map_err(|e| unavailable(&format!("no script watch: {e}")))
 }
 
 /// The page's host and what the thread shares with its watches.
@@ -575,7 +568,7 @@ fn run_timers(host: &RefCell<Host>, shared: &Shared, slot: &mut Slot, lender: &L
 #[allow(clippy::too_many_arguments)]
 fn run_script(
     host: &RefCell<Host>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     id: u64,
     by_parse: bool,
     source: Source<'_>,
@@ -1667,6 +1660,43 @@ mod tests {
         assert_eq!(*made.lock(), Some(parsed_on), "the script ran on another thread");
     }
 
+    /// The watch starts with the page's host: a page whose parse ran no script has no thread
+    /// watching it until its first script. The watch holds the page weakly (the stub keeps a
+    /// weak hold of its own).
+    #[tokio::test]
+    async fn a_page_is_watched_from_its_first_script() {
+        let (thread, _) = stub_thread();
+        let held = Arc::weak_count(&thread.shared);
+        let (source, _) = document_scripts(thread, LONG);
+        parse_with(&source, |_| {}).await;
+        let shared = Arc::clone(&source.thread.shared);
+        // time for a watch, if there were one, to take its hold
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(Arc::weak_count(&shared), held, "a page without scripts is watched");
+
+        let ran = source
+            .thread
+            .execute("1".to_owned(), ScriptOrigin::default(), LONG)
+            .await;
+        assert!(ran.is_ok(), "{ran:?}");
+        assert_eq!(Arc::weak_count(&shared), held + 1, "a page with scripts is not watched");
+    }
+
+    /// A parse that runs a script brings the watch with it.
+    #[tokio::test]
+    async fn a_page_whose_parse_runs_a_script_is_watched() {
+        let (thread, _) = stub_thread();
+        let held = Arc::weak_count(&thread.shared);
+        let (source, _) = document_scripts(thread, LONG);
+        let parsed = parse_with(&source, |host| host.execute("abc", &ScriptOrigin::default())).await;
+        assert!(parsed.is_ok(), "{parsed:?}");
+        assert_eq!(
+            Arc::weak_count(&source.thread.shared),
+            held + 1,
+            "the parse's script is not watched"
+        );
+    }
+
     /// A thread kept after a parse that made no host ends when the page lets go of it.
     #[tokio::test]
     async fn a_thread_kept_after_a_parse_without_scripts_ends_with_its_page() {
@@ -1804,10 +1834,11 @@ mod tests {
         let (thread, _) = stub_thread();
         let (source, _) = document_scripts(thread, Duration::ZERO);
 
-        // A parse that runs no script for a while, as one waiting for a stylesheet. Measured
-        // from inside it, when the watch has started. Other tests' watches may count too,
-        // which only makes this stricter.
-        let (used, took) = parse_with(&source, |_| {
+        // A parse that ran a script, which starts the watch, and then runs none for a while,
+        // as one waiting for a stylesheet. Measured from inside it. Other tests' watches may
+        // count too, which only makes this stricter.
+        let (used, took) = parse_with(&source, |host| {
+            assert!(host.execute("abc", &ScriptOrigin::default()).is_ok());
             std::thread::sleep(Duration::from_millis(100));
             let before = cpu_by_thread("gosub-script-watch");
             let since = std::time::Instant::now();

@@ -135,8 +135,9 @@ fragment, and anything when scripting is disabled. A script that fails does not 
 parse. In-process, the engine
 parses a document whose scripts run on the script thread of that document
 (`DocumentScripts`), and the parser calls the host there directly, as it does in a
-renderer process. A thread of its own (`gosub-script-watch`) watches the parse and ends a
-script that runs past `scripting.max_run_ms`. The script thread becomes the tab's when the
+renderer process. Once the page has a host (its first script), a thread of its own
+(`gosub-script-watch`) ends a script of the parse or a timer that runs past
+`scripting.max_run_ms`; a page whose scripts never run has no such thread. The script thread becomes the tab's when the
 navigation commits, so `ExecuteScript` sees what the page's scripts left. A failing page
 script is a `JavaScriptError` event.
 
