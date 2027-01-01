@@ -46,6 +46,9 @@ pub struct TabIdentity {
     /// reload, history). A navigation's hops are judged against it for
     /// `SameSite`, not against `top_level`, which is already the target.
     pub initiators: VecDeque<(NavigationId, Option<Url>)>,
+    /// The last navigation that started a failed one again, and how far that one might reach
+    /// (see [`Self::protocol_navigation_reach`]).
+    pub(crate) kept_reach: Option<(NavigationId, AddressSpace)>,
     /// The document each recent reference's loads are made for, newest last,
     /// as the engine stamped it on them (their referrer). A page keeps loading
     /// after a navigation away from it has started, and `top_level` is then
@@ -64,6 +67,7 @@ impl TabIdentity {
             navigations: VecDeque::new(),
             committed: None,
             initiators: VecDeque::new(),
+            kept_reach: None,
             documents: VecDeque::new(),
             cache_disabled: false,
         }
@@ -179,14 +183,19 @@ impl TabIdentity {
     /// How far a navigation over one of the engine's own protocols (`net::protocols`) may
     /// reach. The user's own goes anywhere; one a page started (its link or its form) goes
     /// no further than that page's space, which is the tab's committed document until the
-    /// new one commits. Unlike http, such a protocol writes what the page put in the URL
-    /// straight to a socket, so a public page must not aim it at this machine's services.
+    /// new one commits. One that starts a failed one again goes as far as that one might: the
+    /// tab can show the shell's page for the failure by then. Unlike http, such a protocol
+    /// writes what the page put in the URL straight to a socket, so a public page must not aim
+    /// it at this machine's services.
     /// One never announced is public: every navigation is announced ahead of its request,
     /// in the same queue, so that is none the tab made.
     pub fn protocol_navigation_reach(&self, navigation: NavigationId) -> AddressSpace {
         match self.navigating(navigation) {
             Some(None) => AddressSpace::Loopback,
-            Some(Some(_)) => self.document_space(None),
+            Some(Some(_)) => match self.kept_reach {
+                Some((again, reach)) if again == navigation => reach,
+                _ => self.document_space(None),
+            },
             None => AddressSpace::Public,
         }
     }
@@ -256,6 +265,14 @@ impl TabIdentityRegistry {
         entry.initiators.push_back((navigation, initiator));
         while entry.initiators.len() > KEPT_NAVIGATIONS {
             entry.initiators.pop_front();
+        }
+    }
+
+    /// Record that `navigation` starts a failed one again, which might reach as far as
+    /// `reach`. Before its request is submitted.
+    pub(crate) fn keep_reach(&self, tab_id: TabId, navigation: NavigationId, reach: AddressSpace) {
+        if let Some(mut entry) = self.tabs.get_mut(&tab_id) {
+            entry.kept_reach = Some((navigation, reach));
         }
     }
 
@@ -434,6 +451,51 @@ mod tests {
         assert_eq!(reach(form), Local, "an intranet page's form");
 
         assert_eq!(reach(NavigationId::new()), Public, "never announced");
+    }
+
+    /// A navigation started again has the reach of the one that failed, whatever the tab shows
+    /// by then, also when it fails and starts once more; the page's next one does not.
+    #[test]
+    fn a_navigation_started_again_keeps_its_reach() {
+        use crate::engine::types::NavigationId;
+        use crate::net::ssrf::AddressSpace::{Local, Loopback, Public};
+
+        for scheme in ["gopher", "gemini", "finger"] {
+            let page = Url::parse(&format!("{scheme}://page.test/")).unwrap();
+            for (shown, later) in [(Local, Public), (Loopback, Public), (Public, Local), (Public, Loopback)] {
+                let reg = TabIdentityRegistry::new();
+                let tab = TabId::new();
+                reg.register(
+                    tab,
+                    jar(),
+                    crate::net::protocols::identities::ZoneCertificates::default(),
+                );
+                let reach = |n| reg.get(tab).unwrap().protocol_navigation_reach(n);
+                let show = |space| {
+                    let navigation = NavigationId::new();
+                    reg.record_navigation(tab, navigation, space);
+                    reg.commit_navigation(tab, navigation);
+                };
+                show(shown);
+                let first = NavigationId::new();
+                reg.start_navigation(tab, first, Some(page.clone()));
+                // Read at the failure, before the shell shows its page for it.
+                let mut kept = reach(first);
+                assert_eq!(kept, shown, "{scheme}");
+
+                show(later);
+                for _ in 0..2 {
+                    let again = NavigationId::new();
+                    reg.start_navigation(tab, again, Some(page.clone()));
+                    reg.keep_reach(tab, again, kept);
+                    kept = reach(again);
+                    assert_eq!(kept, shown, "{scheme}: {later:?} shown by then");
+                }
+                let next = NavigationId::new();
+                reg.start_navigation(tab, next, Some(page.clone()));
+                assert_eq!(reach(next), later, "{scheme}: a link of the page shown now");
+            }
+        }
     }
 
     #[test]
