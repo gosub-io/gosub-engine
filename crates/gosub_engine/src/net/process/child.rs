@@ -47,21 +47,12 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     gosub_sandbox::capture_process_title_region();
     gosub_sandbox::set_process_title("gosub-net", "gosub: network process");
 
-    // Load glibc's NSS resolver modules *now*, while this process may still open
-    // and map libraries. `getaddrinfo` `dlopen`s them on first use, which the
-    // sandbox denies: names would resolve without them, or not at all. Same
-    // shape as the font warm-up in the renderer: do the thing that needs the
-    // privilege before dropping it.
+    // Ready the system resolver *now*, while this process may still open what it
+    // needs: glibc `dlopen`s its NSS modules on first use, macOS connects to
+    // mDNSResponder. The sandbox denies both: names would resolve without them, or
+    // not at all. Same shape as the font warm-up in the renderer: do the thing that
+    // needs the privilege before dropping it.
     gosub_sandbox::preload_resolver();
-    // Off Linux the warm-up is a lookup of a name that does not resolve. It sends
-    // a query to the nameserver, also in DoH or DoT mode. Whether the sandbox
-    // there needs it is not known.
-    #[cfg(not(target_os = "linux"))]
-    {
-        use std::net::ToSocketAddrs;
-        #[allow(clippy::disallowed_methods)] // the warm-up, the answer unused
-        let _ = "gosub-resolver-warmup.invalid:80".to_socket_addrs();
-    }
 
     // Read-only, and only these: the resolver configuration and the trust store.
     // A network stack that cannot read them cannot resolve a name or verify a

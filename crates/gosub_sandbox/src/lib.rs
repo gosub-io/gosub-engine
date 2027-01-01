@@ -495,11 +495,12 @@ pub fn preload_lazy_libraries() {
     imp::preload_lazy_libraries();
 }
 
-/// Load the modules the system resolver would otherwise `dlopen` on the first
-/// lookup, which the net lockdown cannot allow. Sends nothing. Call before
-/// [`scope_net_filesystem`]. A no-op off Linux.
+/// Load or open what the system resolver would otherwise get on the first lookup,
+/// which the net lockdown cannot allow: glibc's modules, the connection to
+/// mDNSResponder on macOS. Sends no DNS query. Call before
+/// [`scope_net_filesystem`]. A no-op elsewhere.
 pub fn preload_resolver() {
-    #[cfg(all(feature = "multi-process", target_os = "linux"))]
+    #[cfg(all(feature = "multi-process", any(target_os = "linux", target_os = "macos")))]
     imp::preload_resolver();
 }
 

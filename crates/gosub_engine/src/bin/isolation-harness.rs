@@ -160,7 +160,8 @@ fn main() {
 
     let scenario = std::env::args().nth(1).unwrap_or_default();
     // The servers of the scenarios are on this machine, not behind its proxy. Those of these two
-    // are on the internet.
+    // are on the internet. So is the one of `resolve-existing` with a port, but a proxy would look
+    // its name up instead.
     if !matches!(scenario.as_str(), "engine-soak" | "engine-stress") {
         for name in [
             "HTTP_PROXY",
@@ -197,6 +198,7 @@ fn main() {
         "engine-security" => engine_security(),
         "oversized" => oversized(),
         "resolve" => resolve(),
+        "resolve-existing" => resolve_existing(),
         #[cfg(target_os = "linux")]
         "quiet-start" => quiet_start(),
         "nameservers" => nameservers(),
@@ -427,6 +429,74 @@ fn resolve() -> i32 {
         }
         other => {
             eprintln!("the network process did not survive: {other:?}");
+            1
+        }
+    }
+}
+
+/// `resolve-existing <name> [port]`: the first lookup of a network process, in `system` mode, is
+/// for a name that exists. Without a port a server on this machine is reached by the name, which
+/// then has to be this machine's. Nothing here is skipped: a name that does not resolve outside
+/// the sandbox either is a failure, with its own message.
+fn resolve_existing() -> i32 {
+    use gosub_engine::net::process::client::{NetProcess, Outbound};
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let Some(name) = std::env::args().nth(2) else {
+        eprintln!("resolve-existing wants a name");
+        return 2;
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    // Outside the sandbox first: a failure after this is the sandbox's.
+    let found = match runtime.block_on(gosub_dns::lookup(&gosub_dns::System, &name, gosub_dns::Purpose::Page)) {
+        Ok(answer) if answer.source == gosub_dns::Source::System => answer.addrs,
+        other => {
+            eprintln!("the system's resolver does not answer {name} outside the sandbox: {other:?}");
+            return 1;
+        }
+    };
+    println!("outside the sandbox {name} is {found:?}");
+    let port = match std::env::args().nth(3) {
+        Some(port) => port,
+        None => {
+            let Some(listener) = found.iter().find_map(|addr| TcpListener::bind(addr).ok()) else {
+                eprintln!("no address of {name} can be listened on: {found:?}");
+                return 1;
+            };
+            let Ok(addr) = listener.local_addr() else {
+                eprintln!("the test server has no address");
+                return 1;
+            };
+            serve_tagged(listener, BODY);
+            addr.port().to_string()
+        }
+    };
+
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let out = Outbound {
+        reach: AddressSpace::Loopback,
+        ..Outbound::get(format!("http://{name}:{port}/"))
+    };
+    let outcome = runtime.block_on(net.fetch(out, &cancel, None)).outcome;
+    net.shutdown();
+    match outcome {
+        FetchOutcome::Ok { status: 200, .. } => {
+            println!("{name} resolved in the sandbox");
+            0
+        }
+        other => {
+            eprintln!("{name} did not load through the network process: {other:?}");
             1
         }
     }
