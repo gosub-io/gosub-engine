@@ -160,8 +160,7 @@ fn main() {
 
     let scenario = std::env::args().nth(1).unwrap_or_default();
     // The servers of the scenarios are on this machine, not behind its proxy. Those of these two
-    // are on the internet. So is the one of `resolve-existing` with a port, but a proxy would look
-    // its name up instead.
+    // are on the internet.
     if !matches!(scenario.as_str(), "engine-soak" | "engine-stress") {
         for name in [
             "HTTP_PROXY",
@@ -434,9 +433,9 @@ fn resolve() -> i32 {
     }
 }
 
-/// `resolve-existing <name> [port]`: the first lookup of a network process, in `system` mode, is
-/// for a name that exists. Without a port a server on this machine is reached by the name, which
-/// then has to be this machine's. Nothing here is skipped: a name that does not resolve outside
+/// `resolve-existing <name>`: the first lookup of a network process, in `system` mode, is for a
+/// name that exists. A server on this machine is reached by it, so it has to be this machine's.
+/// Nothing here is skipped: a name that does not resolve outside
 /// the sandbox either is a failure, with its own message.
 fn resolve_existing() -> i32 {
     use gosub_engine::net::process::client::{NetProcess, Outbound};
@@ -460,21 +459,16 @@ fn resolve_existing() -> i32 {
         }
     };
     println!("outside the sandbox {name} is {found:?}");
-    let port = match std::env::args().nth(3) {
-        Some(port) => port,
-        None => {
-            let Some(listener) = found.iter().find_map(|addr| TcpListener::bind(addr).ok()) else {
-                eprintln!("no address of {name} can be listened on: {found:?}");
-                return 1;
-            };
-            let Ok(addr) = listener.local_addr() else {
-                eprintln!("the test server has no address");
-                return 1;
-            };
-            serve_tagged(listener, BODY);
-            addr.port().to_string()
-        }
+    let Some(listener) = found.iter().find_map(|addr| TcpListener::bind(addr).ok()) else {
+        eprintln!("no address of {name} can be listened on: {found:?}");
+        return 1;
     };
+    let Ok(addr) = listener.local_addr() else {
+        eprintln!("the test server has no address");
+        return 1;
+    };
+    let port = addr.port();
+    serve_tagged(listener, BODY);
 
     let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
         Ok(n) => n,
