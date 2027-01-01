@@ -17,7 +17,7 @@ pub fn fetcher_config_from(cfg: &gosub_config::Config) -> FetcherConfig {
 pub(crate) fn dns_config_from(cfg: &gosub_config::Config, files: &gosub_dns::SystemFiles) -> gosub_dns::DnsConfig {
     // `value_string` because `get_string` warns on a setting that is not a string, and
     // dns.local.* are a bool and a map.
-    let dns = gosub_dns::DnsConfig::from_settings_in(
+    gosub_dns::DnsConfig::from_settings_in(
         |key| match cfg.get(key) {
             Ok(Some(value)) => value.value_string(),
             Ok(None) => String::new(),
@@ -27,10 +27,7 @@ pub(crate) fn dns_config_from(cfg: &gosub_config::Config, files: &gosub_dns::Sys
             }
         },
         files,
-    );
-    #[cfg(feature = "process-isolation")]
-    let dns = fit_message(dns);
-    dns
+    )
 }
 
 /// Kept free in the message that carries the DNS configuration, for the other settings in it.
@@ -38,12 +35,20 @@ pub(crate) fn dns_config_from(cfg: &gosub_config::Config, files: &gosub_dns::Sys
 const OTHER_SETTINGS_LEN: u64 = 1024 * 1024;
 
 /// Shortens the hosts file in `dns` until the network process can be sent it, at its start and
-/// on a later change. The override table is bounded where it is read.
+/// on a later change. Only for what is sent: a resolver in this process takes the whole file.
+/// The override table is bounded where it is read.
 #[cfg(feature = "process-isolation")]
-fn fit_message(mut dns: gosub_dns::DnsConfig) -> gosub_dns::DnsConfig {
+pub(crate) fn fit_message(mut dns: gosub_dns::DnsConfig) -> gosub_dns::DnsConfig {
     let max = u64::from(gosub_ipc::MAX_FRAME_LEN) - OTHER_SETTINGS_LEN;
     match gosub_ipc::frame_len(&dns) {
-        Ok(len) if len > max => dns.shorten_hosts((len - max) as usize),
+        Ok(len) if len > max => {
+            // Logged here: the network process has no log of its own.
+            if dns.shorten_hosts((len - max) as usize) {
+                if let Some(warning) = dns.warnings().last() {
+                    log::warn!("network process: {warning}");
+                }
+            }
+        }
         _ => {}
     }
     dns
@@ -641,7 +646,8 @@ mod settings_tests {
     }
 
     /// A full override table and a full hosts file are over the message limit together: the
-    /// hosts file is cut, at a line, and the table is not.
+    /// hosts file is cut for the network process, at a line, and the table is not. A resolver in
+    /// this process gets both whole.
     #[cfg(feature = "process-isolation")]
     #[test]
     fn a_hosts_file_is_cut_to_fit_the_message_next_to_the_table() {
@@ -656,7 +662,10 @@ mod settings_tests {
         let line = b"192.0.2.9 h\xe9.test \xc3\xa9.test\n";
         let hosts = line.repeat(8 * 1024 * 1024 / line.len());
         for mode in ["nameservers", "doh"] {
-            let dns = dns_from(mode, &table, &hosts);
+            let whole = dns_from(mode, &table, &hosts);
+            assert!(whole.warnings().is_empty(), "{mode}: {:?}", whole.warnings());
+            assert!(!fits(&whole), "{mode}");
+            let dns = fit_message(whole);
             assert!(fits(&dns), "{mode}");
             assert_eq!(dns.overrides, alone.overrides, "{mode}");
             let [warning] = dns.warnings() else {
@@ -689,7 +698,7 @@ mod settings_tests {
             .map(|i| format!("ads{i:06}.tracker.example.com="))
             .collect();
         let hosts = b"192.0.2.9 h.test\n".repeat(8 * 1024 * 1024 / 17);
-        let dns = dns_from("nameservers", &table.join(","), &hosts);
+        let dns = fit_message(dns_from("nameservers", &table.join(","), &hosts));
         assert!(dns.warnings().is_empty(), "{:?}", dns.warnings());
         assert!(gosub_ipc::frame_len(&dns).unwrap() > hosts.len() as u64);
         assert!(fits(&dns));

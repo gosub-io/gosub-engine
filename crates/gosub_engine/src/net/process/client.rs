@@ -1026,7 +1026,8 @@ fn start_reader(
 
 impl NetProcess {
     /// Re-exec this binary as the network process and connect to it. Its
-    /// fetchers are built from `settings`. With `vault`, the child also
+    /// fetchers are built from `settings`, the hosts file in them cut where it
+    /// does not fit the message. With `vault`, the child also
     /// inherits its line to the cookie vault. Its DNS fallback questions are
     /// answered no.
     pub fn spawn(vault: Option<VaultLine>, settings: FetcherSettings) -> anyhow::Result<Self> {
@@ -1036,9 +1037,10 @@ impl NetProcess {
     /// [`NetProcess::spawn`], with the process's DNS fallback questions put to `dns_fallback`.
     pub(crate) fn spawn_asking(
         vault: Option<VaultLine>,
-        settings: FetcherSettings,
+        mut settings: FetcherSettings,
         dns_fallback: DnsFallback,
     ) -> anyhow::Result<Self> {
+        settings.dns = crate::net::fetcher::fit_message(settings.dns);
         let launched = launch(vault, &settings)?;
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let askers: Askers = Arc::new(Mutex::new(HashMap::new()));
@@ -1240,8 +1242,10 @@ impl NetProcess {
         answer.map_err(|_| anyhow::anyhow!("the network process did not answer the audit"))
     }
 
-    /// Look names up by `dns` from now on, also in a process respawned later. Blocking.
+    /// Look names up by `dns` from now on, also in a process respawned later. Its hosts
+    /// file is cut where it does not fit the message. Blocking.
     pub fn set_dns(&self, dns: gosub_dns::DnsConfig) {
+        let dns = crate::net::fetcher::fit_message(dns);
         // Under `respawn`: a respawn under way launches with the old configuration, and is
         // the process this goes to.
         let _respawn = self.respawn.lock();

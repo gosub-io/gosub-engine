@@ -540,8 +540,8 @@ fn the_network_process_stops_loading_a_name_blocked_in_the_dns_settings() {
     expect_ok(&["dns-live", "blocked"]);
 }
 
-/// An override table of more text than fits in one message does not keep the network process
-/// from starting, or from taking a change to it.
+/// An override table and a hosts file of more text than fits in one message do not keep the
+/// network process from starting, or from taking a change to them.
 #[test]
 fn the_network_process_starts_with_an_override_table_over_the_message_limit() {
     expect_ok(&["dns-live", "large"]);
