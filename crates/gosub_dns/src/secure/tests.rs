@@ -4,7 +4,7 @@ mod outage;
 use super::*;
 use crate::cache::{Cache, CacheRules};
 use crate::test_server::{certificates, closed_port, issue, serve_doh, server_config};
-use crate::testing::{ips, padded, response_to, Fake};
+use crate::testing::{ips, padded, pending, response_to, Fake};
 use hickory_resolver::proto::op::{Message, ResponseCode};
 use hickory_resolver::proto::rr::rdata::{A, AAAA};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};

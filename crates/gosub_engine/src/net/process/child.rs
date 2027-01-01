@@ -108,10 +108,12 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // the request: both go over this link, in order.
     let note: crate::net::dns_chains::NotePending = {
         let link_tx = Arc::clone(&link_tx);
-        Arc::new(move |host: &str| {
-            let _ = link_tx
-                .lock()
-                .send(&FromNet::DnsFallbackPending { host: host.to_string() });
+        Arc::new(move |host, server, reason| {
+            let _ = link_tx.lock().send(&FromNet::DnsFallbackPending {
+                host: host.to_string(),
+                server: server.to_string(),
+                reason,
+            });
         })
     };
     let settings = match link_rx.recv::<ToNet>() {
@@ -1103,7 +1105,7 @@ mod configure_tests {
         cfg.set_storage(Box::new(storage));
         let settings = crate::net::FetcherSettings::from_config(&cfg);
 
-        let dns = configured(&settings, None, std::sync::Arc::new(|_: &str| {}))
+        let dns = configured(&settings, None, std::sync::Arc::new(|_, _, _| {}))
             .1
             .get(crate::zone::DnsCache::Shared);
         let err = gosub_dns::lookup(&*dns, "example.test", gosub_dns::Purpose::Page)
@@ -1119,7 +1121,7 @@ mod configure_tests {
         let dns = configured(
             &crate::net::FetcherSettings::default(),
             None,
-            std::sync::Arc::new(|_: &str| {}),
+            std::sync::Arc::new(|_, _, _| {}),
         )
         .1
         .get(crate::zone::DnsCache::Shared);
@@ -1151,7 +1153,7 @@ mod overrides_tests {
         let dns = configured(
             &crate::net::FetcherSettings::from_config(&cfg),
             None,
-            std::sync::Arc::new(|_: &str| {}),
+            std::sync::Arc::new(|_, _, _| {}),
         )
         .1
         .get(crate::zone::DnsCache::Shared);

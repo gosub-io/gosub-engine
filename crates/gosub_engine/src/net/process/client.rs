@@ -912,9 +912,11 @@ fn start_reader(
                     FromNet::DnsFallbackWithdrawn { id } => {
                         fallback_questions.lock().remove(&id);
                     }
-                    FromNet::DnsFallbackPending { host } => {
+                    FromNet::DnsFallbackPending { host, server, reason } => {
                         if let Some((prompt, _)) = &dns_fallback {
-                            prompt.note_pending(&cut_string(host, MAX_EVENT_STRING));
+                            // The server cut as the question's is, so the two still match.
+                            let server = cut_string(server, MAX_EVENT_STRING);
+                            prompt.note_pending(&cut_string(host, MAX_EVENT_STRING), &server, reason);
                         }
                     }
                     // Kept only for a request opened for it, under its own page.
@@ -2146,6 +2148,87 @@ mod tests {
             "{answer:?}"
         );
         assert!(answers.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+    }
+
+    /// Two resolvers of the network process ask at once: a navigation follows the answer to the
+    /// question its own lookup waits for, in either order, and not the other one's. One whose
+    /// question is taken back is not started again.
+    #[test]
+    fn a_navigation_follows_its_own_question_over_the_link() {
+        use crate::engine::events::TabCommand;
+        use crate::tab::TabId;
+        use DnsFallbackAnswer::{Deny, UntilRecovered};
+
+        /// Waits for what the reader does with a message.
+        fn until<T>(what: &str, mut get: impl FnMut() -> Option<T>) -> T {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(got) = get() {
+                    return got;
+                }
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        // The answers to the question of new-dns.test, which the lookup waits for, and to that
+        // of old-dns.test; `None` takes it back.
+        for (own, other, started) in [
+            (Some(UntilRecovered), Deny, true),
+            (Some(Deny), UntilRecovered, false),
+            (None, UntilRecovered, false),
+        ] {
+            for own_first in [true, false] {
+                let what = format!("own {own:?}, other {other:?}, own first {own_first}");
+                let prompt = Arc::new(DnsFallbackPrompt::default());
+                prompt.set_enabled(true);
+                let (events, _events_rx) = tokio::sync::broadcast::channel(16);
+                let ReaderLink {
+                    mut child_tx,
+                    child_rx: _child_rx,
+                    ..
+                } = reader_link(Some((Arc::clone(&prompt), events.clone())));
+                let servers = ["new-dns.test", "old-dns.test"];
+                for id in if own_first { [0, 1] } else { [1, 0] } {
+                    let question = gosub_dns::FallbackQuestion {
+                        server: servers[id].into(),
+                        host: "a.test".into(),
+                        reason: gosub_dns::FallbackReason::Unreachable,
+                        proxy: false,
+                    };
+                    let id = id as u64;
+                    child_tx.send(&FromNet::AskDnsFallback { id, question }).unwrap();
+                }
+                child_tx
+                    .send(&FromNet::DnsFallbackPending {
+                        host: "a.test".into(),
+                        server: servers[0].into(),
+                        reason: gosub_dns::FallbackReason::Unreachable,
+                    })
+                    .unwrap();
+                let (tab, mut commands) = tokio::sync::mpsc::channel(4);
+                let error = format!("host a.test did not resolve: {}", gosub_dns::FALLBACK_PENDING);
+                let tab_id = TabId::new();
+                until(&what, || {
+                    prompt.note_failed(tab_id, &error, tab.downgrade()).then_some(())
+                });
+                if own.is_none() {
+                    child_tx.send(&FromNet::DnsFallbackWithdrawn { id: 0 }).unwrap();
+                    until(&what, || {
+                        let told = prompt.question(&events)?;
+                        (told.server == servers[1] && prompt.waiting_tabs() == 0).then_some(())
+                    });
+                }
+                while let Some(told) = prompt.question(&events) {
+                    let answer = if told.server == servers[0] { own.unwrap() } else { other };
+                    prompt.answer(told.token, answer, &events);
+                    // No runtime here, so the tab is told before `answer` returns.
+                    let retried = matches!(commands.try_recv(), Ok(TabCommand::RetryAfterDnsFallback));
+                    assert_eq!(retried, started && told.server == servers[0], "{what}: {}", told.server);
+                }
+                assert_eq!(prompt.waiting_tabs(), 0, "{what}");
+            }
+        }
     }
 
     /// Pin answers past the cap get no slot until one in flight is sent.

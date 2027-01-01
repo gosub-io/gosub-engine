@@ -246,7 +246,8 @@ impl IoRouter {
         system_files: gosub_dns::SystemFiles,
     ) -> Self {
         let prompt = Arc::clone(&engine_ctx.dns_fallback);
-        let note: crate::net::dns_chains::NotePending = Arc::new(move |host: &str| prompt.note_pending(host));
+        let note: crate::net::dns_chains::NotePending =
+            Arc::new(move |host, server, reason| prompt.note_pending(host, server, reason));
         let dns = DnsChains::new(dns, note);
         let local_ctx = EngineNetContext {
             resource_tx: engine_ctx.resource_tx.clone(),
@@ -2533,7 +2534,11 @@ mod tests {
             let system = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
             let chains = gosub_dns::build_asking_with(&config, Some(asker(&ctx)), None, system);
             let failed = gosub_dns::lookup(&*chains.cached, "page.test", gosub_dns::Purpose::Page).await;
-            assert_eq!(failed, Err(gosub_dns::ResolveError::FallbackPending));
+            let pending = gosub_dns::ResolveError::FallbackPending {
+                server: "dns.test".into(),
+                reason: gosub_dns::FallbackReason::Unreachable,
+            };
+            assert_eq!(failed, Err(pending));
             let told: Vec<bool> = std::iter::from_fn(|| events.try_recv().ok())
                 .filter_map(|event| match event {
                     EngineEvent::DnsFallbackAsked(question) => Some(question.proxy),
