@@ -14,6 +14,7 @@ use crate::fork_server::protocol::InputEvent;
 use crate::html::RenderConfiguration;
 use crate::net::req_ref_tracker::{RequestReference, REF_REGISTRY};
 use crate::net::security::SECURITY;
+use crate::net::ssrf::AddressSpace;
 use crate::net::types::{
     FetchHandle, FetchRequest, FetchResult, FetchResultMeta, Initiator, NetError, Priority, RequestBody, ResourceKind,
     SubresourceOf,
@@ -274,6 +275,9 @@ struct DnsRetry {
     url: Url,
     history: HistoryIntent,
     start: NavStart,
+    /// How far it might reach. Kept, as by the time it starts again the tab can show the
+    /// shell's page for the failure, not the page that started it.
+    reach: AddressSpace,
 }
 
 /// What the tab keeps while a navigation waits for the user's answer on the DNS fallback.
@@ -1245,6 +1249,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
                             url: nav.url.clone(),
                             history: nav.history,
                             start: nav.start.clone(),
+                            reach: self
+                                .zone_context
+                                .tab_identities
+                                .get(self.tab_id)
+                                .map_or(AddressSpace::Public, |id| id.protocol_navigation_reach(nav_id)),
                         });
                     }
                 }
@@ -1925,7 +1934,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         retry.start.initiator.as_ref(),
                         retry.start.referrer_policy,
                         retry.start.cache_mode,
-                        false,
+                        Some(retry.reach),
                     );
                     self.dns_wait.page_late = page_due;
                 }
@@ -2973,11 +2982,12 @@ impl<C: RenderConfiguration> TabWorker<C> {
         referrer_policy: Option<gosub_sonar::ReferrerPolicy>,
         cache_mode: CacheMode,
     ) {
-        self.navigate_request_with(url, method, body, history, initiator, referrer_policy, cache_mode, true);
+        self.navigate_request_with(url, method, body, history, initiator, referrer_policy, cache_mode, None);
     }
 
-    /// `navigate_request`; without `in_document` the URL is fetched even when only its
-    /// fragment differs from the document shown.
+    /// `navigate_request`. `kept_reach` is set when this starts a failed navigation again: how
+    /// far that one might reach. The URL is then fetched even when only its fragment differs
+    /// from the document shown.
     #[allow(clippy::too_many_arguments)]
     fn navigate_request_with(
         &mut self,
@@ -2988,7 +2998,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         initiator: Option<&Url>,
         referrer_policy: Option<gosub_sonar::ReferrerPolicy>,
         cache_mode: CacheMode,
-        in_document: bool,
+        kept_reach: Option<AddressSpace>,
     ) {
         let url = match self.parse_url(url.into()) {
             Ok(u) => u,
@@ -3016,7 +3026,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         // to a URL with a fragment, as HTML's "navigate to a fragment" says: the document's
         // own URL without one loads it again. A traversal between two entries of the same
         // document never refetches.
-        let same_document = in_document
+        let same_document = kept_reach.is_none()
             && match history {
                 HistoryIntent::Reload => false,
                 HistoryIntent::Push | HistoryIntent::Replace => url.fragment().is_some() && self.is_same_document(&url),
@@ -3142,7 +3152,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         // itself is already attributed. Cookies are attached I/O-side from here on -
         // see `net::tab_identity`. Its own hops are judged against who started it.
         self.announce_top_level(&url);
-        self.announce_navigation(nav_id, initiator);
+        self.announce_navigation(nav_id, initiator, kept_reach);
 
         let mut fetch_headers = HeaderMap::new();
         if let Some(langs) = &self.services.accept_language {
@@ -3485,17 +3495,21 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
     /// Tell the I/O side who started network navigation `nav_id` (`None`: the
     /// user), in the same queue as its request, like
-    /// [`announce_top_level`](Self::announce_top_level).
-    fn announce_navigation(&self, nav_id: NavigationId, initiator: Option<&Url>) {
+    /// [`announce_top_level`](Self::announce_top_level). `reach` is that of the failed
+    /// navigation it starts again, if it does.
+    fn announce_navigation(&self, nav_id: NavigationId, initiator: Option<&Url>, reach: Option<AddressSpace>) {
         let announced = self.zone_context.io_tx.send(IoCommand::StartNavigation {
             tab_id: self.tab_id,
             nav_id,
             initiator: initiator.cloned(),
+            reach,
         });
         if announced.is_err() {
-            self.zone_context
-                .tab_identities
-                .start_navigation(self.tab_id, nav_id, initiator.cloned());
+            let identities = &self.zone_context.tab_identities;
+            identities.start_navigation(self.tab_id, nav_id, initiator.cloned());
+            if let Some(reach) = reach {
+                identities.keep_reach(self.tab_id, nav_id, reach);
+            }
         }
     }
 

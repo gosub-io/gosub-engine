@@ -862,6 +862,141 @@ async fn a_followed_link_keeps_its_referrer_policy() {
     t.stop().await;
 }
 
+/// Who starts a navigation, for the test below.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Starter {
+    /// A link on a page served from this machine.
+    LocalPage,
+    /// A link on a page the engine has no address for, which makes it public.
+    PublicPage,
+    User,
+}
+
+/// A gemini server on loopback that answers every request with `reply`. Gives its port.
+#[cfg(feature = "gemini")]
+async fn serve_gemini(reply: String) -> u16 {
+    let (_, config) = gosub_dns::test_server::certificates(&["127.0.0.1"], false);
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, reply) = (acceptor.clone(), reply.clone());
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let _ = stream.read(&mut [0u8; 2048]).await;
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+/// A page over `scheme` on loopback with a link to `name` at `port`. Gives its address.
+async fn serve_link(scheme: &str, name: &str, port: u16) -> String {
+    let localhost = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+    let page = match scheme {
+        "gopher" => serve(localhost, format!("1go\t/\t{name}\t{port}\r\n.\r\n")).await,
+        #[cfg(feature = "gemini")]
+        "gemini" => serve_gemini(format!("20 text/gemini\r\n=> gemini://{name}:{port}/ go\n")).await,
+        _ => serve(localhost, html(&format!("<a href='{scheme}://{name}:{port}/'>go</a>"))).await,
+    };
+    format!("{scheme}://127.0.0.1:{page}/")
+}
+
+/// Whether a navigation to a server on this machine, failed waiting and started again, gets
+/// to it. With `error_page` the shell shows its page for the failure before the allow.
+async fn reached_when_started_again(
+    (name, addr): (&str, std::net::SocketAddr),
+    scheme: &str,
+    starter: Starter,
+    error_page: bool,
+) -> bool {
+    let (port, seen) = serve_recording(addr, Duration::ZERO, |_| html("<title>T</title>")).await;
+    let target = format!("{scheme}://{name}:{port}/");
+    let case = format!("{scheme}, {starter:?}, error page {error_page}");
+
+    let mut t = asking().await;
+    let shown = match starter {
+        Starter::LocalPage => serve_link(scheme, name, port).await,
+        _ => "data:text/html,<title>P</title>".to_string(),
+    };
+    let tab = drawn(&mut t.zone, &mut t.events, &shown).await;
+    if starter == Starter::PublicPage {
+        let page = TabCommand::LoadHtml {
+            html: format!("<title>P</title><a href='{target}'>go</a>"),
+            base_url: format!("{scheme}://public.test/"),
+        };
+        tab.send(page).await.unwrap();
+        told_until(&mut t.events, finished(tab.tab_id)).await;
+    }
+    match starter {
+        Starter::User => tab.navigate(target).await.unwrap(),
+        _ => follow_first_link(&tab, &mut t.events).await,
+    }
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
+    assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{case}: {got:?}");
+    let address = got.iter().find_map(|told| match told {
+        Told::Started(_, url) => Some(url.clone()),
+        _ => None,
+    });
+    if error_page {
+        tab.send(failure_page(&address.expect("a start"))).await.unwrap();
+        told_until(&mut t.events, finished(tab.tab_id)).await;
+    }
+    assert!(seen.lock().is_empty(), "{case}: reached before the allow");
+
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    let over = |told: &[Told]| finished(tab.tab_id)(told) || failed(tab.tab_id)(told);
+    let got = told_until(&mut t.events, over).await;
+    assert!(over(&got), "{case}: {got:?}");
+    t.stop().await;
+    let reached = !seen.lock().is_empty();
+    reached
+}
+
+/// A navigation over one of the engine's own protocols reaches, started again, what it could
+/// the first time: this machine from a page on it or for the user, and not from a public
+/// page, with or without the shell's page for the failure in between. An http one reaches it
+/// from anywhere. A finger page has no links, so none starts from a local one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_navigation_started_again_reaches_what_it_could_the_first_time() {
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
+        return;
+    };
+    let schemes = [
+        "http",
+        #[cfg(feature = "gopher")]
+        "gopher",
+        #[cfg(feature = "gemini")]
+        "gemini",
+        #[cfg(feature = "finger")]
+        "finger",
+    ];
+    let mut wrong = Vec::new();
+    for scheme in schemes {
+        for starter in [Starter::LocalPage, Starter::PublicPage, Starter::User] {
+            if scheme == "finger" && starter == Starter::LocalPage {
+                continue;
+            }
+            for error_page in [false, true] {
+                let reached = reached_when_started_again((&name, addr), scheme, starter, error_page).await;
+                println!("{scheme}, {starter:?}, error page {error_page}: reached {reached}");
+                if reached != (scheme == "http" || starter != Starter::PublicPage) {
+                    wrong.push((scheme, starter, error_page, reached));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// The shell's page for the failure comes in after the allow started the navigation again
 /// (the allow came first, or the shell was slow): it is dropped, and the tab ends on the page
 /// it started again for. HTML for another address in that time still replaces the navigation.

@@ -178,11 +178,13 @@ pub(crate) enum IoCommand {
     /// A network navigation is starting, by `initiator`'s link or form, or the
     /// user's own when `None`. Sent before its request, through the same queue,
     /// so its hops are judged against who started it (see
-    /// `TabIdentity::cookie_context`).
+    /// `TabIdentity::cookie_context`). `reach` is set for one that starts a failed
+    /// navigation again: how far that one might reach.
     StartNavigation {
         tab_id: TabId,
         nav_id: crate::engine::types::NavigationId,
         initiator: Option<url::Url>,
+        reach: Option<crate::net::ssrf::AddressSpace>,
     },
     /// The tab now shows `url`: requests it makes from here on belong to that
     /// document. Sent through the same queue as the tab's fetches, so a request

@@ -1425,8 +1425,12 @@ fn spawn_io_thread_with(
                             tab_id,
                             nav_id,
                             initiator,
+                            reach,
                         }) => {
                             router.tab_identities().start_navigation(tab_id, nav_id, initiator);
+                            if let Some(reach) = reach {
+                                router.tab_identities().keep_reach(tab_id, nav_id, reach);
+                            }
                         }
                         Some(IoCommand::CommitDocument { tab_id, nav_id }) => {
                             router.tab_identities().commit_navigation(tab_id, nav_id);
