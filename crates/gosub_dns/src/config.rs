@@ -470,9 +470,9 @@ impl DnsConfig {
     }
 
     /// Trust `der`, a certificate, instead of the platform's trust store when checking the
-    /// DoH or DoT server. For tests, whose servers have certificates of their own: on Windows
-    /// and macOS the platform verifier still asks the system about an extra root, and rejects
-    /// one made by the test.
+    /// DoH or DoT server. For tests, whose servers have certificates of their own. The platform
+    /// verifier is not used, on any system, so these tests do not cover it. It could be given
+    /// such a root next to the system's: macOS would accept it, Windows is unchecked.
     #[cfg(any(test, feature = "testing"))]
     pub fn trust_only(&mut self, der: Vec<u8>) {
         self.remote.test_roots.push(der);
