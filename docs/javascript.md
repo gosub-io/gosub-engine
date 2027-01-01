@@ -305,6 +305,10 @@ call that lends the document to change, and claims it.
   (the default on Linux), runs only its parse's scripts, the listeners for the events the
   parse fires and `ExecuteScript` (see
   [In a renderer process](#in-a-renderer-process)).
+- Properties that reflect an attribute, on many elements: `disabled` on a `button`, `select`
+  or `textarea`, `href` on a `link`. Setting one makes a plain JS property, and nothing happens.
+- CORS for scripts: `crossorigin` is not looked at, so a module from another origin runs
+  without the server's permission.
 - `document.write`, `open` and `close` (see [html5.md](html5.md)); `document.cookie`.
 - `alert`, `confirm` and `prompt`.
 - `matchMedia`, `IntersectionObserver`, `ResizeObserver` and `MutationObserver`.
