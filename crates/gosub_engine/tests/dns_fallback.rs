@@ -105,20 +105,20 @@ fn answer(engine: &GosubEngine, answer: DnsFallbackAnswer) {
     engine.answer_dns_fallback(token, answer);
 }
 
-/// A server on `ip` that answers every request with `reply` (status line, headers, blank line
+/// A server on `addr` that answers every request with `reply` (status line, headers, blank line
 /// and body). Gives its port.
-async fn serve(ip: std::net::IpAddr, reply: String) -> u16 {
-    serve_recording(ip, Duration::ZERO, move |_| reply.clone()).await.0
+async fn serve(addr: std::net::SocketAddr, reply: String) -> u16 {
+    serve_recording(addr, Duration::ZERO, move |_| reply.clone()).await.0
 }
 
-/// A server on `ip` that answers each request with what `reply` makes of its request line and
+/// A server on `addr` that answers each request with what `reply` makes of its request line and
 /// headers, `delay` after it came in. Gives its port, and the requests it got.
 async fn serve_recording(
-    ip: std::net::IpAddr,
+    addr: std::net::SocketAddr,
     delay: Duration,
     reply: impl Fn(&str) -> String + Send + Sync + 'static,
 ) -> (u16, Arc<parking_lot::Mutex<Vec<String>>>) {
-    let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let reply = Arc::new(reply);
@@ -484,7 +484,7 @@ async fn an_answer_at_once_starts_the_navigation_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_navigation_redirected_to_a_waiting_name_is_started_again() {
     let port = serve(
-        std::net::Ipv4Addr::LOCALHOST.into(),
+        (std::net::Ipv4Addr::LOCALHOST, 0).into(),
         "HTTP/1.1 302 Found\r\nLocation: http://r.test/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
     )
     .await;
@@ -507,25 +507,31 @@ async fn a_navigation_redirected_to_a_waiting_name_is_started_again() {
     t.stop().await;
 }
 
-/// The machine's own name, and an address the system's resolver gives for it. `None` where it
-/// has none.
-async fn own_name() -> Option<(String, std::net::IpAddr)> {
-    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
-    let name = name.trim().to_string();
-    let answer = gosub_dns::lookup(&gosub_dns::System, &name, gosub_dns::Purpose::Page).await;
-    let ip = answer.ok()?.addrs.first()?.ip();
-    Some((name, ip))
+/// The machine's own name, and an address the system's resolver gives for it that a server can
+/// listen on. `None` where it has none.
+async fn own_name() -> Option<(String, std::net::SocketAddr)> {
+    let name = gethostname::gethostname().into_string().ok()?;
+    let answer = gosub_dns::lookup(&gosub_dns::System, &name, gosub_dns::Purpose::Page)
+        .await
+        .ok()?;
+    // A machine named `localhost`: no resolver is asked for that name, so nothing would wait.
+    if answer.source != gosub_dns::Source::System {
+        return None;
+    }
+    let listens = |addr: &std::net::SocketAddr| std::net::TcpListener::bind(addr).is_ok();
+    let addr = answer.addrs.into_iter().find(listens)?;
+    Some((name, addr))
 }
 
 /// A restored history whose load failed waiting is loaded again in place once allowed: the
 /// entry it was on, no new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_restore_is_loaded_again_in_place() {
-    let Some((name, ip)) = own_name().await else {
-        eprintln!("skipped: the system's resolver knows no name for this machine");
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
         return;
     };
-    let port = serve(ip, html("<title>T</title>")).await;
+    let port = serve(addr, html("<title>T</title>")).await;
     let mut t = asking().await;
     let tab = t.zone.tab_builder().create().await.expect("tab");
 
@@ -561,11 +567,11 @@ async fn a_failed_restore_is_loaded_again_in_place() {
 /// of its own, it takes that entry's place instead of adding a second one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_followed_link_is_started_again_without_a_second_entry() {
-    let Some((name, ip)) = own_name().await else {
-        eprintln!("skipped: the system's resolver knows no name for this machine");
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
         return;
     };
-    let port = serve(ip, html("<title>T</title>")).await;
+    let port = serve(addr, html("<title>T</title>")).await;
     let target = format!("http://{name}:{port}/");
     for error_page in [false, true] {
         let mut t = asking().await;
@@ -787,11 +793,11 @@ async fn a_failed_form_submission_is_not_sent_again() {
 /// that address, is fetched when started again, not taken for a move within that page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_address_with_a_fragment_is_fetched_again() {
-    let Some((name, ip)) = own_name().await else {
-        eprintln!("skipped: the system's resolver knows no name for this machine");
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
         return;
     };
-    let (port, seen) = serve_recording(ip, Duration::ZERO, |_| html("<title>T</title>")).await;
+    let (port, seen) = serve_recording(addr, Duration::ZERO, |_| html("<title>T</title>")).await;
     let mut t = asking().await;
     let tab = t.zone.tab_builder().create().await.expect("tab");
 
@@ -815,16 +821,16 @@ async fn a_failed_address_with_a_fragment_is_fetched_again() {
 /// from, not that of the shell's page for the failure shown since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_followed_link_keeps_its_referrer_policy() {
-    let Some((name, ip)) = own_name().await else {
-        eprintln!("skipped: the system's resolver knows no name for this machine");
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
         return;
     };
-    let (target_port, seen) = serve_recording(ip, Duration::ZERO, |_| html("<title>T</title>")).await;
+    let (target_port, seen) = serve_recording(addr, Duration::ZERO, |_| html("<title>T</title>")).await;
     let target = format!("http://{name}:{target_port}/");
     let link = html(&format!(
         "<meta name=referrer content=unsafe-url><title>P</title><a href='{target}'>go</a>"
     ));
-    let (page_port, _) = serve_recording(std::net::Ipv4Addr::LOCALHOST.into(), Duration::ZERO, move |_| {
+    let (page_port, _) = serve_recording((std::net::Ipv4Addr::LOCALHOST, 0).into(), Duration::ZERO, move |_| {
         link.clone()
     })
     .await;
@@ -861,12 +867,12 @@ async fn a_followed_link_keeps_its_referrer_policy() {
 /// it started again for. HTML for another address in that time still replaces the navigation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_shells_page_for_the_failure_does_not_stop_the_navigation_started_again() {
-    let Some((name, ip)) = own_name().await else {
-        eprintln!("skipped: the system's resolver knows no name for this machine");
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
         return;
     };
     // Slow, so the navigation started again is still loading when the HTML comes in.
-    let (port, seen) = serve_recording(ip, Duration::from_millis(1500), |_| html("<title>T</title>")).await;
+    let (port, seen) = serve_recording(addr, Duration::from_millis(1500), |_| html("<title>T</title>")).await;
     let target = format!("http://{name}:{port}/");
     for other in [false, true] {
         seen.lock().clear();

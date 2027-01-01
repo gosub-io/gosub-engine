@@ -3459,6 +3459,7 @@ dependencies = [
  "flate2",
  "futures",
  "futures-util",
+ "gethostname",
  "gosub-sonar",
  "gosub_config",
  "gosub_css3",
