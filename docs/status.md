@@ -247,8 +247,8 @@ navigator, performance), and `gosub_web_platform` (event loop, timers, listeners
 
 **Not yet.** A page in a renderer process (process isolation, the default on Linux) runs
 only its parse's scripts, the listeners for the events the parse fires and `ExecuteScript`:
-no timers, input events, requests, storage or
-layout there. Nowhere: requests to another origin (no CORS mode), `document.write`,
+no timers, input events, requests or storage there,
+and scripts get no layout data (the page itself is laid out). Nowhere: requests to another origin (no CORS mode), `document.write`,
 `document.cookie`, `alert`/`confirm`/`prompt`, `matchMedia` and the observers, element
 geometry (`getBoundingClientRect` and the like), workers, WebSockets, and V8's sandbox.
 

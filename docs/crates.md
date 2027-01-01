@@ -102,7 +102,7 @@ The transport between the broker and its children: byte channels, length-framed 
 
 ## JavaScript
 
-See [`javascript.md`](javascript.md) for how these crates stack together. With the cargo feature `js` (off by default) the engine runs a page's scripts in V8; a page's script thread (`gosub_js_host`) runs its timers and fires its events.
+See [`javascript.md`](javascript.md) for how these crates stack together. With the cargo feature `js` (off by default) the engine runs a page's scripts in V8; a page's script thread (`gosub_js_host`) runs its timers and fires its events (a page in a renderer process has no timers or input events).
 
 ### gosub_js_v8
 

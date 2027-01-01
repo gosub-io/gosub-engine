@@ -65,7 +65,8 @@ The engine is under active development. What works today:
 what works and what does not, with the numbers.
 
 Scripting is partly there: with the cargo feature `js` (off by default) a page's scripts run
-in V8, during the parse and after it (timers, events, inserted scripts), with the DOM and a
+in V8, during the parse and, for a page in the engine's own process, after it (timers,
+events, inserted scripts), with the DOM and a
 part of the window APIs - see [docs/javascript.md](docs/javascript.md) for what works and what
 does not. WPT drives the DOM through the same V8 bindings (`gosub_js_dom`).
 
