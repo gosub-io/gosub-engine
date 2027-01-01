@@ -447,6 +447,34 @@ fn the_network_process_starts_without_a_dns_query() {
     expect_ok(&["quiet-start"]);
 }
 
+/// In `system` mode the sandboxed network process resolves a name that exists, this machine's own,
+/// on its first lookup: what the system's resolver opens or loads then is there already.
+#[test]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn the_network_process_resolves_an_existing_name() {
+    // The name macOS answers for over mDNS; its host name can be one the network gave it.
+    #[cfg(target_os = "macos")]
+    let name = {
+        let out = Command::new("scutil")
+            .args(["--get", "LocalHostName"])
+            .output()
+            .expect("run scutil");
+        assert!(out.status.success(), "this Mac has no local host name: {out:?}");
+        format!("{}.local", String::from_utf8_lossy(&out.stdout).trim())
+    };
+    #[cfg(target_os = "windows")]
+    let name = gethostname::gethostname().into_string().expect("a host name in UTF-8");
+    expect_ok(&["resolve-existing", &name]);
+}
+
+/// The same for a name only DNS has: Windows may answer its own name without the part of the
+/// resolver that asks a nameserver. Needs the internet.
+#[test]
+#[cfg(target_os = "windows")]
+fn the_network_process_resolves_a_name_from_dns() {
+    expect_ok(&["resolve-existing", "example.com", "80"]);
+}
+
 /// http and gopher go through the SOCKS proxy the environment names, which the network process
 /// cannot see itself, and the proxy gets the host's name to resolve, unless the user blocked it.
 #[cfg(feature = "gopher")]
