@@ -547,6 +547,40 @@ fn the_network_process_starts_with_an_override_table_over_the_message_limit() {
     expect_ok(&["dns-live", "large"]);
 }
 
+/// A fetcher of the network process that could not drop its connections when the DNS settings
+/// changed does it before a later request. Its sandbox lets it read only the system's trust
+/// store, so the one taken away is a symlink to that.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_process_tries_a_failed_connection_reset_again() {
+    let Some(bundle) = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+    ]
+    .into_iter()
+    .find(|path| std::path::Path::new(path).exists()) else {
+        eprintln!("skipped: no CA bundle in the places looked at");
+        return;
+    };
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let link = dir.path().join("ca.pem");
+    std::os::unix::fs::symlink(bundle, &link).expect("link the CA bundle");
+    let out = Command::new(harness())
+        .args(["dns-live", "reset-fails"])
+        .arg(&link)
+        .env("SSL_CERT_FILE", &link)
+        .env_remove("SSL_CERT_DIR")
+        .output()
+        .expect("spawn isolation-harness");
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A `dns.*` change made through the settings store reaches the running network process: an
 /// http and a gopher navigation follow a moved name, and clearing the DNS cache leaves it
 /// working.

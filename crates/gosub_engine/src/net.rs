@@ -90,6 +90,7 @@ pub mod process;
 pub mod protocols;
 pub mod proxy_vars;
 pub mod req_ref_tracker;
+mod resettable_fetcher;
 pub mod resource_loader;
 mod router;
 pub mod security;
