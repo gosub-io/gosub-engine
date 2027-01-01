@@ -8079,6 +8079,7 @@ fn engine_remote_stand_in_title<F: FontSystem + Default>() -> i32 {
                     html: "<html><head><title>Problem loading page</title></head><body><p>offline</p></body></html>"
                         .into(),
                     base_url: dead.into(),
+                    failed_nav_id: None,
                 })
                 .await;
             if !titled.await {
@@ -14261,6 +14262,7 @@ fn engine_security() -> i32 {
             tab.send(TabCommand::LoadHtml {
                 html: "<html><head><title>Problem loading page</title></head><body>offline</body></html>".into(),
                 base_url: url.clone(),
+                failed_nav_id: None,
             })
             .await
             .map_err(|e| format!("load html at {url}: {e}"))?;

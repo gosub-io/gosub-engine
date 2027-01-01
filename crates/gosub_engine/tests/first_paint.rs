@@ -72,6 +72,7 @@ async fn marks_on<B: RenderBackend + Send + Sync + 'static>(backend: B) -> (Opti
     tab.send(TabCommand::LoadHtml {
         html: "<html><body><p>hello</p></body></html>".to_string(),
         base_url: "https://example.test/page".to_string(),
+        failed_nav_id: None,
     })
     .await
     .unwrap();

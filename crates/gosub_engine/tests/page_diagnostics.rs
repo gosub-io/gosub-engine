@@ -48,6 +48,7 @@ async fn diagnostics_for(html: &str) -> PageDiagnostics {
     tab.send(TabCommand::LoadHtml {
         html: html.to_string(),
         base_url: "https://example.test/page".to_string(),
+        failed_nav_id: None,
     })
     .await
     .unwrap();
