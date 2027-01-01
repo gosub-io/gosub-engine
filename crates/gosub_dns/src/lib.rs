@@ -16,6 +16,7 @@ mod cache;
 mod config;
 mod hickory;
 mod host;
+mod hosts;
 mod overrides;
 mod proxy;
 mod secure;

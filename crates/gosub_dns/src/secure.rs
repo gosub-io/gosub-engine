@@ -18,12 +18,13 @@ mod verifier;
 
 use crate::config::{Fallback, Remote, Server};
 use crate::hickory::{ask, client, from_hosts, hosts, query_name, spawned, Client, Failure, OnReply};
+use crate::hosts::Hosts;
 use crate::proxy::Route;
 use crate::{lookup, Answer, Name, Purpose, ResolveError, Resolver, Resolving, Source, System};
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::FutureExt;
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
-use hickory_resolver::{Hosts, TlsConfig};
+use hickory_resolver::TlsConfig;
 use parking_lot::Mutex;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::CertificateDer;
@@ -298,7 +299,7 @@ impl Inner {
     ) -> Result<Answer, ResolveError> {
         let query_name = query_name(name.as_str())?;
         // The hosts file answers whether the server can be reached or not.
-        if let Some(answer) = from_hosts(self.hosts.as_deref(), &query_name) {
+        if let Some(answer) = from_hosts(self.hosts.as_deref(), name.as_str()) {
             return Ok(answer);
         }
         let known = {
