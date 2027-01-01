@@ -234,6 +234,16 @@ pub const PROBES: &[&str] = &[
     #[cfg(target_os = "macos")]
     "seatbelt-service-scope",
     #[cfg(target_os = "macos")]
+    "seatbelt-net-listen",
+    #[cfg(target_os = "macos")]
+    "seatbelt-net-file",
+    #[cfg(target_os = "macos")]
+    "seatbelt-net-exec",
+    #[cfg(target_os = "macos")]
+    "seatbelt-net-fork",
+    #[cfg(target_os = "macos")]
+    "seatbelt-net-mach-lookup",
+    #[cfg(target_os = "macos")]
     "rlimits",
     #[cfg(target_os = "macos")]
     "ptrace-deny-accepted",
@@ -732,6 +742,136 @@ fn try_mach_lookup(name: &str) -> libc::kern_return_t {
     unsafe { bootstrap_look_up(bootstrap_port, cname.as_ptr(), &mut port) }
 }
 
+/// The answer to a Mach lookup the sandbox refuses. For a service that does not
+/// exist it is 1102.
+#[cfg(target_os = "macos")]
+const BOOTSTRAP_NOT_PRIVILEGED: i32 = 1100;
+
+/// The raw OS error of a failed call, -1 if it has none.
+#[cfg(target_os = "macos")]
+fn os_error(e: std::io::Error) -> i32 {
+    e.raw_os_error().unwrap_or(-1)
+}
+
+/// Listen on TCP, on a free port of `addr` or without a bind, where the kernel
+/// picks the port. Raw calls, because `TcpListener` also sets a socket option
+/// and does not say which call failed.
+#[cfg(target_os = "macos")]
+fn try_tcp_listen(family: libc::c_int, addr: Option<std::net::IpAddr>) -> Result<(), i32> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let failed = |call: &str| {
+        let errno = os_error(std::io::Error::last_os_error());
+        eprintln!("[selftest] {call} failed, errno {errno}");
+        errno
+    };
+    // SAFETY: a plain socket, owned by `fd` from here on.
+    let fd = unsafe {
+        let fd = libc::socket(family, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            // Not a refused listen, whatever the errno: the profile allows sockets.
+            failed("socket");
+            return Err(-1);
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+    // SAFETY: an open socket and fully initialized addresses with their sizes.
+    unsafe {
+        let bound = match addr {
+            None => 0,
+            Some(std::net::IpAddr::V4(ip)) => {
+                let mut sin: libc::sockaddr_in = std::mem::zeroed();
+                sin.sin_len = std::mem::size_of_val(&sin) as u8;
+                sin.sin_family = libc::AF_INET as libc::sa_family_t;
+                sin.sin_addr.s_addr = u32::from_ne_bytes(ip.octets());
+                let len = std::mem::size_of_val(&sin) as libc::socklen_t;
+                libc::bind(fd.as_raw_fd(), std::ptr::addr_of!(sin).cast(), len)
+            }
+            Some(std::net::IpAddr::V6(ip)) => {
+                let mut sin6: libc::sockaddr_in6 = std::mem::zeroed();
+                sin6.sin6_len = std::mem::size_of_val(&sin6) as u8;
+                sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                sin6.sin6_addr.s6_addr = ip.octets();
+                let len = std::mem::size_of_val(&sin6) as libc::socklen_t;
+                libc::bind(fd.as_raw_fd(), std::ptr::addr_of!(sin6).cast(), len)
+            }
+        };
+        if bound != 0 {
+            return Err(failed("bind"));
+        }
+        if libc::listen(fd.as_raw_fd(), 1) != 0 {
+            return Err(failed("listen"));
+        }
+    }
+    Ok(())
+}
+
+/// Replace this process with a shell that exits with `NOT_DENIED`. Returns only
+/// if that failed, with the errno.
+#[cfg(target_os = "macos")]
+fn try_exec() -> i32 {
+    let script = format!("exit {}", code::NOT_DENIED);
+    os_error(std::os::unix::process::CommandExt::exec(
+        std::process::Command::new("/bin/sh").args(["-c", &script]),
+    ))
+}
+
+/// Does `try_exec` start its shell in a forked child?
+#[cfg(target_os = "macos")]
+fn exec_works_in_a_child() -> bool {
+    // SAFETY: this process has one thread, so the child may run normal code.
+    unsafe {
+        match libc::fork() {
+            -1 => false,
+            0 => {
+                try_exec();
+                libc::_exit(code::CONTROL_FAILED)
+            }
+            pid => {
+                let mut status = 0;
+                libc::waitpid(pid, &mut status, 0) == pid
+                    && libc::WIFEXITED(status)
+                    && libc::WEXITSTATUS(status) == code::NOT_DENIED
+            }
+        }
+    }
+}
+
+/// Something a net probe tries: its name in the log, and the call.
+#[cfg(target_os = "macos")]
+type Attempt<'a> = (&'a str, &'a dyn Fn() -> Result<(), i32>);
+
+/// Make every attempt before the net lockdown, where it must work, and again
+/// after, where it must fail with `denied`. Logs each result, returns the exit
+/// code.
+#[cfg(target_os = "macos")]
+fn denied_in_net_role(denied: i32, attempts: &[Attempt]) -> i32 {
+    for (what, attempt) in attempts {
+        if let Err(e) = attempt() {
+            eprintln!("[selftest] {what}: failed before lockdown, error {e}");
+            return code::CONTROL_FAILED;
+        }
+    }
+    crate::lock_down_net();
+    let mut verdict = 0;
+    for (what, attempt) in attempts {
+        match attempt() {
+            Ok(()) => {
+                eprintln!("[selftest] {what}: NOT denied");
+                verdict = code::NOT_DENIED;
+            }
+            Err(e) if e == denied => eprintln!("[selftest] {what}: denied, error {e}"),
+            Err(e) => {
+                eprintln!("[selftest] {what}: failed with error {e}, expected {denied}");
+                if verdict == 0 {
+                    verdict = code::WRONG_ERROR;
+                }
+            }
+        }
+    }
+    verdict
+}
+
 /// The macOS probe set: Seatbelt profile enforcement.
 #[cfg(target_os = "macos")]
 fn run_macos_probe(probe: &str) {
@@ -893,6 +1033,109 @@ fn run_macos_probe(probe: &str) {
             }
             eprintln!("[selftest] mach-lookup: denied after lockdown (kern_return {kr})");
             std::process::exit(0);
+        }
+
+        // The net profile allows inbound UDP for a nameserver's answer. TCP must
+        // stay out of that: the net component connects, it never serves.
+        "seatbelt-net-listen" => {
+            use std::net::{Ipv4Addr, Ipv6Addr};
+            std::process::exit(denied_in_net_role(
+                libc::EPERM,
+                &[
+                    ("TCP listen on 127.0.0.1", &|| {
+                        try_tcp_listen(libc::AF_INET, Some(Ipv4Addr::LOCALHOST.into()))
+                    }),
+                    ("TCP listen on ::1", &|| {
+                        try_tcp_listen(libc::AF_INET6, Some(Ipv6Addr::LOCALHOST.into()))
+                    }),
+                    // Reaches `listen` also when it is the bind that is refused above.
+                    ("TCP listen without a bind", &|| try_tcp_listen(libc::AF_INET, None)),
+                ],
+            ))
+        }
+
+        // The net profile has no file rule at all. The executable and its directory
+        // are in here because CoreFoundation wants to read them, and `lock_down_net`
+        // has it do so before the lockdown instead of allowing it.
+        "seatbelt-net-file" => {
+            let exe = std::env::current_exe().expect("path of this executable");
+            let dir = exe.parent().expect("directory of this executable");
+            std::process::exit(denied_in_net_role(
+                libc::EPERM,
+                &[
+                    ("open /etc/hosts", &|| try_open_file().map_err(os_error)),
+                    ("stat /etc/hosts", &|| {
+                        std::fs::metadata("/etc/hosts").map(drop).map_err(os_error)
+                    }),
+                    ("open the executable", &|| {
+                        std::fs::File::open(&exe).map(drop).map_err(os_error)
+                    }),
+                    ("stat the executable", &|| {
+                        std::fs::metadata(&exe).map(drop).map_err(os_error)
+                    }),
+                    ("stat the executable's directory", &|| {
+                        std::fs::metadata(dir).map(drop).map_err(os_error)
+                    }),
+                    ("list the executable's directory", &|| {
+                        std::fs::read_dir(dir).map(drop).map_err(os_error)
+                    }),
+                ],
+            ))
+        }
+
+        // Starting a program takes a fork as well, so a refused spawn says nothing
+        // about `process-exec`. Replacing this process needs only that.
+        "seatbelt-net-exec" => {
+            if !exec_works_in_a_child() {
+                eprintln!("[selftest] exec: failed before lockdown");
+                std::process::exit(code::CONTROL_FAILED);
+            }
+            let spawn = || {
+                std::process::Command::new("/usr/bin/true")
+                    .status()
+                    .map(drop)
+                    .map_err(os_error)
+            };
+            let verdict = denied_in_net_role(libc::EPERM, &[("spawn /usr/bin/true", &spawn)]);
+            if verdict != 0 {
+                std::process::exit(verdict);
+            }
+            let errno = try_exec();
+            eprintln!("[selftest] exec /bin/sh: failed, errno {errno}");
+            std::process::exit(if errno == libc::EPERM { 0 } else { code::WRONG_ERROR });
+        }
+
+        "seatbelt-net-fork" => std::process::exit(denied_in_net_role(libc::EPERM, &[("fork", &try_fork)])),
+
+        // The net profile names the one Mach service it allows, trustd's agent. Next
+        // to the general list: the services a network process could come to ask for
+        // (trustd's daemon, the keychain, the system's network settings).
+        "seatbelt-net-mach-lookup" => {
+            let lookup = |name: &str| match try_mach_lookup(name) {
+                0 => Ok(()),
+                kr => Err(kr),
+            };
+            let lookups: Vec<_> = MACH_CONTROL_SERVICES
+                .iter()
+                .copied()
+                .chain([
+                    "com.apple.trustd",
+                    "com.apple.SecurityServer",
+                    "com.apple.SystemConfiguration.configd",
+                ])
+                .filter(|name| {
+                    lookup(name)
+                        .inspect_err(|kr| eprintln!("[selftest] {name}: skipped, error {kr} before lockdown"))
+                        .is_ok()
+                })
+                .map(|name| (name, move || lookup(name)))
+                .collect();
+            if lookups.is_empty() {
+                eprintln!("[selftest] mach-lookup: no service resolved before lockdown");
+                std::process::exit(code::CONTROL_FAILED);
+            }
+            let attempts: Vec<Attempt> = lookups.iter().map(|(name, f)| (*name, f as _)).collect();
+            std::process::exit(denied_in_net_role(BOOTSTRAP_NOT_PRIVILEGED, &attempts))
         }
 
         // The rlimits are a mechanism entirely separate from Seatbelt and were
