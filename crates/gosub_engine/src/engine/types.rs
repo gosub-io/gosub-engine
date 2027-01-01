@@ -46,4 +46,14 @@ pub type ResourceChannel = tokio::sync::broadcast::Sender<crate::events::Resourc
 /// Sender for the console stream - see [`ConsoleMessage`](crate::events::ConsoleMessage).
 pub type ConsoleChannel = tokio::sync::broadcast::Sender<crate::events::ConsoleMessage>;
 pub type IoChannel = tokio::sync::mpsc::UnboundedSender<IoCommand>;
-pub type TabChannel = tokio::sync::mpsc::Sender<TabCommand>;
+pub(crate) type TabChannel = tokio::sync::mpsc::Sender<TabMessage>;
+
+/// What a tab's worker takes from its channel. One queue for both kinds, so a retry does not
+/// overtake a command sent before it.
+#[derive(Debug)]
+pub(crate) enum TabMessage {
+    Command(TabCommand),
+    /// Start this navigation, which failed waiting for the answer on the DNS fallback, again as
+    /// it was started, now that the user allowed it. Nothing if the tab navigated since.
+    RetryAfterDnsFallback(NavigationId),
+}

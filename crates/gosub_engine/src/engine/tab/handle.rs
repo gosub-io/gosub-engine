@@ -1,4 +1,4 @@
-use crate::engine::types::TabChannel;
+use crate::engine::types::{TabChannel, TabMessage};
 use crate::events::{DownloadOfferId, PendingDownload, TabCommand};
 use crate::net::security::SecurityInfo;
 use crate::tab::history::History;
@@ -44,7 +44,10 @@ impl TabHandle {
     /// Send a raw [`TabCommand`] to the tab. Returns [`EngineError::ChannelClosed`]
     /// if the tab task is no longer running.
     pub async fn send(&self, cmd: TabCommand) -> Result<(), EngineError> {
-        self.cmd_tx.send(cmd).await.map_err(|_| EngineError::ChannelClosed)?;
+        self.cmd_tx
+            .send(TabMessage::Command(cmd))
+            .await
+            .map_err(|_| EngineError::ChannelClosed)?;
         Ok(())
     }
 

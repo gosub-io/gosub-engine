@@ -1296,7 +1296,8 @@ mod tests {
     /// behind, whether it closes alone or with its zone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_closed_tab_no_longer_waits_for_the_dns_fallback() {
-        use crate::net::dns_fallback::{DnsFallbackAnswer, DnsFallbackReason, Reply};
+        use crate::engine::types::NavigationId;
+        use crate::net::dns_fallback::{DnsFallbackAnswer, DnsFallbackReason, FailedTab, Reply};
 
         struct Waits;
         impl Reply for Waits {
@@ -1332,7 +1333,11 @@ mod tests {
         let mut tabs = Vec::new();
         for _ in 0..2 {
             let tab = zone.tab_builder().create().await.expect("tab");
-            assert!(prompt.note_failed(tab.tab_id, &error, tx.downgrade()));
+            let failed = FailedTab {
+                nav_id: NavigationId::new(),
+                tx: tx.downgrade(),
+            };
+            assert!(prompt.note_failed(tab.tab_id, &error, failed));
             tabs.push(tab);
         }
         assert_eq!(prompt.waiting_tabs(), 2);
@@ -1340,6 +1345,88 @@ mod tests {
         assert_eq!(prompt.waiting_tabs(), 1);
         engine.close_zone(zone).await;
         assert_eq!(prompt.waiting_tabs(), 0);
+        let _ = engine.shutdown().await;
+    }
+
+    /// A retry names the navigation that failed: one for a navigation the tab replaced leaves the
+    /// newer one waiting, and that one is started again on its own allow.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_for_a_replaced_navigation_leaves_the_newer_one_waiting() {
+        use crate::engine::types::{NavigationId, TabMessage};
+        use crate::events::NavigationEvent;
+        use crate::net::dns_fallback::DnsFallbackAnswer;
+        use gosub_config::settings::Setting;
+
+        /// The next navigation event `pick` takes, within `wait`.
+        async fn next<T>(
+            events: &mut broadcast::Receiver<EngineEvent>,
+            wait: Duration,
+            pick: impl Fn(NavigationEvent) -> Option<T>,
+        ) -> Option<T> {
+            let picked = async {
+                loop {
+                    if let EngineEvent::Navigation { event, .. } = events.recv().await.expect("event bus") {
+                        if let Some(picked) = pick(event) {
+                            return picked;
+                        }
+                    }
+                }
+            };
+            tokio::time::timeout(wait, picked).await.ok()
+        }
+        fn started(event: NavigationEvent) -> Option<String> {
+            match event {
+                NavigationEvent::Started { url, .. } => Some(url.to_string()),
+                _ => None,
+            }
+        }
+        fn failed(event: NavigationEvent) -> Option<NavigationId> {
+            match event {
+                NavigationEvent::Failed { nav_id, .. } => nav_id,
+                _ => None,
+            }
+        }
+
+        let (_closed, port) = gosub_dns::test_server::closed_port().unwrap();
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        let cfg = engine.settings();
+        for (key, value) in [
+            ("security.network_process", Setting::Bool(false)),
+            ("dns.mode", Setting::String("doh".into())),
+            (
+                "dns.remote.doh.url",
+                Setting::String(format!("https://dns.test:{port}/q")),
+            ),
+            ("dns.remote.fallback", Setting::String("ask".into())),
+            ("dns.remote.bootstrap", Setting::Map(vec!["127.0.0.1".into()])),
+        ] {
+            cfg.set_transient(key, value).unwrap();
+        }
+        let _join = tokio::spawn(engine.start().expect("start"));
+        engine.set_dns_fallback_prompt(true).await;
+        let mut events = engine.subscribe_events();
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        let long = Duration::from_secs(10);
+        tab.navigate("http://old.test/").await.unwrap();
+        let old = next(&mut events, long, failed).await.expect("old.test fails");
+        tab.navigate("http://new.test/").await.unwrap();
+        next(&mut events, long, failed).await.expect("new.test fails");
+
+        tab.cmd_tx.send(TabMessage::RetryAfterDnsFallback(old)).await.unwrap();
+        assert_eq!(next(&mut events, Duration::from_millis(500), started).await, None);
+
+        let token = engine.dns_fallback_question().expect("a question is out").token;
+        engine.answer_dns_fallback(token, DnsFallbackAnswer::UntilRecovered);
+        assert_eq!(
+            next(&mut events, long, started).await.as_deref(),
+            Some("http://new.test/")
+        );
         let _ = engine.shutdown().await;
     }
 

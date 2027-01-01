@@ -286,11 +286,6 @@ pub enum TabCommand {
     Reload {
         ignore_cache: bool,
     },
-    /// Sent by the engine, not the embedder: start the navigation that failed waiting for the
-    /// answer on the DNS fallback again, as it was started, now that the user allowed it.
-    /// Nothing if the tab navigated since.
-    #[doc(hidden)]
-    RetryAfterDnsFallback,
     /// The developer tools' "Disable cache": while set, every request the tab makes skips the
     /// HTTP cache, as [`Self::Reload`] with `ignore_cache` does for the page alone. Nothing is
     /// read from the cache and nothing is revalidated; responses are still stored, as in other
