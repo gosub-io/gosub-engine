@@ -6208,6 +6208,18 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
                 return 1;
             }
             println!("new overrides restyled both retained pages ({resizes} resize passes)");
+            if let Err(e) = engine
+                .settings()
+                .set("renderer.prefers_color_scheme", Setting::String("dark".into()))
+            {
+                eprintln!("could not set the colour scheme: {e}");
+                return 1;
+            }
+            if let Err(e) = rows(emulated, ["screen", "dark", "lo"]).await {
+                eprintln!("the emulated tab, under the user's dark setting: {e}");
+                return 1;
+            }
+            println!("the user's setting restyled a retained page");
             engine.close_zone(zone).await;
             let _ = engine.shutdown().await;
             0

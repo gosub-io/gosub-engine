@@ -1,4 +1,4 @@
-use crate::engine::context::{InputTaken, PageWheel, ScrollKey};
+use crate::engine::context::{InputTaken, MediaPreferences, PageWheel, ScrollKey};
 use crate::engine::errors::{LoadError, NavigationError};
 use crate::engine::events::IoCommand;
 use crate::engine::events::Modifiers;
@@ -30,6 +30,7 @@ use crate::tab::{TabId, TabSink};
 use crate::util::spawn_named;
 use crate::zone::{ZoneContext, ZoneId};
 use anyhow::{anyhow, Context};
+use gosub_config::{Config, SubscriptionId};
 use gosub_interface::script::{ScriptError, ScriptNavigation, ScriptOrigin};
 use gosub_render_pipeline::rasterizer::RasterStrategy;
 use gosub_render_pipeline::render::backend::{
@@ -521,6 +522,35 @@ pub struct TabWorker<C: RenderConfiguration> {
     stand_in: bool,
 }
 
+/// Says when one of the user's media preferences is set, for as long as it is kept. Several set
+/// in a row may be said once.
+struct PreferenceWatch {
+    config: Config,
+    subscription: SubscriptionId,
+    changed: Arc<tokio::sync::Notify>,
+}
+
+impl PreferenceWatch {
+    fn new(config: Config) -> Self {
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let subscription = config.subscribe(MediaPreferences::KEYS, {
+            let changed = Arc::clone(&changed);
+            move |_, _| changed.notify_one()
+        });
+        Self {
+            config,
+            subscription,
+            changed,
+        }
+    }
+}
+
+impl Drop for PreferenceWatch {
+    fn drop(&mut self) {
+        self.config.unsubscribe(self.subscription);
+    }
+}
+
 /// A fragment navigation waiting for the answers to what was posted to the document thread
 /// before it, as `navigate_request` was asked for it.
 struct WaitingNavigation {
@@ -786,6 +816,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
         // `&mut pending_nav_rx.as_mut().unwrap()` is a stable borrow we can reuse.
         let mut pending_nav_rx: Option<oneshot::Receiver<NavigationResult<C>>> = None;
         let mut crashed = None;
+        let preferences = PreferenceWatch::new(self.zone_context.config_store.clone());
+        // what changed since the context read them
+        self.context.follow_preferences();
 
         loop {
             self.follow_clamped_scroll();
@@ -837,6 +870,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         Err(e) => {
                             log::error!("Tab {:?} load receive error: {}", self.tab_id, e);
                         }
+                    }
+                }
+
+                // The user's preferences changed
+                () = preferences.changed.notified() => {
+                    if self.context.follow_preferences() {
+                        self.runtime.dirty = true;
                     }
                 }
 

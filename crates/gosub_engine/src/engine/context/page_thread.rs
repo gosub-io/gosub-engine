@@ -442,8 +442,8 @@ mod tests {
         doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
         doc.url = Some(url::Url::parse("http://test.local/").unwrap_or_else(|_| unreachable!()));
         let doc = Arc::new(doc);
-        let setup = ctx.document_setup(super::super::PageInput::default());
-        (ctx, Box::new(move || DocumentState::new(doc, setup)))
+        let (setup, resources) = ctx.document_setup(super::super::PageInput::default());
+        (ctx, Box::new(move || DocumentState::new(doc, setup, resources)))
     }
 
     /// A handle with its set-up answered.
@@ -775,6 +775,10 @@ mod tests {
                 color_scheme: Some(gosub_css3::media_query::ColorScheme::Dark),
                 ..Default::default()
             }),
+            PageCommand::Preferences(super::super::MediaPreferences {
+                color_scheme: gosub_css3::media_query::ColorScheme::Dark,
+                reduced_motion: gosub_css3::media_query::ReducedMotion::Reduce,
+            }),
             PageCommand::DevicePixelRatio(Some(2.0)),
             PageCommand::Scroll { x: 3.0, y: 40.5 },
             PageCommand::ScrollScale(2.0),
@@ -848,6 +852,7 @@ mod tests {
             PageCommand::SameDocument { .. } => 18,
             PageCommand::FlushAutofocus => 19,
             PageCommand::Diagnostics => 20,
+            PageCommand::Preferences(_) => 21,
         }
     }
 
@@ -860,10 +865,61 @@ mod tests {
         let mut seen: Vec<_> = commands.iter().map(variant).collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen, (0..21).collect::<Vec<_>>(), "each variant");
+        assert_eq!(seen, (0..22).collect::<Vec<_>>(), "each variant");
         for command in commands {
             assert_eq!(format!("{:?}", over_the_wire(&command)), format!("{command:?}"));
         }
+    }
+
+    /// What a document half is set up from comes back from its serde form as it went, and sets
+    /// up the same half. JSON, as for the commands.
+    #[test]
+    fn a_set_up_comes_back_from_its_wire_form_as_it_went() {
+        use gosub_config::settings::Setting;
+        use gosub_css3::media_query::{ColorScheme, MediaType};
+
+        let config = settings_store::default_config();
+        for (key, value) in [
+            ("useragent.viewport.mobile", Setting::Bool(true)),
+            ("renderer.prefers_color_scheme", Setting::String("dark".into())),
+            ("renderer.prefers_reduced_motion", Setting::Bool(true)),
+            ("renderer.tile.size", Setting::UInt(128)),
+            ("renderer.tile.cache_budget_bytes", Setting::UInt(4096)),
+        ] {
+            config.set_transient(key, value).unwrap_or_else(|_| unreachable!());
+        }
+        let mut ctx: Ctx = BrowsingContext::new(config);
+        ctx.set_viewport(Viewport {
+            x: 0,
+            y: 0,
+            width: 360,
+            height: 640,
+        });
+        ctx.set_display_scale(2.0);
+        ctx.set_media_overrides(crate::tab::MediaOverrides {
+            media_type: Some(MediaType::Print),
+            ..Default::default()
+        });
+        ctx.set_device_pixel_ratio(Some(1.5));
+
+        let (setup, resources) = ctx.document_setup(super::super::PageInput::default());
+        let wire = serde_json::to_string(&setup).unwrap_or_else(|_| unreachable!());
+        let back: super::super::PageSetup = serde_json::from_str(&wire).unwrap_or_else(|_| unreachable!());
+        assert_eq!(format!("{back:?}"), format!("{setup:?}"));
+
+        let doc = gosub_html5::html_compile::<DefaultRenderConfig>("<p>x</p>");
+        let page = DocumentState::new(Arc::new(doc), back, resources);
+        let env = page.media_environment();
+        assert_eq!(page.viewport.width, 980, "mobile viewport handling");
+        assert_eq!(
+            (env.media_type, env.color_scheme),
+            (MediaType::Print, ColorScheme::Dark)
+        );
+        assert_eq!(env.device_pixel_ratio, 1.5);
+        assert_eq!(
+            (page.settings.tile_size, page.settings.tile_cache_budget),
+            (128.0, 4096)
+        );
     }
 
     /// A command that went through its wire form is run on the document half as sent: a render,

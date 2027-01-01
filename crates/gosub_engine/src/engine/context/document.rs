@@ -116,8 +116,8 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     /// The document's autofocus candidates and whether they were processed; see
     /// [`Autofocus`](crate::engine::focus::Autofocus).
     pub(super) autofocus: crate::engine::focus::Autofocus,
-    /// Font system for caret placement when the rasterizer doesn't share one (tests, null
-    /// backend): the same default the layouter falls back to, so measurements agree.
+    /// Font system for layout and caret placement when the rasterizer doesn't share one (tests,
+    /// null backend).
     pub(super) fallback_font_system: FallbackFontSystem,
 
     /// The active backend's per-tile rasterizer and how to drive it, shared with the tab.
@@ -128,8 +128,9 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     /// outlives the document, so paint-only repaints still find previously loaded media.
     pub(super) media_store: std::sync::Arc<MediaStore>,
 
-    /// Per-engine settings store (cloned from the zone/engine).
-    pub(super) config_store: Config,
+    /// The settings it was set up with.
+    pub(super) settings: PageSettings,
+    pub(super) preferences: MediaPreferences,
 
     /// LRU bookkeeping + eviction for the tile caches, bounded by the
     /// `renderer.tile.cache_budget_bytes` setting. Shared with the tab half through the
@@ -230,16 +231,64 @@ pub(super) struct TilePlacing {
     pub zoom: Option<zoom_tiles::ZoomTiles>,
 }
 
-/// The font system caret placement falls back to, made at most once per tab.
+/// The font system layout and caret placement fall back to, made at most once per tab.
 pub(super) type FallbackFontSystem =
     Arc<std::sync::OnceLock<Arc<parking_lot::Mutex<dyn gosub_interface::font_system::FontSystem>>>>;
 
-/// What a [`DocumentState`] starts from: the tab's resources and where the tab stands.
-pub(super) struct DocumentSetup {
-    pub config_store: Config,
-    pub rasterizer: Option<Arc<dyn Rasterable + Send + Sync>>,
-    pub raster_strategy: RasterStrategy,
-    pub media_store: Arc<MediaStore>,
+/// The engine's own settings a document half goes by. It keeps those it was set up with: one
+/// changed while the page is shown is for the next document.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct PageSettings {
+    /// The side of a tile, CSS px (`renderer.tile.size`).
+    pub tile_size: f64,
+    /// `renderer.tile.cache_budget_bytes`; 0 is no budget.
+    pub tile_cache_budget: usize,
+    /// Mobile viewport handling (`useragent.viewport.mobile`).
+    pub mobile_viewport: bool,
+}
+
+impl PageSettings {
+    pub fn of(config: &Config) -> Self {
+        Self {
+            tile_size: config.get_uint("renderer.tile.size") as f64,
+            tile_cache_budget: config.get_uint("renderer.tile.cache_budget_bytes"),
+            mobile_viewport: config.get_bool("useragent.viewport.mobile"),
+        }
+    }
+}
+
+/// What the user prefers, as `@media` answers it where the tab overrides nothing. A page that is
+/// shown follows a change (Media Queries 4, section 2).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MediaPreferences {
+    pub color_scheme: ColorScheme,
+    pub reduced_motion: ReducedMotion,
+}
+
+impl MediaPreferences {
+    /// Matches the keys [`Self::of`] reads.
+    pub const KEYS: &str = "renderer.prefers_*";
+
+    pub fn of(config: &Config) -> Self {
+        Self {
+            color_scheme: match config.get_string("renderer.prefers_color_scheme").as_str() {
+                "dark" => ColorScheme::Dark,
+                _ => ColorScheme::Light,
+            },
+            reduced_motion: if config.get_bool("renderer.prefers_reduced_motion") {
+                ReducedMotion::Reduce
+            } else {
+                ReducedMotion::NoPreference
+            },
+        }
+    }
+}
+
+/// Where the tab stands as a [`DocumentState`] starts: what a renderer process can be sent.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct PageSetup {
+    pub settings: PageSettings,
+    pub preferences: MediaPreferences,
     pub device_viewport: Viewport,
     pub scroll: (f64, f64),
     pub scroll_scale: f64,
@@ -247,7 +296,15 @@ pub(super) struct DocumentSetup {
     pub media_overrides: crate::tab::MediaOverrides,
     pub dpr_override: Option<f32>,
     pub scene_epoch: u64,
+}
+
+/// What a [`DocumentState`] is given by the process it lives in.
+pub(super) struct PageResources {
+    /// Navigation the pipeline's timings are attributed to.
     pub timing_scope: Option<gosub_shared::timing::ScopeId>,
+    pub rasterizer: Option<Arc<dyn Rasterable + Send + Sync>>,
+    pub raster_strategy: RasterStrategy,
+    pub media_store: Arc<MediaStore>,
     /// The tab's name on the telemetry firehose.
     pub telemetry_tab: String,
     /// The last document's input state: double-click counting and the like go on.
@@ -258,7 +315,7 @@ pub(super) struct DocumentSetup {
 impl<C: RenderConfiguration> DocumentState<C> {
     /// The state of `doc`, laid out for the tab as `setup` describes it. Nothing is rendered
     /// until the first frame asks.
-    pub(super) fn new(doc: Arc<EngineDocument<C>>, setup: DocumentSetup) -> Self {
+    pub(super) fn new(doc: Arc<EngineDocument<C>>, setup: PageSetup, resources: PageResources) -> Self {
         let document_url = doc.url();
         let mut state = Self {
             document: Some(doc),
@@ -269,7 +326,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             viewport_meta: None,
             page_scale: PageScale::identity(setup.device_viewport.width, setup.device_viewport.height),
             scene_epoch: setup.scene_epoch,
-            timing_scope: setup.timing_scope,
+            timing_scope: resources.timing_scope,
             scroll_x: setup.scroll.0,
             scroll_y: setup.scroll.1,
             scroll_clamped: false,
@@ -297,15 +354,16 @@ impl<C: RenderConfiguration> DocumentState<C> {
             hover_link_policy: None,
             mouse: Default::default(),
             hover_cursor: CursorShape::Default,
-            input: setup.input,
+            input: resources.input,
             autofocus: Default::default(),
-            fallback_font_system: setup.fallback_font_system,
-            rasterizer: setup.rasterizer,
-            raster_strategy: setup.raster_strategy,
-            media_store: setup.media_store,
-            config_store: setup.config_store,
+            fallback_font_system: resources.fallback_font_system,
+            rasterizer: resources.rasterizer,
+            raster_strategy: resources.raster_strategy,
+            media_store: resources.media_store,
+            settings: setup.settings,
+            preferences: setup.preferences,
             tile_budget: Arc::new(TileBudget::new()),
-            telemetry_tab: setup.telemetry_tab,
+            telemetry_tab: resources.telemetry_tab,
         };
         state.damage.rebuild();
         // The document may ask for another layout width. Its first layout is still ahead, and
@@ -315,7 +373,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
         state.viewport_meta = state
             .document
             .as_deref()
-            .filter(|_| state.mobile_viewport())
+            .filter(|_| state.settings.mobile_viewport)
             .and_then(crate::html::viewport_meta_content::<C>)
             .map(|content| ViewportMeta::parse(&content));
         state.page_scale = state.resolve_page_scale();
@@ -582,15 +640,10 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// mobile viewport handling what the document's viewport `<meta>` asks for.
     fn resolve_page_scale(&self) -> PageScale {
         let (width, height) = (self.device_viewport.width, self.device_viewport.height);
-        if self.document.is_none() || !self.mobile_viewport() {
+        if self.document.is_none() || !self.settings.mobile_viewport {
             return PageScale::identity(width, height);
         }
         PageScale::resolve(width, height, self.viewport_meta.as_ref())
-    }
-
-    /// Whether the embedder asked for mobile viewport handling (`useragent.viewport.mobile`).
-    fn mobile_viewport(&self) -> bool {
-        self.config_store.get_bool("useragent.viewport.mobile")
     }
 
     /// Update the scroll offset without triggering a full re-layout.
@@ -670,7 +723,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
         // the document's own flag, not the tab's setting now: it is what the parser went by
         let scripting = self.document.as_ref().is_some_and(|doc| doc.scripting_enabled());
         media_environment(
-            &self.config_store,
+            self.preferences,
             &self.viewport,
             &self.device_viewport,
             scripting,
@@ -678,6 +731,16 @@ impl<C: RenderConfiguration> DocumentState<C> {
             self.dpr_override,
             self.display_scale(),
         )
+    }
+
+    /// See [`BrowsingContext::follow_preferences`].
+    pub fn set_preferences(&mut self, preferences: MediaPreferences) {
+        let before = self.media_environment();
+        self.preferences = preferences;
+        // not for a preference the tab overrides
+        if self.media_environment() != before {
+            self.restyle_for_media();
+        }
     }
 
     /// See [`BrowsingContext::set_media_overrides`].
@@ -870,16 +933,12 @@ impl<C: RenderConfiguration> DocumentState<C> {
 
         // Stage 2: layout
         let ts2 = timing_start!(gosub_shared::timing::Timing::PipelineLayout);
-        // Share the rasterizer's font system so layout and rendering measure/draw against the
-        // same font collection (and it's created once, not per layout pass). Backends without a
-        // FontSystem (null, Cairo/Pango) fall back to the layouter's own instance.
-        let mut layouter = match self.rasterizer.as_deref().and_then(|r| r.font_system()) {
-            Some(font_system) => TaffyLayouter::with_font_system(font_system),
-            None => TaffyLayouter::new(),
-        };
-        // Share the persistent media store so resources loaded during layout are visible to the
-        // rasterizer (which resolves them by id). Otherwise every image renders as a placeholder.
-        layouter.set_media_store(Arc::clone(&self.media_store));
+        // Share the font system, so layout and rendering measure/draw against the same font
+        // collection, and the persistent media store, so resources loaded during layout are visible
+        // to the rasterizer (which resolves them by id). Never the layouter's own: a font system
+        // made here reads font files, which a renderer process may not.
+        let mut layouter =
+            TaffyLayouter::with_font_system_and_media_store(self.font_system(), Arc::clone(&self.media_store));
         let layout_tree = Arc::new(layouter.layout(render_tree, vp_dim, 1.0));
         timing_stop!(ts2);
 
@@ -929,7 +988,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 self.raster_strategy,
                 prev_tile_cache,
                 self.media_store.clone(),
-                self.config_store.get_uint("renderer.tile.size") as f64,
+                self.settings.tile_size,
                 self.raster_scale(),
             ));
         }
@@ -977,7 +1036,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
             self.raster_strategy,
             tile_pixel_cache,
             self.media_store.clone(),
-            self.config_store.get_uint("renderer.tile.size") as f64,
             self.raster_scale(),
         ));
         let tiled_after = self.pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
@@ -1012,7 +1070,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             return;
         };
         let scale = cache.scale;
-        let budget = self.config_store.get_uint("renderer.tile.cache_budget_bytes");
+        let budget = self.settings.tile_cache_budget;
         let report = self
             .tile_budget
             .enforce(&mut cache.tiles, &mut cache.tile_pixel_cache, view, budget, scale);
@@ -1081,7 +1139,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             self.raster_strategy,
             prev_tile_cache,
             self.media_store.clone(),
-            self.config_store.get_uint("renderer.tile.size") as f64,
+            self.settings.tile_size,
             self.repaint_band(),
             self.raster_scale(),
         ));
@@ -1206,7 +1264,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
                     cached_tiles: Arc::clone(&cache.cached_tiles),
                     placing: TilePlacing {
                         scale: cache.scale,
-                        tile_size: tile_size(cache, &self.config_store),
+                        tile_size: self.settings.tile_size,
                         layers: cache
                             .tile_list
                             .as_ref()
@@ -1296,7 +1354,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
         let Some(cache) = self.pipeline_cache.as_ref() else {
             return Vec::new();
         };
-        let tile_size = tile_size(cache, &self.config_store);
+        let tile_size = self.settings.tile_size;
         let Some((zoom, tile_list)) = self.current_zoom_tiles().zip(cache.tile_list.as_ref()) else {
             return collect_placed_gpu_tiles(&cache.tiles, tile_size);
         };
@@ -1597,12 +1655,6 @@ impl ScriptVisible {
     }
 }
 
-impl<C: RenderConfiguration> HasConfig for DocumentState<C> {
-    fn config(&self) -> &Config {
-        &self.config_store
-    }
-}
-
 impl<C: RenderConfiguration> InputHost for DocumentState<C> {
     type Config = C;
 
@@ -1700,13 +1752,4 @@ impl<C: RenderConfiguration> input::EventHost for DocumentState<C> {
             height: bb.height,
         })
     }
-}
-
-/// The side `cache`'s tiles were cut at, not the setting: that can change before they are drawn
-/// again.
-fn tile_size(cache: &PipelineCache, config: &Config) -> f64 {
-    cache.tile_list.as_ref().map_or_else(
-        || config.get_uint("renderer.tile.size") as f64,
-        |list| list.default_tile_dimension.width,
-    )
 }
