@@ -168,6 +168,8 @@ pub const PROBES: &[&str] = &[
     #[cfg(target_os = "linux")]
     "net-socket-inet",
     #[cfg(target_os = "linux")]
+    "net-access",
+    #[cfg(target_os = "linux")]
     "net-namespaces",
     #[cfg(target_os = "linux")]
     "net-clone-newuser",
@@ -1766,6 +1768,26 @@ fn run_platform_probe(probe: &str) {
                 );
                 let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, 0);
                 assert_eq!(fd, -1, "AF_NETLINK socket was created in the net role");
+                std::process::exit(0);
+            },
+            // `access` fails quietly too, for a path that is there and readable:
+            // `nss-myhostname` calls it and must not die for it.
+            "access" => unsafe {
+                let root = c"/".as_ptr();
+                let refused = |call: &str, ret: libc::c_long| {
+                    let errno = std::io::Error::last_os_error().raw_os_error();
+                    assert_eq!((ret, errno), (-1, Some(libc::EACCES)), "{call} was not refused");
+                };
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                refused("access", libc::syscall(libc::SYS_access, root, libc::F_OK));
+                refused(
+                    "faccessat",
+                    libc::syscall(libc::SYS_faccessat, libc::AT_FDCWD, root, libc::F_OK),
+                );
+                refused(
+                    "faccessat2",
+                    libc::syscall(libc::SYS_faccessat2, libc::AT_FDCWD, root, libc::F_OK, 0),
+                );
                 std::process::exit(0);
             },
             // The positive half: the families it exists for still work.
