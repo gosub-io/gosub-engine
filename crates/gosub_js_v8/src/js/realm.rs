@@ -73,6 +73,9 @@ pub(crate) struct RealmState {
     /// What no script caught, until the host takes it (`Scope::take_uncaught`). Pushed by the
     /// isolate's message listener and promise reject callback, which run no JS.
     pub(crate) uncaught: RefCell<Vec<Pending>>,
+    /// The length of their messages and URLs, in UTF-16 units: copies outside the heap, as
+    /// [`import_units`](Self::import_units).
+    pub(crate) uncaught_units: Cell<usize>,
     /// The modules compiled so far, by the key the host gave each (`Scope::compile_module`).
     pub(crate) modules: RefCell<HashMap<String, ModuleEntry>>,
     /// The `import()` calls the host has not taken yet (`Scope::take_imports`).
@@ -89,6 +92,14 @@ const PENDING_IMPORTS_MOST: usize = 4096;
 /// The most UTF-16 units of specifier and referrer they may hold together
 /// ([`RealmState::import_units`]).
 const PENDING_IMPORT_UNITS_MOST: usize = 4 * 1024 * 1024;
+
+/// The most exceptions and rejections kept for the host ([`RealmState::uncaught`]); what
+/// comes after is not reported.
+const UNCAUGHT_MOST: usize = 4096;
+
+/// The most UTF-16 units of message and URL they may hold together
+/// ([`RealmState::uncaught_units`]). A single longer one is not reported either.
+const UNCAUGHT_UNITS_MOST: usize = 4 * 1024 * 1024;
 
 /// One entry of [`RealmState::modules`].
 pub(crate) struct ModuleEntry {
@@ -304,6 +315,7 @@ impl V8Realm {
             error_prototype,
             value_of,
             uncaught: RefCell::new(Vec::new()),
+            uncaught_units: Cell::new(0),
             modules: RefCell::new(HashMap::new()),
             imports: RefCell::new(Vec::new()),
             import_units: Cell::new(0),
@@ -330,10 +342,20 @@ impl V8Realm {
 /// Exceptions in the host's own calls are caught by its `TryCatch`, which reports none here.
 unsafe extern "C" fn on_message(message: v8::Local<v8::Message>, exception: v8::Local<v8::Value>) {
     v8::callback_scope!(unsafe scope, message);
-    let (text, position) = message_text(scope, message);
-    let Some(state) = scope.get_slot::<Rc<RealmState>>() else {
+    let Some(state) = scope.get_slot::<Rc<RealmState>>().cloned() else {
         return;
     };
+    // counted before anything is copied
+    let url = message
+        .get_script_resource_name(scope)
+        .and_then(|name| v8::Local::<v8::String>::try_from(name).ok());
+    let units = state.uncaught_units.get() + message.get(scope).length() + url.map_or(0, |url| url.length());
+    if state.uncaught.borrow().len() >= UNCAUGHT_MOST || units > UNCAUGHT_UNITS_MOST {
+        log::debug!("too many uncaught exceptions: one is not reported");
+        return;
+    }
+    state.uncaught_units.set(units);
+    let (text, position) = message_text(scope, message);
     state.uncaught.borrow_mut().push(Pending::Exception {
         value: v8::Global::new(scope, exception),
         message: text,
@@ -346,11 +368,15 @@ unsafe extern "C" fn on_message(message: v8::Local<v8::Message>, exception: v8::
 unsafe extern "C" fn on_reject(message: v8::PromiseRejectMessage) {
     v8::callback_scope!(unsafe scope, &message);
     let promise = message.get_promise();
-    let Some(state) = scope.get_slot::<Rc<RealmState>>() else {
+    let Some(state) = scope.get_slot::<Rc<RealmState>>().cloned() else {
         return;
     };
     match message.get_event() {
         v8::PromiseRejectEvent::PromiseRejectWithNoHandler => {
+            if state.uncaught.borrow().len() >= UNCAUGHT_MOST {
+                log::debug!("too many unhandled rejections: one is not reported");
+                return;
+            }
             let reason = message.get_value().unwrap_or_else(|| v8::undefined(scope).into());
             state.uncaught.borrow_mut().push(Pending::Rejection {
                 promise: v8::Global::new(scope, promise),

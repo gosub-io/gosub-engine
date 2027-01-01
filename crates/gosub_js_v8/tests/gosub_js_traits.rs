@@ -4514,6 +4514,38 @@ fn check_modules<R: Runtime>() {
     });
 }
 
+/// What the host has not taken yet is bounded, in entries and in text.
+fn check_uncaught_cap<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let page = origin("https://example.test/page", 0);
+        let throws = |s: &mut R::Scope<'_>, count: u32, text: &str| {
+            let code = format!("for (let i = 0; i < {count}; i++) queueMicrotask(() => {{ throw {text} }})");
+            s.evaluate(&code, &page).unwrap();
+            s.run_jobs().unwrap();
+        };
+        install::<R>(s, "queueMicrotask", 1, |s, args| {
+            let job = s.as_function(args.get(0)).unwrap();
+            s.enqueue_job(job);
+            Ok(s.undefined())
+        });
+        throws(s, 5000, "'short'");
+        assert_eq!(s.take_uncaught().len(), 4096);
+        throws(s, 5, "'x'.repeat(1024 * 1024)");
+        assert_eq!(s.take_uncaught().len(), 3);
+        s.evaluate("for (let i = 0; i < 5000; i++) Promise.reject(i)", &page)
+            .unwrap();
+        assert_eq!(s.take_uncaught().len(), 4096);
+        // taking them makes room again
+        throws(s, 1, "'again'");
+        assert_eq!(s.take_uncaught().len(), 1);
+    });
+}
+
+#[test]
+fn uncaught_cap() {
+    check_uncaught_cap::<V8>();
+}
+
 #[test]
 fn values() {
     check_values::<V8>();

@@ -1065,7 +1065,9 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn take_uncaught(&mut self) -> Vec<Uncaught<'s, V8>> {
-        let pending = std::mem::take(&mut *self.state().uncaught.borrow_mut());
+        let state = self.state();
+        state.uncaught_units.set(0);
+        let pending = std::mem::take(&mut *state.uncaught.borrow_mut());
         pending
             .into_iter()
             .map(|pending| match pending {
