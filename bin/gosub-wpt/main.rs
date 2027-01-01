@@ -555,8 +555,8 @@ fn step_ended<R: Runtime>(
             }
             Ok(())
         }
-        // the realm cannot go on
-        Ended::OutOfMemory => bail!("{what}: {by}"),
+        // the realm cannot go on, or the suite is a crash (`catching_panics`)
+        Ended::OutOfMemory | Ended::Panicked => bail!("{what}: {by}"),
     }
 }
 
@@ -604,8 +604,8 @@ impl Printer for StderrPrinter {
     fn print(&mut self, _log_level: LogLevel, args: &[&dyn std::fmt::Display], _options: &[&str]) {
         if !self.quiet {
             let text = args.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
-            // Not `eprintln!`: its panic on a closed stderr cannot unwind out of V8's callback,
-            // and would abort the run. A line that cannot be written is dropped.
+            // Not `eprintln!`: its panic on a closed stderr would count as a crash of the suite.
+            // A line that cannot be written is dropped.
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "  [console] {text}");
         }
@@ -811,9 +811,7 @@ thread_local! {
     static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Route panic messages into `LAST_PANIC`, and one line of each to stderr: a panic in a binding
-/// cannot unwind out of V8's callback to the runner that reads `LAST_PANIC`, the process aborts,
-/// and the line on stderr is all that is left of it.
+/// Route panic messages into `LAST_PANIC`, and one line of each to stderr.
 fn capture_panics() {
     std::panic::set_hook(Box::new(|info| {
         use std::io::Write as _;
@@ -834,6 +832,17 @@ fn capture_panics() {
         };
         LAST_PANIC.with(|slot| *slot.borrow_mut() = Some(detail));
     }));
+}
+
+/// What `run` gives, or the message of the last panic during it. Also of one in a binding, which
+/// ends the script and not `run`.
+fn catching_panics<T>(run: impl FnOnce() -> T) -> Result<T, String> {
+    LAST_PANIC.with(|slot| slot.borrow_mut().take());
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    match (ran, LAST_PANIC.with(|slot| slot.borrow_mut().take())) {
+        (Ok(value), None) => Ok(value),
+        (_, panicked) => Err(panicked.unwrap_or_else(|| "panicked".to_string())),
+    }
 }
 
 /// What the run covered, for the page subtitle: the distinct two-segment prefixes of the
@@ -940,16 +949,10 @@ fn run_or_expect_error(wpt_root: &Path, path: &Path, expect: &Expectations, mode
     // A panic in engine code must not take the rest of the corpus with it: one bad property
     // definition would otherwise end a 309-suite run at whichever file reached it first, and
     // the report would silently describe only the part before the crash. The runtime is built
-    // inside `run_test` and dropped as the panic unwinds, so the next suite starts clean. A
-    // panic inside a binding does not unwind past V8's callback but aborts the process, so it
-    // gives no CRASH record: the run ends there.
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_test(wpt_root, path, expect, mode)));
-    let outcome = match caught {
+    // inside `run_test` and dropped as the panic unwinds, so the next suite starts clean.
+    let outcome = match catching_panics(|| run_test(wpt_root, path, expect, mode)) {
         Ok(outcome) => outcome,
-        Err(_) => {
-            let detail = LAST_PANIC
-                .with(|slot| slot.borrow_mut().take())
-                .unwrap_or_else(|| "panicked".to_string());
+        Err(detail) => {
             if mode.is_record() {
                 println!("FILE {key}");
                 println!("CRASH {key}");
@@ -1523,7 +1526,7 @@ mod tests {
     }
 
     #[test]
-    fn a_binding_panic_on_v8_leaves_its_message_on_stderr() {
+    fn a_binding_panic_on_v8_is_a_crash_with_its_message_on_stderr() {
         const CHILD: &str = "GOSUB_WPT_TEST_BINDING_PANIC";
         struct Panicking;
         impl Printer for Panicking {
@@ -1536,33 +1539,40 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             capture_panics();
             let mut realm = realm();
-            timed::<V8, _>(&mut realm, STEP_TIME, |s| {
-                let global = s.global();
-                let console = s
-                    .new_namespace::<ConsoleObject>(ConsoleObject::new(Box::new(Panicking)))
-                    .unwrap();
-                let flags = PropertyFlags {
-                    writable: true,
-                    enumerable: false,
-                    configurable: true,
-                };
-                s.define(global, "console", console.into(), flags).unwrap();
-                let _ = evaluate::<V8>(s, "console.log('x')", "log");
-            });
+            let run = || {
+                timed::<V8, _>(&mut realm, STEP_TIME, |s| {
+                    let global = s.global();
+                    let console = s
+                        .new_namespace::<ConsoleObject>(ConsoleObject::new(Box::new(Panicking)))
+                        .unwrap();
+                    let flags = PropertyFlags {
+                        writable: true,
+                        enumerable: false,
+                        configurable: true,
+                    };
+                    s.define(global, "console", console.into(), flags).unwrap();
+                    let _ = evaluate::<V8>(s, "try { console.log('x') } catch {}", "log");
+                })
+            };
+            let crash = catching_panics(run).err().unwrap();
+            assert!(crash.starts_with("a binding gave up (at "), "{crash}");
+            assert!(
+                catching_panics(|| ()).is_ok(),
+                "the panic counted for the next suite too"
+            );
             return;
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
-                "tests::a_binding_panic_on_v8_leaves_its_message_on_stderr",
+                "tests::a_binding_panic_on_v8_is_a_crash_with_its_message_on_stderr",
                 "--exact",
                 "--nocapture",
             ])
             .env(CHILD, "1")
             .output()
             .unwrap();
-        // V8 does not let the panic unwind: the run aborts.
-        assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "stderr: {stderr}");
         assert!(
             stderr.contains("panicked at") && stderr.contains("a binding gave up"),
             "stderr: {stderr}"

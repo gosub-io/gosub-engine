@@ -1433,7 +1433,7 @@ fn exception<'s, R: Runtime>(
 
 fn ended(by: Ended) -> ScriptError {
     let kind = match by {
-        Ended::Requested => ScriptErrorKind::Terminated,
+        Ended::Requested | Ended::Panicked => ScriptErrorKind::Terminated,
         Ended::OutOfMemory => ScriptErrorKind::OutOfMemory,
     };
     ScriptError::new(kind, by.to_string())

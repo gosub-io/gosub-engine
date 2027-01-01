@@ -87,7 +87,7 @@ pub enum ScriptValue {
 pub enum ScriptErrorKind {
     /// The source did not compile, or the script threw.
     Exception,
-    /// Stopped through a [`ScriptTerminator`].
+    /// Stopped through a [`ScriptTerminator`], or because a native function it called panicked.
     Terminated,
     /// Reached the host's memory limit.
     OutOfMemory,

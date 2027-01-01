@@ -85,6 +85,8 @@ pub enum Ended {
     Requested,
     /// The realm reached its heap limit.
     OutOfMemory,
+    /// A native function it called panicked: a bug in the host, not in the script.
+    Panicked,
 }
 
 impl fmt::Display for Ended {
@@ -92,6 +94,7 @@ impl fmt::Display for Ended {
         match self {
             Self::Requested => f.write_str("script execution was terminated"),
             Self::OutOfMemory => f.write_str("script reached the heap limit"),
+            Self::Panicked => f.write_str("script was ended by a panic in a native function"),
         }
     }
 }

@@ -157,7 +157,6 @@ pub(crate) fn constructor<'s>(
     });
     let args = Args::new(V8NativeArgs::call(args));
     let result = s.in_native(|s| (constructor.call)(s, &args));
-    // a panic aborts, so this always runs
     state.constructing.borrow_mut().pop();
     match result {
         Ok(value) if value.is_object() => rv.set(value),

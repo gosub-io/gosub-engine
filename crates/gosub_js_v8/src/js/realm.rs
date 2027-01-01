@@ -52,6 +52,8 @@ pub(crate) struct RealmState {
     /// yet (`V8Scope::take_termination`, or the end of `enter`). Until then a hit on the heap
     /// limit is V8's to report, not one a call went past (`V8Scope::take_hit_past_limit`).
     pub(crate) ended: Cell<bool>,
+    /// A native panicked, and the script that called it is being ended for it.
+    pub(crate) panicked: Cell<bool>,
     /// For each class constructor running, innermost last: its class, its depth, and the
     /// prototype its first instance takes, until that instance is made.
     pub(crate) constructing: RefCell<Vec<Constructing>>,
@@ -305,6 +307,7 @@ impl V8Realm {
             ran_out: Cell::new(false),
             restore_due: Cell::new(false),
             ended: Cell::new(false),
+            panicked: Cell::new(false),
             heap,
             constructing: RefCell::new(Vec::new()),
             classes: RefCell::new(HashMap::new()),
@@ -626,6 +629,7 @@ impl Drop for Restore {
         let state = RealmState::of(isolate);
         state.restore_due.set(false);
         state.ended.set(false);
+        state.panicked.set(false);
         if let Some(heap) = &state.heap {
             heap.restore(isolate);
         }

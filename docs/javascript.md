@@ -145,6 +145,9 @@ renderer process. Once the page has a host (its first script), a thread of its o
 navigation commits, so `ExecuteScript` sees what the page's scripts left. A failing page
 script is a `JavaScriptError` event.
 
+A panic in a native function does not unwind into V8: it ends the script, as the time limit
+does, without running its `catch` or `finally`. The process and the page go on.
+
 External scripts come through `Html5ParserOptions::script_sources` (`ScriptSource`, the
 counterpart of `StylesheetSource`). A blocking `<script src>` is fetched and run at its
 end tag; `defer` and `async` scripts are collected and run in document order once the
