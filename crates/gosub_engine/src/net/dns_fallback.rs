@@ -280,10 +280,6 @@ impl DnsFallbackPrompt {
             return;
         }
         let group = (server.to_string(), reason);
-        // An allow of another question says nothing about this lookup.
-        if state.allowed.get(&name).is_some_and(|allowed| allowed.group != group) {
-            state.allowed.remove(&name);
-        }
         let waits = state.pending.entry(name).or_default();
         waits.retain(|waits| *waits != group);
         waits.push(group);
@@ -301,14 +297,15 @@ impl DnsFallbackPrompt {
         // The error does not say which question the lookup waits for: the newest one noted.
         let waits = state.pending.get(&name).and_then(|waits| waits.last()).cloned();
         if let Some(group) = state.every_name.clone() {
-            if !state.allowed.contains_key(&name) && waits.as_ref().is_none_or(|waits| *waits == group) {
+            if !state.allowed.contains_key(&name) {
                 state.allow(name.clone(), group);
             }
         }
         // Before `pending`: a lookup that noted itself after the allow, with the next question
         // out by then, waits there for an answer that is not its own. Not with the same question
         // out about the name itself, or its answer on the way: that allow was for an earlier
-        // outage.
+        // outage. A lookup that waits for another question is started once too many here, as its
+        // error looks the same; it waits for its own answer after that.
         if let Some(allowed) = state.allowed.get_mut(&name) {
             let group = &allowed.group;
             let asked = state
@@ -1285,33 +1282,64 @@ mod tests {
     }
 
     /// A failure that comes in after the allow of its own question is started again at once,
-    /// also with another resolver's question out about the same name. A lookup that waits for
-    /// that one is not.
+    /// also when another resolver asks by then and a lookup of the same name waits for that
+    /// question. A navigation of that lookup is started once too, and then follows its own
+    /// answer.
     #[tokio::test]
-    async fn a_late_failure_is_not_held_by_another_question_on_its_name() {
-        for answer in [DnsFallbackAnswer::ThisName, DnsFallbackAnswer::UntilRecovered] {
-            let (prompt, events, _rx) = enabled();
-            ask_for(&prompt, "a.test", "old-dns.test", &events);
-            ask_for(&prompt, "a.test", "new-dns.test", &events);
-            note_for(&prompt, "a.test", "old-dns.test");
-            answer_out(&prompt, answer, &events);
-            let (old, old_tx, mut old_rx) = tab();
-            assert!(
-                prompt.note_failed(old, &waiting("a.test"), old_tx.downgrade()),
-                "{answer:?}"
-            );
-            assert!(retried(&mut old_rx).await, "{answer:?}");
+    async fn a_late_failure_is_not_held_by_another_question() {
+        use DnsFallbackAnswer::{Deny, ThisName, UntilRecovered};
+        for (allow, next) in [(ThisName, Deny), (UntilRecovered, Deny), (ThisName, UntilRecovered)] {
+            // The other question is about the same name, or another one.
+            for asked in ["a.test", "b.test"] {
+                for (noted, other_noted) in [(true, true), (true, false), (false, true)] {
+                    let what = format!("{allow:?} {next:?} {asked}, noted {noted}, other noted {other_noted}");
+                    let (prompt, events, _rx) = enabled();
+                    ask_for(&prompt, "a.test", "old-dns.test", &events);
+                    ask_for(&prompt, asked, "new-dns.test", &events);
+                    if noted {
+                        note_for(&prompt, "a.test", "old-dns.test");
+                    }
+                    answer_out(&prompt, allow, &events);
+                    if other_noted {
+                        note_for(&prompt, "a.test", "new-dns.test");
+                    }
+                    let (old, old_tx, mut old_rx) = tab();
+                    assert!(
+                        prompt.note_failed(old, &waiting("a.test"), old_tx.downgrade()),
+                        "{what}"
+                    );
+                    assert!(retried(&mut old_rx).await, "{what}");
 
-            for host in ["a.test", "b.test"] {
-                note_for(&prompt, host, "new-dns.test");
-                let (new, new_tx, mut new_rx) = tab();
-                assert!(prompt.note_failed(new, &waiting(host), new_tx.downgrade()));
-                assert!(!retried(&mut new_rx).await, "{answer:?} {host}");
+                    let (new, new_tx, mut new_rx) = tab();
+                    for started in [true, false] {
+                        note_for(&prompt, "a.test", "new-dns.test");
+                        assert!(
+                            prompt.note_failed(new, &waiting("a.test"), new_tx.downgrade()),
+                            "{what}"
+                        );
+                        assert_eq!(retried(&mut new_rx).await, started, "{what}");
+                    }
+                    assert_eq!(prompt.waiting_tabs(), 1, "{what}");
+                    answer_out(&prompt, next, &events);
+                    assert_eq!(retried(&mut new_rx).await, next != Deny, "{what}");
+                    assert!(!retried(&mut old_rx).await, "{what}");
+                    assert_eq!(prompt.waiting_tabs(), 0, "{what}");
+                }
             }
-            assert_eq!(prompt.waiting_tabs(), 2);
-            answer_out(&prompt, DnsFallbackAnswer::Deny, &events);
-            assert_eq!(prompt.waiting_tabs(), 0);
         }
+    }
+
+    /// The same for a name nobody was asked about, after an allow for every name.
+    #[tokio::test]
+    async fn an_allow_for_every_name_holds_with_another_question_noted() {
+        let (prompt, events, _rx) = enabled();
+        ask_for(&prompt, "a.test", "old-dns.test", &events);
+        ask_for(&prompt, "b.test", "new-dns.test", &events);
+        answer_out(&prompt, DnsFallbackAnswer::UntilRecovered, &events);
+        note_for(&prompt, "c.test", "new-dns.test");
+        let (c, c_tx, mut c_rx) = tab();
+        assert!(prompt.note_failed(c, &waiting("c.test"), c_tx.downgrade()));
+        assert!(retried(&mut c_rx).await);
     }
 
     /// A question taken back lets go of the navigations that wait for it and no others: an
