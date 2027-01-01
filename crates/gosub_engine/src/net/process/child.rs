@@ -1220,6 +1220,8 @@ mod asker_tests {
         /// Lets the system resolver of `chains` answer.
         go: tokio::sync::watch::Sender<bool>,
         port: u16,
+        /// Kept here and not by the reader, which ends when this end is closed.
+        _link_rx: gosub_ipc::EndpointRx,
         _closed: gosub_dns::test_server::ClosedPort,
     }
 
@@ -1231,7 +1233,7 @@ mod asker_tests {
             let (sent_tx, sent) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 // Kept: the link is whole while the test runs.
-                let _ends = (link_rx, broker_tx);
+                let _broker_tx = broker_tx;
                 while let Ok(msg) = broker_rx.recv::<FromNet>() {
                     let _ = sent_tx.send(match msg {
                         FromNet::AskDnsFallback { id, question } => Sent::Asked(id, question.host),
@@ -1251,6 +1253,7 @@ mod asker_tests {
                 sent,
                 go: tokio::sync::watch::channel(false).0,
                 port,
+                _link_rx: link_rx,
                 _closed,
             };
             process.change("doh", 2);
