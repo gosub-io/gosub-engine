@@ -989,17 +989,18 @@ mod tests {
         assert_eq!(to.as_deref(), Some("https://example.test/"));
     }
 
-    /// A TLS failure stays typed on its way out: an embedder offering "continue anyway" needs
-    /// the kind to know whether it can, and the host and fingerprint to remember the answer.
+    /// A TLS failure stays typed on its way out: an embedder offering to trust a changed
+    /// certificate needs the kind to know whether it can, and the host and fingerprint to pin it.
     #[test]
     fn a_tls_failure_keeps_its_kind_host_and_fingerprint() {
         let (emitter, mut rx) = emitter();
         emitter.on_event(NetEvent::TlsFailed {
-            url: url("https://self-signed.test/"),
+            url: url("gemini://changed.test/"),
             error: gosub_sonar::net::tls::TlsError {
-                kind: gosub_sonar::net::tls::TlsErrorKind::UnknownIssuer,
-                host: "self-signed.test".into(),
-                message: "invalid peer certificate: UnknownIssuer".into(),
+                record: None,
+                kind: gosub_sonar::net::tls::TlsErrorKind::InvalidCertificate,
+                host: "changed.test".into(),
+                message: "the certificate changed since the first visit".into(),
                 certificate: Some(vec![1, 2, 3]),
                 fingerprint: Some([7; 32]),
             },
@@ -1016,10 +1017,10 @@ mod tests {
         else {
             panic!("expected LoadError::Tls, got {:?}", seen[0].0);
         };
-        assert_eq!(*kind, crate::net::TlsFailureKind::UnknownIssuer);
-        assert_eq!(host, "self-signed.test");
+        assert_eq!(*kind, crate::net::TlsFailureKind::InvalidCertificate);
+        assert_eq!(host, "changed.test");
         assert_eq!(*fingerprint, Some([7; 32]));
-        assert_eq!(message, "invalid peer certificate: UnknownIssuer");
+        assert_eq!(message, "the certificate changed since the first visit");
     }
 
     /// The case that made this worth doing: a host nothing is listening on and a body that
@@ -1029,16 +1030,16 @@ mod tests {
     /// against a real socket; this checks the engine keeps it.
     #[test]
     fn a_host_that_never_connects_is_not_reported_as_a_broken_transfer() {
-        let connect = anyhow::Error::from(NetError::Transport(TransportError {
-            kind: TransportErrorKind::Connect,
-            message: "net.get_with_redirects request failed: connection refused".into(),
-        }));
+        let connect = anyhow::Error::from(NetError::Transport(TransportError::new(
+            TransportErrorKind::Connect,
+            "net.get_with_redirects request failed: connection refused",
+        )));
         assert!(matches!(classify(&connect), LoadError::Connect { .. }));
 
-        let mid_body = anyhow::Error::from(NetError::Transport(TransportError {
-            kind: TransportErrorKind::Body,
-            message: "error reading a body from connection".into(),
-        }));
+        let mid_body = anyhow::Error::from(NetError::Transport(TransportError::new(
+            TransportErrorKind::Body,
+            "error reading a body from connection",
+        )));
         assert!(matches!(classify(&mid_body), LoadError::Transfer { .. }));
     }
 
@@ -1046,10 +1047,10 @@ mod tests {
     /// learns to tell apart next. It must not be reported as a kind the engine does know.
     #[test]
     fn an_unmapped_transport_kind_claims_nothing() {
-        let err = anyhow::Error::from(NetError::Transport(TransportError {
-            kind: TransportErrorKind::Builder,
-            message: "invalid header value".into(),
-        }));
+        let err = anyhow::Error::from(NetError::Transport(TransportError::new(
+            TransportErrorKind::Builder,
+            "invalid header value",
+        )));
         assert!(matches!(classify(&err), LoadError::Other { .. }));
     }
 

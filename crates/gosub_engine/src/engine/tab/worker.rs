@@ -1767,6 +1767,15 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let wrote = created.clone();
         let task = spawn_named("tab-download", async move {
             tokio::select! {
+                // First: a cancel also ends the stream with an error, which is no failed download.
+                biased;
+                // The fetch is cancelled with it; what was written so far goes.
+                _ = cancelled.cancelled() => {
+                    if created.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = tokio::fs::remove_file(&partial).await;
+                    }
+                    let _ = cancel_tx.send(EngineEvent::DownloadCancelled { tab_id, id });
+                }
                 _ = async move {
                     // Remove the routing entry however the download ends.
                     let _cleanup = scopeguard(move || {
@@ -1831,13 +1840,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         FetchResult::Error(e) => fail(e.to_string()),
                     }
                 } => {}
-                // The fetch is cancelled with it; what was written so far goes.
-                _ = cancelled.cancelled() => {
-                    if created.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _ = tokio::fs::remove_file(&partial).await;
-                    }
-                    let _ = cancel_tx.send(EngineEvent::DownloadCancelled { tab_id, id });
-                }
             }
         });
         self.track_download(id, cancel, task);

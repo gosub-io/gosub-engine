@@ -212,7 +212,7 @@ Failures arrive as a typed [`LoadError`](https://docs.rs/gosub_engine), not an o
 
 | Variant | Means | Retry? |
 |---|---|---|
-| `Blocked { reason }` | Refused before or instead of loading. `reason` is a `BlockReason`: `Policy`, `MixedContent`, `UrlPolicy`, `UnsupportedScheme`, `Cors`, `NotCached`, `BadPort`. | No |
+| `Blocked { reason }` | Refused before or instead of loading. `reason` is a `BlockReason`: `Policy`, `MixedContent`, `UrlPolicy`, `UnsupportedScheme`, `Cors`, `NotCached`, `BadPort`, `DnsPolicy`. | No |
 | `InvalidUrl { message }` | The URL string did not parse. | No |
 | `Connect { message }` | No connection was established: the name did not resolve, or nothing accepted it. The client does not separate the two. | Maybe |
 | `Tls { kind, host, fingerprint, message }` | The TLS handshake with `host` failed. `kind` is a `TlsFailureKind`: `Expired`, `NotYetValid`, `UnknownIssuer`, `HostnameMismatch`, `Revoked`, `InvalidCertificate` (all `is_certificate_error()`), `Handshake`, `Other`. `fingerprint` is set only when the `gemini://` server the page asked for (not one a redirect led to) showed another certificate than the pinned one and proved it holds its key: the SHA-256 of that new certificate. Other failures leave it `None`. | No |

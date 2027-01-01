@@ -3068,8 +3068,9 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
-    /// A server for cancel tests: `/page` is a page with a link, anything else a 1 MiB
-    /// attachment of which the first 300 KiB come at once and the rest never.
+    /// A server for cancel tests: `/page` is a page with a link, `/flowing.bin` an attachment
+    /// that keeps coming, anything else a 1 MiB attachment of which the first 300 KiB come at
+    /// once and the rest never.
     async fn held_download_server() -> u16 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3088,6 +3089,15 @@ mod tests {
                         );
                         let _ = stream.write_all(head.as_bytes()).await;
                         let _ = stream.write_all(page.as_bytes()).await;
+                        return;
+                    }
+                    if buf[..n].starts_with(b"GET /flowing.bin ") {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                                    Connection: close\r\n\r\n";
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        while stream.write_all(&[5u8; 16 * 1024]).await.is_ok() {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
                         return;
                     }
                     let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
@@ -3232,6 +3242,43 @@ mod tests {
             "not cancelled"
         );
         assert!(!target.exists(), "the partial file must be removed");
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The cancel also ends the download's stream with an error, which must not win: it ends
+    /// cancelled every time, whether the body is held or still coming. Several, as the error
+    /// would win only some of the time.
+    #[tokio::test]
+    async fn a_cancelled_save_never_ends_as_failed() {
+        use crate::events::{DownloadId, TabCommand};
+
+        let port = held_download_server().await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        // From a page, as the context menu offers it.
+        security_after(&tab, &mut events, format!("http://127.0.0.1:{port}/page")).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..16 {
+            let file = if n % 2 == 0 { "held.bin" } else { "flowing.bin" };
+            tab.send(TabCommand::StartDownload {
+                id: DownloadId(n),
+                url: format!("http://127.0.0.1:{port}/{file}"),
+                target_path: dir.path().join(format!("{n}-{file}")),
+                offer: None,
+            })
+            .await
+            .expect("start download");
+            assert!(
+                cancel_after_progress(&tab, &mut events, DownloadId(n)).await,
+                "download {n} of {file} was not cancelled"
+            );
+        }
 
         engine.close_zone(zone).await;
         engine.shutdown().await.expect("shutdown");
@@ -4212,7 +4259,11 @@ mod tests {
         let address = format!("https://127.0.0.1:{untrusted}/");
         let failed = security_after(&tab, &mut events, address.clone()).await;
         assert!(
-            matches!(&failed.outcome, SecurityOutcome::TlsFailed { kind, .. } if kind.is_certificate_error()),
+            matches!(
+                &failed.outcome,
+                // No fingerprint: that is for a certificate to pin, which https does not do.
+                SecurityOutcome::TlsFailed { kind, fingerprint: None, .. } if kind.is_certificate_error()
+            ),
             "{:?}",
             failed.outcome
         );

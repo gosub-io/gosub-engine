@@ -583,6 +583,8 @@ pub enum FromNet {
 pub const MAX_EVENT_STRING: usize = 8 * 1024;
 /// Most headers an event may carry; the rest are dropped on receipt.
 pub const MAX_EVENT_HEADERS: usize = 256;
+/// Most addresses a DNS event may carry; the rest are dropped on receipt.
+pub const MAX_EVENT_ADDRS: usize = 256;
 
 /// Most header lines a reply may carry, and most bytes of them. Far past a
 /// real response (hyper refuses more than 100 lines on HTTP/1, Chromium more
@@ -606,6 +608,9 @@ pub enum NetEventWire {
         host: String,
         elapsed_us: u64,
         addr_count: u64,
+        addrs: Vec<std::net::SocketAddr>,
+        source: Option<String>,
+        cached: bool,
     },
     Connected {
         elapsed_us: u64,
@@ -719,10 +724,16 @@ impl NetEventWire {
                 host,
                 elapsed,
                 addr_count,
+                addrs,
+                source,
+                cached,
             } => Self::DnsResolved {
                 host: host.clone(),
                 elapsed_us: us(elapsed),
                 addr_count: *addr_count as u64,
+                addrs: addrs.clone(),
+                source: source.clone(),
+                cached: *cached,
             },
             NetEvent::Connected { elapsed } => Self::Connected {
                 elapsed_us: us(elapsed),
@@ -850,7 +861,8 @@ impl NetEventWire {
     /// Back into a network event, for the broker's own observer of the
     /// request. Everything here came from a child: strings are cut to
     /// [`MAX_EVENT_STRING`], headers, auth challenges and stripped header
-    /// names to [`MAX_EVENT_HEADERS`], a body preview to `preview_cap` bytes,
+    /// names to [`MAX_EVENT_HEADERS`], a lookup's addresses to
+    /// [`MAX_EVENT_ADDRS`], a body preview to `preview_cap` bytes,
     /// and an event that names something sonar cannot hold - a URL that does
     /// not parse, an unknown referrer policy, a change this build has no case
     /// for - is dropped.
@@ -871,11 +883,20 @@ impl NetEventWire {
                 host,
                 elapsed_us,
                 addr_count,
-            } => NetEvent::DnsResolved {
-                host: cut(host),
-                elapsed: Duration::from_micros(elapsed_us),
-                addr_count: addr_count as usize,
-            },
+                mut addrs,
+                source,
+                cached,
+            } => {
+                addrs.truncate(MAX_EVENT_ADDRS);
+                NetEvent::DnsResolved {
+                    host: cut(host),
+                    elapsed: Duration::from_micros(elapsed_us),
+                    addr_count: addr_count as usize,
+                    addrs,
+                    source: source.map(cut),
+                    cached,
+                }
+            }
             Self::Connected { elapsed_us } => NetEvent::Connected {
                 elapsed: Duration::from_micros(elapsed_us),
             },
@@ -1472,6 +1493,44 @@ mod tests {
         }
     }
 
+    /// A lookup reaches the broker's observer as the child saw it: its addresses, where the
+    /// answer came from, if the resolver said, and whether it was cached.
+    #[test]
+    fn dns_resolved_crosses_the_link() {
+        use crate::net::events::NetEvent;
+        use std::time::Duration;
+        let answer: Vec<std::net::SocketAddr> =
+            vec!["192.0.2.1:0".parse().unwrap(), "[2001:db8::1]:443".parse().unwrap()];
+        let cases = [
+            (answer.clone(), Some("doh".to_string()), true),
+            (answer, None, false),
+            (Vec::new(), None, false),
+        ];
+        for (addrs, source, cached) in cases {
+            match across(&NetEvent::DnsResolved {
+                host: "site.test".into(),
+                elapsed: Duration::from_micros(1500),
+                addr_count: addrs.len(),
+                addrs: addrs.clone(),
+                source: source.clone(),
+                cached,
+            }) {
+                Some(NetEvent::DnsResolved {
+                    host,
+                    elapsed,
+                    addr_count,
+                    addrs: a,
+                    source: s,
+                    cached: c,
+                }) => {
+                    assert_eq!((host.as_str(), elapsed), ("site.test", Duration::from_micros(1500)));
+                    assert_eq!((addr_count, a, s, c), (addrs.len(), addrs, source, cached));
+                }
+                other => panic!("not a lookup: {other:?}"),
+            }
+        }
+    }
+
     /// The version and the peer of a response reach the broker's observer as the
     /// child saw them: host or proxy, with its address, or neither.
     #[test]
@@ -1693,6 +1752,26 @@ mod tests {
         {
             Some(NetEvent::Retrying { reason, .. }) => assert_eq!(reason.len(), MAX_EVENT_STRING),
             other => panic!("not a retry: {other:?}"),
+        }
+
+        match (NetEventWire::DnsResolved {
+            host: long.clone(),
+            elapsed_us: 1,
+            addr_count: 10_000,
+            addrs: vec!["192.0.2.1:0".parse().unwrap(); 10_000],
+            source: Some(long.clone()),
+            cached: false,
+        })
+        .into_net(0)
+        {
+            Some(NetEvent::DnsResolved {
+                host, addrs, source, ..
+            }) => {
+                assert_eq!(host.len(), MAX_EVENT_STRING);
+                assert_eq!(addrs.len(), MAX_EVENT_ADDRS);
+                assert_eq!(source.map(|s| s.len()), Some(MAX_EVENT_STRING));
+            }
+            other => panic!("not a lookup: {other:?}"),
         }
 
         let challenges = (0..10_000)
