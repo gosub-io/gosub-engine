@@ -4,8 +4,8 @@
 //! [`GosubEngine::answer_dns_fallback`](crate::GosubEngine::answer_dns_fallback); an allow starts
 //! each navigation that failed waiting for it again.
 
-use crate::engine::events::{EngineEvent, TabCommand};
-use crate::engine::types::EventChannel;
+use crate::engine::events::EngineEvent;
+use crate::engine::types::{EventChannel, NavigationId, TabMessage};
 use crate::tab::TabId;
 use gosub_dns::{AskFallback, FallbackQuestion, FallbackReply, FALLBACK_PENDING};
 use parking_lot::Mutex;
@@ -87,7 +87,14 @@ struct Failed {
     /// The question it waits for.
     group: Group,
     /// Weak, so a closed tab is not kept.
-    tab: mpsc::WeakSender<TabCommand>,
+    tab: FailedTab,
+}
+
+/// A tab, and its navigation that failed.
+#[derive(Clone)]
+pub(crate) struct FailedTab {
+    pub(crate) nav_id: NavigationId,
+    pub(crate) tx: mpsc::WeakSender<TabMessage>,
 }
 
 /// Where the answer to a question goes: a resolver in this process, or one in the network
@@ -288,7 +295,7 @@ impl DnsFallbackPrompt {
     /// The navigation of `tab_id` failed with `error`. When it failed on the lookup of a name
     /// that waits for the answer, this says true, and it is started again through `tab` on an
     /// allow; at once when the allow came in before the failure.
-    pub(crate) fn note_failed(&self, tab_id: TabId, error: &str, tab: mpsc::WeakSender<TabCommand>) -> bool {
+    pub(crate) fn note_failed(&self, tab_id: TabId, error: &str, tab: FailedTab) -> bool {
         let Some(name) = waited_on(error) else {
             return false;
         };
@@ -448,16 +455,17 @@ impl State {
 
 /// Tells a tab to start its failed navigation again; from a task when there is a runtime, as
 /// the tab may be the caller.
-fn retry_tab(tab: mpsc::WeakSender<TabCommand>) {
-    let Some(tab) = tab.upgrade() else { return };
+fn retry_tab(tab: FailedTab) {
+    let message = TabMessage::RetryAfterDnsFallback(tab.nav_id);
+    let Some(tab) = tab.tx.upgrade() else { return };
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) => {
             runtime.spawn(async move {
-                let _ = tab.send(TabCommand::RetryAfterDnsFallback).await;
+                let _ = tab.send(message).await;
             });
         }
         Err(_) => {
-            if tab.try_send(TabCommand::RetryAfterDnsFallback).is_err() {
+            if tab.try_send(message).is_err() {
                 log::warn!("dns: a tab whose navigation waited for the fallback could not be told");
             }
         }
@@ -598,9 +606,25 @@ mod tests {
         prompt.answer(token, answer, events);
     }
 
-    fn tab() -> (TabId, mpsc::Sender<TabCommand>, mpsc::Receiver<TabCommand>) {
+    /// A tab's own end of its channel, with the navigation that fails in it.
+    struct Tab {
+        nav_id: NavigationId,
+        tx: mpsc::Sender<TabMessage>,
+    }
+
+    impl Tab {
+        fn downgrade(&self) -> FailedTab {
+            FailedTab {
+                nav_id: self.nav_id,
+                tx: self.tx.downgrade(),
+            }
+        }
+    }
+
+    fn tab() -> (TabId, Tab, mpsc::Receiver<TabMessage>) {
         let (tx, rx) = mpsc::channel(4);
-        (TabId::new(), tx, rx)
+        let nav_id = NavigationId::new();
+        (TabId::new(), Tab { nav_id, tx }, rx)
     }
 
     /// The error a navigation to `host` gets when its lookup waits for the answer.
@@ -610,11 +634,26 @@ mod tests {
 
     /// Whether the tab was told to start its failed navigation again. The command is sent from
     /// a task: give it a turn.
-    async fn retried(rx: &mut mpsc::Receiver<TabCommand>) -> bool {
+    async fn retried(rx: &mut mpsc::Receiver<TabMessage>) -> bool {
         tokio::task::yield_now().await;
         tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
             .await
-            .is_ok_and(|command| matches!(command, Some(TabCommand::RetryAfterDnsFallback)))
+            .is_ok_and(|message| matches!(message, Some(TabMessage::RetryAfterDnsFallback(_))))
+    }
+
+    /// The tab is told which navigation to start again when the allow came in before it failed.
+    #[tokio::test]
+    async fn the_tab_is_told_which_navigation_failed() {
+        let (prompt, events, _rx) = enabled();
+        ask(&prompt, "a.test", &events);
+        answer_out(&prompt, DnsFallbackAnswer::UntilRecovered, &events);
+        let (tab_id, tx, mut rx) = tab();
+        assert!(prompt.note_failed(tab_id, &waiting("a.test"), tx.downgrade()));
+        let told = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            matches!(told, Ok(Some(TabMessage::RetryAfterDnsFallback(nav_id))) if nav_id == tx.nav_id),
+            "{told:?}"
+        );
     }
 
     /// Without a prompt the question is not taken, and the embedder hears nothing.
@@ -1072,7 +1111,7 @@ mod tests {
     async fn a_failure_while_the_answer_is_taken_waits_for_it() {
         struct Taking {
             prompt: std::sync::Weak<DnsFallbackPrompt>,
-            tab: (TabId, mpsc::WeakSender<TabCommand>),
+            tab: (TabId, FailedTab),
             queued: Arc<AtomicBool>,
         }
         impl Reply for Taking {

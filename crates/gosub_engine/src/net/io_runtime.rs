@@ -1503,7 +1503,8 @@ fn spawn_io_thread_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::events::{EngineEvent, TabCommand};
+    use crate::engine::events::EngineEvent;
+    use crate::engine::types::{NavigationId, TabMessage};
     use crate::net::dns_config::{engine_dns_config_with, proxy_in_use};
     use gosub_dns::test_server::closed_port;
     use std::time::Duration;
@@ -2624,9 +2625,11 @@ mod tests {
         // started again.
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         for (url, error) in schemes.iter().zip(&errors) {
-            let noted = ctx
-                .dns_fallback
-                .note_failed(crate::tab::TabId::new(), error, tx.downgrade());
+            let tab = crate::net::dns_fallback::FailedTab {
+                nav_id: NavigationId::new(),
+                tx: tx.downgrade(),
+            };
+            let noted = ctx.dns_fallback.note_failed(crate::tab::TabId::new(), error, tab);
             assert!(noted, "{url}: {error}");
         }
 
@@ -2638,7 +2641,7 @@ mod tests {
         for url in &schemes {
             let told = timeout(Duration::from_secs(2), rx.recv()).await;
             assert!(
-                matches!(told, Ok(Some(TabCommand::RetryAfterDnsFallback))),
+                matches!(told, Ok(Some(TabMessage::RetryAfterDnsFallback(_)))),
                 "{url} was not started again"
             );
         }

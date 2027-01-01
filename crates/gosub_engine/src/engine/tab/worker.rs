@@ -5,7 +5,7 @@ use crate::engine::events::{ConsoleMessage, CursorShape, EngineEvent, Navigation
 use crate::engine::events::{DownloadOfferId, PendingDownload, SourceBody};
 use crate::engine::internal_pages::{InternalPages, TabView};
 use crate::engine::resource_pipeline::ResourcePipelines;
-use crate::engine::types::{NavigationId, RequestId};
+use crate::engine::types::{NavigationId, RequestId, TabMessage};
 use crate::engine::viewport_meta::PageScale;
 use crate::engine::visual_viewport::VisualViewport;
 use crate::engine::{BrowsingContext, UaPolicy};
@@ -270,8 +270,9 @@ struct NavStart {
 }
 
 /// A navigation that failed waiting for the user's answer on the DNS fallback, as it was
-/// started: an allow starts it again ([`TabCommand::RetryAfterDnsFallback`]).
+/// started: an allow starts it again ([`TabMessage::RetryAfterDnsFallback`]).
 struct DnsRetry {
+    nav_id: NavigationId,
     url: Url,
     history: HistoryIntent,
     start: NavStart,
@@ -285,7 +286,7 @@ struct DnsWait {
     /// This tab's own command channel, weak so it does not keep the tab open: the engine
     /// tells the tab through it to start a navigation that failed waiting for the DNS
     /// fallback answer again.
-    self_tx: mpsc::WeakSender<TabCommand>,
+    self_tx: mpsc::WeakSender<TabMessage>,
     /// The navigation that failed waiting for that answer, if the last one did.
     retry: Option<DnsRetry>,
     /// The address of that failure, until the shell's page for it comes in.
@@ -370,7 +371,7 @@ pub struct TabWorker<C: RenderConfiguration> {
     sink: Arc<TabSink>,
 
     /// Receiver for incoming tab commands
-    cmd_rx: mpsc::Receiver<TabCommand>,
+    cmd_rx: mpsc::Receiver<TabMessage>,
     dns_wait: DnsWait,
 
     /// Browsing context running for this tab
@@ -500,14 +501,14 @@ enum PendingScroll {
 
 impl<C: RenderConfiguration> TabWorker<C> {
     /// Creates a new tab. Does NOT spawn the tab worker
-    pub fn new(
+    pub(crate) fn new(
         tab_id: TabId,
         zone_id: ZoneId,
         services: EffectiveTabServices,
         zone_context: Arc<ZoneContext<C>>,
         sink: Arc<TabSink>,
-        cmd_rx: mpsc::Receiver<TabCommand>,
-        self_tx: mpsc::WeakSender<TabCommand>,
+        cmd_rx: mpsc::Receiver<TabMessage>,
+        self_tx: mpsc::WeakSender<TabMessage>,
     ) -> Self {
         let config_store = zone_context.config_store.clone();
         #[allow(unused_mut)] // mut only used on the isolation-capable platform below
@@ -800,11 +801,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     self.send_event(event);
                 }
 
-                // Handle incoming tab commands from the UA
+                // Handle incoming tab commands from the UA, and the engine's retries
                 msg = self.cmd_rx.recv() => {
-                    let Some(cmd) = msg else { break; };
-                    if self.handle_tab_command(cmd).is_break() {
-                        break;
+                    match msg {
+                        Some(TabMessage::Command(cmd)) => {
+                            if self.handle_tab_command(cmd).is_break() {
+                                break;
+                            }
+                        }
+                        Some(TabMessage::RetryAfterDnsFallback(nav_id)) => self.retry_after_dns_fallback(nav_id),
+                        None => break,
                     }
                     // If the command (e.g. hover change) requested an immediate render,
                     // call tick_draw now instead of waiting up to 1/fps seconds for the tick.
@@ -1241,11 +1247,15 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     let waits = self.zone_context.engine_context.dns_fallback.note_failed(
                         self.tab_id,
                         &error.to_string(),
-                        self.dns_wait.self_tx.clone(),
+                        crate::net::dns_fallback::FailedTab {
+                            nav_id,
+                            tx: self.dns_wait.self_tx.clone(),
+                        },
                     );
                     if waits {
                         self.dns_wait.page_due = Some(url.clone());
                         self.dns_wait.retry = Some(DnsRetry {
+                            nav_id,
                             url: nav.url.clone(),
                             history: nav.history,
                             start: nav.start.clone(),
@@ -1909,35 +1919,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     CacheMode::NoCache
                 };
                 self.navigate_to(url.as_str(), cache_mode, HistoryIntent::Reload);
-                ControlFlow::Continue
-            }
-            TabCommand::RetryAfterDnsFallback => {
-                if let Some(retry) = self.dns_wait.retry.take() {
-                    // The shell's page for the failure took an entry of its own at the address:
-                    // the navigation takes its place rather than adding another.
-                    let shown_at = |url: &Url| {
-                        self.current_url.as_ref() == Some(url)
-                            && self.history.current_entry().is_some_and(|e| e.url == *url)
-                    };
-                    let history = match retry.history {
-                        HistoryIntent::Push if shown_at(&retry.url) => HistoryIntent::Replace,
-                        history => history,
-                    };
-                    let page_due = self.dns_wait.page_due.take();
-                    // Fetched again whatever its fragment: the document shown is not the one it
-                    // asked for.
-                    self.navigate_request_with(
-                        retry.url,
-                        Method::GET,
-                        None,
-                        history,
-                        retry.start.initiator.as_ref(),
-                        retry.start.referrer_policy,
-                        retry.start.cache_mode,
-                        Some(retry.reach),
-                    );
-                    self.dns_wait.page_late = page_due;
-                }
                 ControlFlow::Continue
             }
             TabCommand::SetCacheDisabled { disabled } => {
@@ -3409,6 +3390,36 @@ impl<C: RenderConfiguration> TabWorker<C> {
         if let Some(active) = self.active_nav.as_mut() {
             active.error_page = error_page;
         }
+    }
+
+    /// Starts `nav_id`, which failed waiting for the DNS fallback answer, again now that the user
+    /// allowed it. A newer navigation that failed since is left alone: it waits for its own answer.
+    fn retry_after_dns_fallback(&mut self, nav_id: NavigationId) {
+        let Some(retry) = self.dns_wait.retry.take_if(|retry| retry.nav_id == nav_id) else {
+            return;
+        };
+        // The shell's page for the failure took an entry of its own at the address: the
+        // navigation takes its place rather than adding another.
+        let shown_at = |url: &Url| {
+            self.current_url.as_ref() == Some(url) && self.history.current_entry().is_some_and(|e| e.url == *url)
+        };
+        let history = match retry.history {
+            HistoryIntent::Push if shown_at(&retry.url) => HistoryIntent::Replace,
+            history => history,
+        };
+        let page_due = self.dns_wait.page_due.take();
+        // Fetched again whatever its fragment: the document shown is not the one it asked for.
+        self.navigate_request_with(
+            retry.url,
+            Method::GET,
+            None,
+            history,
+            retry.start.initiator.as_ref(),
+            retry.start.referrer_policy,
+            retry.start.cache_mode,
+            Some(retry.reach),
+        );
+        self.dns_wait.page_late = page_due;
     }
 
     /// A navigation starts: one that failed waiting for the DNS fallback answer is not started

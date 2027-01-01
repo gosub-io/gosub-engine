@@ -2159,7 +2159,8 @@ mod tests {
     /// question is taken back is not started again.
     #[test]
     fn a_navigation_follows_its_own_question_over_the_link() {
-        use crate::engine::events::TabCommand;
+        use crate::engine::types::{NavigationId, TabMessage};
+        use crate::net::dns_fallback::FailedTab;
         use crate::tab::TabId;
         use DnsFallbackAnswer::{Deny, UntilRecovered};
 
@@ -2212,9 +2213,13 @@ mod tests {
                     .unwrap();
                 let (tab, mut commands) = tokio::sync::mpsc::channel(4);
                 let error = format!("host a.test did not resolve: {}", gosub_dns::FALLBACK_PENDING);
-                let tab_id = TabId::new();
+                let (tab_id, nav_id) = (TabId::new(), NavigationId::new());
                 until(&what, || {
-                    prompt.note_failed(tab_id, &error, tab.downgrade()).then_some(())
+                    let failed = FailedTab {
+                        nav_id,
+                        tx: tab.downgrade(),
+                    };
+                    prompt.note_failed(tab_id, &error, failed).then_some(())
                 });
                 if own.is_none() {
                     child_tx.send(&FromNet::DnsFallbackWithdrawn { id: 0 }).unwrap();
@@ -2227,7 +2232,8 @@ mod tests {
                     let answer = if told.server == servers[0] { own.unwrap() } else { other };
                     prompt.answer(told.token, answer, &events);
                     // No runtime here, so the tab is told before `answer` returns.
-                    let retried = matches!(commands.try_recv(), Ok(TabCommand::RetryAfterDnsFallback));
+                    let retried =
+                        matches!(commands.try_recv(), Ok(TabMessage::RetryAfterDnsFallback(id)) if id == nav_id);
                     assert_eq!(retried, started && told.server == servers[0], "{what}: {}", told.server);
                 }
                 assert_eq!(prompt.waiting_tabs(), 0, "{what}");
