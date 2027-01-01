@@ -2200,6 +2200,29 @@ mod tests {
         io.shutdown().await;
     }
 
+    /// Storage attached while the engine runs brings another `dns.local.table`: the next request
+    /// resolves by it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_settings_from_storage_attached_later_are_followed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        keep_alive_server(listener, "stored");
+        let ctx = test_engine_ctx();
+        ctx.config_store
+            .set_transient("dns.local.table", table("a.test="))
+            .unwrap();
+        let io = spawn_io_thread(ctx.clone());
+        let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
+        let got = get(&io, zone, &url).await;
+        assert!(got.is_err(), "a blocked name loaded: {got:?}");
+
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        gosub_config::StorageAdapter::set(&storage, "dns.local.table", table("a.test=127.0.0.1")).unwrap();
+        ctx.config_store.set_storage(Box::new(storage));
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("stored"));
+        io.shutdown().await;
+    }
+
     /// The hosts file is edited while the engine runs: the next request resolves by what it
     /// says now.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
