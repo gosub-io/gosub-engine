@@ -103,8 +103,8 @@ ones worth reading first.
 
 **Architecture**
 
-- [The two worlds](docs/two-worlds.md) - the two parallel document/style models and the seam
-  that joins them. Read this before diving into either.
+- [The two worlds](docs/two-worlds.md) - the DOM, the render pipeline's own types, and the
+  adapter that joins them. Read this before diving into either.
 - [Interface trait families](docs/interface.md) - `ModuleConfiguration` and the `Has*` traits
   that wire the workspace together
 - [Module configuration](docs/moduleconfig.md) - the same picture from an embedder's side:
