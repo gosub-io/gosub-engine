@@ -6,7 +6,6 @@ use crate::tokenizer::state::State;
 use crate::tokenizer::token::Token;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
-use gosub_interface::node::NodeType;
 use gosub_shared::attributes::Attributes;
 use gosub_shared::node::NodeId;
 
@@ -146,14 +145,8 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                     self.open_elements.push(node_id);
                     self.document.set_template_contents(node_id, shadow_root_id);
                 } else {
-                    let node_id = self.insert_html_element(token);
-
-                    // An ordinary template holds its own contents: the redirection above then
-                    // lands back on the template element itself.
-                    let cn_id = current_node_id!(self);
-                    if self.document.node_type(node_id) == NodeType::ElementNode {
-                        self.document.set_template_contents(node_id, cn_id);
-                    }
+                    // The document gives the template its contents when it makes it.
+                    self.insert_html_element(token);
                 }
             }
             Token::EndTag { name, .. } if name == "template" => {

@@ -123,7 +123,8 @@ pub enum LoadError {
         kind: TlsFailureKind,
         /// The host the handshake was with.
         host: String,
-        /// The SHA-256 of the certificate the server presented, when it presented one.
+        /// The SHA-256 of the new certificate, when a `gemini://` server showed another one than
+        /// the pinned one. `None` for any other failure.
         fingerprint: Option<[u8; 32]>,
         /// The underlying failure, as reported.
         message: String,
@@ -263,13 +264,15 @@ impl LoadError {
 }
 
 impl LoadError {
-    /// A failed TLS handshake, kept typed: the kind, the host and the certificate's
+    /// A failed TLS handshake, kept typed: the kind, the host and a changed certificate's
     /// fingerprint, not one sentence made of them.
     pub fn from_tls(tls: &gosub_sonar::net::tls::TlsError) -> Self {
         LoadError::Tls {
             kind: TlsFailureKind::from_net(tls.kind),
             host: tls.host.clone(),
-            fingerprint: tls.fingerprint,
+            // Only for a certificate to pin in place of the old one. Sonar gives the fingerprint
+            // for any certificate that failed over https, and always with the handshake's record.
+            fingerprint: tls.fingerprint.filter(|_| tls.record.is_none()),
             message: tls.message.clone(),
         }
     }
@@ -529,16 +532,13 @@ mod tests {
     /// against a real socket; this checks the engine keeps it.
     #[test]
     fn a_host_that_never_connects_is_not_a_broken_transfer() {
-        let connect = NetError::Transport(TransportError {
-            kind: TransportErrorKind::Connect,
-            message: "connection refused".into(),
-        });
+        let connect = NetError::Transport(TransportError::new(TransportErrorKind::Connect, "connection refused"));
         assert!(matches!(LoadError::from(&connect), LoadError::Connect { .. }));
 
-        let mid_body = NetError::Transport(TransportError {
-            kind: TransportErrorKind::Body,
-            message: "error reading a body from connection".into(),
-        });
+        let mid_body = NetError::Transport(TransportError::new(
+            TransportErrorKind::Body,
+            "error reading a body from connection",
+        ));
         assert!(matches!(LoadError::from(&mid_body), LoadError::Transfer { .. }));
     }
 
@@ -546,10 +546,7 @@ mod tests {
     /// learns to tell apart next. It must not be reported as a kind the engine does know.
     #[test]
     fn an_unmapped_transport_kind_claims_nothing() {
-        let err = NetError::Transport(TransportError {
-            kind: TransportErrorKind::Builder,
-            message: "invalid header value".into(),
-        });
+        let err = NetError::Transport(TransportError::new(TransportErrorKind::Builder, "invalid header value"));
         assert!(matches!(LoadError::from(&err), LoadError::Other { .. }));
     }
 
@@ -604,13 +601,20 @@ mod tests {
     #[test]
     fn every_net_block_reason_maps_to_a_distinct_reason() {
         use gosub_sonar::net::types::BlockReason as Net;
-        let mapped = [Net::MixedContent, Net::UrlPolicy, Net::UnsupportedScheme].map(BlockReason::from_net);
+        let mapped = [
+            Net::MixedContent,
+            Net::UrlPolicy,
+            Net::UnsupportedScheme,
+            Net::DnsPolicy,
+        ]
+        .map(BlockReason::from_net);
         assert_eq!(
             mapped,
             [
                 BlockReason::MixedContent,
                 BlockReason::UrlPolicy,
-                BlockReason::UnsupportedScheme
+                BlockReason::UnsupportedScheme,
+                BlockReason::DnsPolicy
             ]
         );
     }

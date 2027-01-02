@@ -23,7 +23,7 @@ git -C wpt sparse-checkout set \
 git -C wpt checkout "$(cat tests/wpt/wpt-commit.txt)"
 export WPT_ROOT="$PWD/wpt"
 
-# 3. Run a component. First build takes about a minute; the run takes about 30 seconds.
+# 3. Run a component. First build takes about a minute; the run takes a few seconds.
 cargo run --release -p gosub-wpt -- "$WPT_ROOT" css/css-values
 ```
 
@@ -32,19 +32,20 @@ them, you are ready to fix something.
 
 ## What you just ran
 
-`gosub-wpt` parses each test with the real `gosub_html5`, runs its scripts against the real
-`gosub_css3` through a small JavaScript engine, and reports what the test's own assertions say.
+`gosub-wpt` parses each test with the real `gosub_html5`, runs its scripts in V8 against the
+engine's own DOM bindings, and reports what the test's own assertions say. A value a script sets
+on `element.style`, or asks `CSS.supports()` about, goes to the real `gosub_css3`.
 It is not a browser: there is no navigation, no network, and no window.
 
 The run ends like this:
 
 ```
-  css/css-values                 █░░░░░░░░░  192/4516    4.3%
-  css/css-values/calc-size       ███░░░░░░░    38/120   31.7%
+  css/css-values                 ███░░░░░░░  1846/5125   36.0%
+  css/css-values/calc-size       ██░░░░░░░░    40/187   21.4%
   css/css-values/urls            ███░░░░░░░    39/126   31.0%
 
-  270 files: 15 fully passing, 250 with failures, 5 could not run
-  5030 subtests: 328 passed, 4702 failed
+  270 files: 58 fully passing, 209 with failures, 3 could not run
+  9941 subtests: 4961 passed, 4980 failed
 ```
 
 Low numbers are expected and are not the interesting part. What matters is which suites are
@@ -64,9 +65,9 @@ cargo run --release -p gosub-wpt -- "$WPT_ROOT" css/css-values --shortlist
 
 ```
   Partly passing, nearest to working first:
-     94.3%  css/css-values/progress-invalid.html            33/35, 2 left
-     71.4%  css/css-values/random-item-invalid.html         10/14, 4 left
-     53.2%  css/css-values/tree-counting/calc-sibling...    25/47, 22 left
+     95.8%  css/css-values/calc-serialization-002.html            23/24, 1 left
+     95.1%  css/css-values/calc-infinity-nan-serialize-length...  39/41, 2 left
+     92.0%  css/css-values/clamp-length-serialize.html            46/50, 4 left
 ```
 
 Take one off the top. A partly-passing suite means the engine already understands the shape of
@@ -78,12 +79,10 @@ If the listing opens with a **Crashes** section, start there instead: those are 
 panicked the engine, which is a bug a real page could reach rather than a feature it lacks.
 There are none at the time of writing, but they come back.
 
-If nothing there appeals, the big structural gap is **over-acceptance**: the matcher checks a
-function's *name* against the property grammar but never its arguments, so the engine says yes
-to values it cannot do anything with. `min(red, 50px)` is accepted; so is `random-item(...)`,
-which nothing implements. That costs twice — a page gets no fallback it would otherwise have
-had, and every wpt suite that asserts a value is *rejected* fails. `css/css-values` is full of
-`-invalid.html` suites that measure exactly this.
+Leave the `-computed.html` suites out for now. They read values back through
+`getComputedStyle`, which needs a layout, and the runner lends none, so they get `""` whatever
+the parser does (see [What is not there](wpt.md#what-is-not-there)). The `-valid` and
+`-invalid` suites are the ones that measure the parser.
 
 Run your pick on its own. Every failing line carries the assertion and what the engine gave
 instead:
@@ -123,9 +122,16 @@ them — while `stylesheet.rs` already knew how to resolve them. The validator a
 disagreed, and the validator was the one that was wrong. The fix was the missing spellings, and
 it took the file to 24/24.
 
-**Fix it in engine code, never in the test bindings.** `crates/gosub_domjs` exists only to let
-these tests reach the engine; a shim there that makes a test go green tells us nothing. See
-[The one rule](wpt.md#the-one-rule).
+`LENGTH_UNITS` has gone since: the matcher now asks `unit_datatype` in
+`crates/gosub_css3/src/functions/calc.rs`, the one table of units, and the same grep lands
+there. To walk the loop on a bug you know the answer to, take the `"svh" | "svi" | ...` spellings
+out of its `sv*` row: the file drops to 19/24, failing `1svh` the way it did above, and putting
+them back takes it to 24/24 again. That replay ends where it started, so the baseline already
+holds those passes and the next section has nothing to show for it; that part needs a fix of
+your own.
+
+**Fix it in engine code, never in the bindings.** `crates/gosub_js_dom` lets these tests
+reach the engine; a shim there that makes a test go green tells us nothing. See [The one rule](wpt.md#the-one-rule).
 
 ## Prove it
 

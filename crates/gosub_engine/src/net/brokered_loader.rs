@@ -287,6 +287,7 @@ pub(crate) fn into_loaded(result: FetchResult, requested: &Url) -> Result<Loaded
             // Only a redirect names one: a `data:` URL is as large as its body, and would go
             // to the renderer twice.
             final_url: (meta.final_url != *requested).then_some(meta.final_url),
+            opaque: meta.tainting == gosub_sonar::ResponseTainting::Opaque,
         }),
         // Brokered loads are submitted buffered, so a stream here means the
         // request was rewritten somewhere in between.
@@ -345,6 +346,78 @@ mod tests {
         );
         assert_eq!(load("https://site.test/a.css", "https://site.test/a.css"), None);
         assert_eq!(load("data:text/css,p%7B%7D", "data:text/css,p%7B%7D"), None);
+    }
+
+    /// A script is opaque once its request left the document's origin, also when a redirect
+    /// brought it back; one that is not has errors the page may read.
+    #[test]
+    fn a_script_that_left_the_origin_is_opaque() {
+        use std::io::{Read, Write};
+
+        /// Answers `/to/<url>` with a redirect there, and anything else with a script.
+        fn serve() -> u16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut head = [0u8; 4096];
+                    let n = stream.read(&mut head).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&head[..n]).into_owned();
+                    let path = head.split(' ').nth(1).unwrap_or("/");
+                    let reply = match path.strip_prefix("/to/") {
+                        Some(to) => format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n"),
+                        None => "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 1\r\n".to_owned(),
+                    };
+                    let body = if reply.contains("200 OK") { ";" } else { "" };
+                    let _ = stream.write_all(format!("{reply}Connection: close\r\n\r\n{body}").as_bytes());
+                }
+            });
+            port
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in_rt = rt.enter();
+        let (event_tx, _events) = tokio::sync::broadcast::channel(16);
+        let ctx = Arc::new(crate::engine::EngineContext {
+            event_tx,
+            ..Default::default()
+        });
+        // a page of this machine, which may reach the servers below
+        let (tab, navigation) = (TabId::new(), NavigationId::new());
+        let jar: crate::engine::cookies::CookieJarHandle = crate::engine::cookies::DefaultCookieJar::new().into();
+        ctx.tab_identities.register(tab, jar, Default::default());
+        ctx.tab_identities
+            .record_navigation(tab, navigation, crate::net::ssrf::AddressSpace::Loopback);
+        ctx.tab_identities.commit_navigation(tab, navigation);
+        let io = crate::net::io_runtime::spawn_io_thread(ctx);
+        let (own, other) = (serve(), serve());
+        let (own, other) = (format!("http://127.0.0.1:{own}"), format!("http://127.0.0.1:{other}"));
+        let loader = BrokeredLoader::new(ZoneId::new(), Some(tab), io.subscribe())
+            .for_document(
+                Some(&Url::parse(&format!("{own}/page")).unwrap()),
+                ReferrerPolicy::default(),
+                None,
+            )
+            .expect("a brokered loader binds to a document");
+
+        for (url, opaque) in [
+            (format!("{own}/a.js"), false),
+            (format!("{own}/to/{own}/a.js"), false),
+            ("data:text/javascript,;".to_owned(), false),
+            (format!("{other}/a.js"), true),
+            (format!("{own}/to/{other}/a.js"), true),
+            (format!("{own}/to/{other}/to/{own}/a.js"), true),
+        ] {
+            let loaded = loader
+                .load(&Url::parse(&url).unwrap(), ResourceKind::Script { blocking: true })
+                .unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(loaded.opaque, opaque, "{url}");
+        }
     }
 
     /// A renderer's stylesheet or web font can be a `data:` URL; the loader

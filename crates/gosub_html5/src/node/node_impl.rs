@@ -7,6 +7,7 @@ use crate::node::data::text::TextData;
 use gosub_interface::node::{NodeType, ShadowRootInit};
 use gosub_shared::attributes::Attributes;
 use gosub_shared::byte_stream::Location;
+use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
 
 /// Node data variants
@@ -21,6 +22,11 @@ pub enum NodeDataTypeInternal {
     Comment(CommentData),
     Element(Box<ElementData>),
     ShadowRoot(ShadowRootData),
+    /// `host` is the template whose contents the fragment is (HTML 4.12.3), for the
+    /// host-including ancestor walk; `None` for any other fragment.
+    DocumentFragment {
+        host: Option<NodeId>,
+    },
 }
 
 /// A DOM node stored in the arena
@@ -28,6 +34,13 @@ pub struct NodeImpl {
     pub id: NodeId,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    /// The child before this one in its parent's `children`. See `next_sibling`.
+    pub(crate) previous_sibling: Option<NodeId>,
+    /// The child after this one in its parent's `children`, so a sibling walk does not search
+    /// the list. Both links are set by `DocumentImpl` where it changes a child list; a
+    /// `children` change made another way (`push`, `insert`, `remove` through `node_by_id_mut`)
+    /// leaves them stale, and `get_next_sibling` and `get_previous_sibling` answer from them.
+    pub(crate) next_sibling: Option<NodeId>,
     pub data: NodeDataTypeInternal,
     pub registered: bool,
     pub location: Location,
@@ -55,6 +68,8 @@ impl Clone for NodeImpl {
             id: self.id,
             parent: self.parent,
             children: self.children.clone(),
+            previous_sibling: self.previous_sibling,
+            next_sibling: self.next_sibling,
             data: self.data.clone(),
             registered: self.registered,
             location: self.location,
@@ -69,6 +84,8 @@ impl NodeImpl {
             id: NodeId::default(),
             parent: None,
             children: Vec::new(),
+            previous_sibling: None,
+            next_sibling: None,
             data,
             registered: false,
             location,
@@ -105,12 +122,17 @@ impl NodeImpl {
     }
 
     #[must_use]
-    pub fn new_comment(location: Location, value: &str) -> Self {
+    pub fn new_document_fragment(location: Location) -> Self {
+        Self::new(location, NodeDataTypeInternal::DocumentFragment { host: None })
+    }
+
+    #[must_use]
+    pub fn new_comment(location: Location, value: impl Into<DomString>) -> Self {
         Self::new(location, NodeDataTypeInternal::Comment(CommentData::with_value(value)))
     }
 
     #[must_use]
-    pub fn new_text(location: Location, value: impl Into<String>) -> Self {
+    pub fn new_text(location: Location, value: impl Into<DomString>) -> Self {
         Self::new(location, NodeDataTypeInternal::Text(TextData::with_value(value)))
     }
 
@@ -127,6 +149,8 @@ impl NodeImpl {
             id: NodeId::default(),
             parent: None,
             children: Vec::new(),
+            previous_sibling: None,
+            next_sibling: None,
             data,
             registered: false,
             location: org_node.location,
@@ -177,11 +201,19 @@ impl NodeImpl {
             NodeDataTypeInternal::Comment(_) => NodeType::CommentNode,
             NodeDataTypeInternal::Element(_) => NodeType::ElementNode,
             NodeDataTypeInternal::ShadowRoot(_) => NodeType::ShadowRootNode,
+            NodeDataTypeInternal::DocumentFragment { .. } => NodeType::DocumentFragmentNode,
         }
     }
 
     pub fn get_shadow_root_data(&self) -> Option<&ShadowRootData> {
         if let NodeDataTypeInternal::ShadowRoot(data) = &self.data {
+            return Some(data);
+        }
+        None
+    }
+
+    pub fn get_shadow_root_data_mut(&mut self) -> Option<&mut ShadowRootData> {
+        if let NodeDataTypeInternal::ShadowRoot(data) = &mut self.data {
             return Some(data);
         }
         None
@@ -237,12 +269,13 @@ impl NodeImpl {
         None
     }
 
-    pub fn remove(&mut self, node_id: NodeId) {
+    /// Remove `node_id` from the children and return the position it had.
+    pub fn remove(&mut self, node_id: NodeId) -> Option<usize> {
         // A node is in a child list at most once: `attach_node` detaches before it inserts.
         // Searched from the end, where the parser takes nodes from.
-        if let Some(idx) = self.children.iter().rposition(|&x| x == node_id) {
-            self.children.remove(idx);
-        }
+        let idx = self.children.iter().rposition(|&x| x == node_id)?;
+        self.children.remove(idx);
+        Some(idx)
     }
 
     pub fn insert(&mut self, node_id: NodeId, idx: usize) {

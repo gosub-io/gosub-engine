@@ -110,6 +110,11 @@ impl ScrollState {
         self.pos
     }
 
+    /// The offset a scroll in flight ends at; the current one when none is.
+    pub(crate) fn target(&self) -> (f64, f64) {
+        self.target
+    }
+
     /// True while a smooth scroll is in flight (the render loop must keep ticking).
     pub(crate) fn animating(&self) -> bool {
         self.anim.is_some()

@@ -1,6 +1,7 @@
 //! The class list is derived from the `class` attribute, so the two never disagree (GOS-411).
 
 use gosub_shared::attributes::Attributes;
+use gosub_shared::dom_string::DomString;
 
 use gosub_css3::system::Css3System;
 use gosub_html5::document::builder::DocumentBuilderImpl;
@@ -25,7 +26,7 @@ fn element(class: Option<&str>) -> (DocumentImpl<Config>, NodeId) {
     let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
     let mut attributes = Attributes::new();
     if let Some(class) = class {
-        attributes.insert("class".into(), class.into());
+        attributes.insert("class", class);
     }
     let id = doc.create_element("p", Some(HTML_NAMESPACE), attributes, Location::default());
     assert_eq!(doc.attach(id, doc.root(), None), Ok(()));
@@ -90,4 +91,23 @@ fn a_parsed_class_splits_on_ascii_whitespace_only() {
     assert!(doc.has_class(p, "a\u{a0}b"));
     assert!(doc.has_class(p, "c"));
     assert!(!doc.has_class(p, "a"));
+}
+
+/// A class selector is text, and CSS reads a surrogate as U+FFFD, so `.\u{fffd}` must not
+/// match a class a script set to a lone surrogate: classes compare by code units.
+#[test]
+fn a_selector_class_does_not_match_a_lone_surrogate() {
+    let (mut doc, p) = element(None);
+    doc.set_attribute(p, "class", DomString::from_utf16(&[0xD800, 0x20, 0x62]));
+    assert!(!doc.has_class(p, "\u{fffd}"));
+    assert!(doc.has_class(p, "b"));
+
+    doc.add_class(p, "c");
+    assert_eq!(
+        doc.attributes(p)
+            .and_then(|a| a.get_dom("class"))
+            .map(DomString::to_utf16),
+        Some(vec![0xD800, 0x20, 0x62, 0x20, 0x63])
+    );
+    assert!(!doc.has_class(p, "\u{fffd}"));
 }

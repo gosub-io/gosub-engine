@@ -46,7 +46,7 @@ pub type ImportFetcher<'a> = dyn FnMut(&str, &str) -> Option<(String, String)> +
 /// The `CssSystem` trait is a trait that defines all things CSS3 that are used by other non-css3 crates. This is the main trait that
 /// is used to parse CSS3 files. It contains sub elements like the Stylesheet trait that is used in for instance the Document trait.
 pub trait CssSystem: Clone + Debug + 'static {
-    type Stylesheet: CssStylesheet + WasmNotSendSync;
+    type Stylesheet: CssStylesheet + Clone + WasmNotSendSync;
 
     type PropertyMap: CssPropertyMap<Self> + WasmNotSendSync;
 
@@ -69,6 +69,20 @@ pub trait CssSystem: Clone + Debug + 'static {
         sheets: &[Self::Stylesheet],
         parent: Option<&Self::PropertyMap>,
     ) -> Option<Self::PropertyMap>;
+
+    /// The computed value of property `name` for `map`, a map [`Self::properties_from_node`]
+    /// gave with each value computed, as `getComputedStyle` reports it; `""` for a property it
+    /// does not know. With `own` false, `map` is the parent's, for an element the cascade has
+    /// nothing for (`<script>`, `<head>`): it takes only inherited values from it, and does not
+    /// display.
+    fn computed_value_text(_map: Option<&Self::PropertyMap>, _name: &str, _own: bool) -> String {
+        String::new()
+    }
+
+    /// The properties a computed style lists, in order.
+    fn computed_property_names() -> Vec<String> {
+        Vec::new()
+    }
 
     /// Returns the properties that apply to the `::before` / `::after` / `::marker`
     /// pseudo-element of `id`. `pseudo` is the pseudo-element name without colons (`"before"`,
@@ -264,7 +278,10 @@ pub trait CssProperty<S: CssSystem>: Debug + Display + Sized + From<S::Value> {
 
     fn unit_to_px(&self) -> f32;
 
+    /// The identifier the value is: a keyword or a name. `None` for a quoted string.
     fn as_string(&self) -> Option<&str>;
+    /// The text of a quoted string (`<string>`). `None` for an identifier.
+    fn as_quoted_string(&self) -> Option<&str>;
     fn as_percentage(&self) -> Option<f32>;
     fn as_unit(&self) -> Option<(f32, &str)>;
     fn as_color(&self) -> Option<(f32, f32, f32, f32)>;
@@ -291,7 +308,10 @@ pub trait CssValue: Sized {
 
     fn unit_to_px(&self) -> f32;
 
+    /// The identifier the value is: a keyword or a name. `None` for a quoted string.
     fn as_string(&self) -> Option<&str>;
+    /// The text of a quoted string (`<string>`). `None` for an identifier.
+    fn as_quoted_string(&self) -> Option<&str>;
     fn as_percentage(&self) -> Option<f32>;
     fn as_unit(&self) -> Option<(f32, &str)>;
     fn as_color(&self) -> Option<(f32, f32, f32, f32)>;

@@ -3,6 +3,8 @@
 //! Most users should start with [`GosubEngine`].
 
 mod context;
+pub(crate) use context::page_lender;
+pub(crate) use context::script_layout::ScriptLayout;
 pub mod damage;
 pub mod diagnostics;
 pub(crate) mod edit;
@@ -31,6 +33,9 @@ pub mod settings_store;
 pub mod types;
 pub mod viewport_meta;
 pub mod visual_viewport;
+
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub use context::BrowsingContext;
 pub use damage::{Damage, DamageLevel};

@@ -76,6 +76,37 @@ fn marker(a: &GosubDocumentAdapter<Config>, id: &str) -> Option<String> {
     Some(out)
 }
 
+/// A string in `content` is its text, quotes and keyword spellings included; a keyword is
+/// what it names.
+#[test]
+fn before_and_after_read_a_string_as_text() {
+    let a = adapter(
+        r#"<style>
+            #none::before { content: "none" }
+            #normal::after { content: "normal" }
+            #quoted::before { content: "'a'" }
+            #keyword::before { content: none }
+            #quote::before { content: open-quote "open-quote" }
+            #attr::before { content: attr(title) "|" }
+            #attr-none::before { content: attr(title) }
+            #var { --x: "none" }
+            #var::before { content: var(--x) }
+        </style>
+        <p id="none">x</p><p id="normal">x</p><p id="quoted">x</p><p id="keyword">x</p>
+        <p id="quote">x</p><p id="attr" title="t">x</p><p id="attr-none" title="none">x</p>
+        <p id="var">x</p>"#,
+    );
+    assert_eq!(text(&a, "none"), "nonex");
+    assert_eq!(text(&a, "normal"), "xnormal");
+    assert_eq!(text(&a, "quoted"), "'a'x");
+    assert_eq!(text(&a, "keyword"), "x");
+    assert_eq!(text(&a, "quote"), "\u{201C}open-quotex");
+    assert_eq!(text(&a, "attr"), "t|x");
+    // An attribute's value is a string, and so is a custom property's, whatever they spell.
+    assert_eq!(text(&a, "attr-none"), "nonex");
+    assert_eq!(text(&a, "var"), "nonex");
+}
+
 #[test]
 fn list_items_count_through_the_elements_around_them() {
     let a = adapter(

@@ -822,4 +822,21 @@ mod tests {
             Some(mv(Motion::Start, false))
         );
     }
+
+    /// A radio in template contents is in a group of its own tree, the contents.
+    #[test]
+    fn a_radio_in_template_contents_leaves_the_documents_group_alone() {
+        let doc = gosub_html5::html_compile::<crate::html::DefaultRenderConfig>(
+            r#"<input type="radio" name="r" id="doc" checked><template><input type="radio" name="r" id="in"><input type="radio" name="r" id="peer" checked></template>"#,
+        );
+        let changes: Vec<(String, bool)> = toggle(
+            &doc,
+            &InteractionSnapshot::default(),
+            crate::engine::test_support::anywhere(&doc, "in"),
+        )
+        .into_iter()
+        .map(|(n, c)| (doc.attribute(n, "id").unwrap_or_default().to_string(), c))
+        .collect();
+        assert_eq!(changes, [("in".to_string(), true), ("peer".to_string(), false)]);
+    }
 }

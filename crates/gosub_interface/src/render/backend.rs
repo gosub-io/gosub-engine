@@ -333,7 +333,7 @@ pub fn tile_screen_pos(
 /// and the result scaled by `scale`. Unzoomed, the visual viewport is the layout viewport at its
 /// origin and `scale` is the ratio the tiles were rasterized at, which places every tile exactly
 /// where a plain composite would.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CompositeView {
     /// Layout scroll, CSS px.
     pub scroll: (f64, f64),

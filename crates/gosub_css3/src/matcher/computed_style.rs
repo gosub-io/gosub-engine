@@ -89,6 +89,13 @@ fn as_string(value: &CssValue) -> Option<&str> {
     }
 }
 
+fn as_quoted_string(value: &CssValue) -> Option<&str> {
+    match value {
+        CssValue::QuotedString(string) => Some(string),
+        _ => None,
+    }
+}
+
 /// The keywords a value is made of: one for a single keyword, each of them for a value of
 /// several (`block flex`, `safe center`), and `None` when any part is not a keyword.
 ///
@@ -1045,10 +1052,9 @@ fn grid_areas(value: &CssValue) -> Option<GridAreas> {
     }
     let rows: Vec<Arc<[Option<Arc<str>>]>> = grid_tokens(value)
         .iter()
-        .filter_map(as_string)
+        .filter_map(as_quoted_string)
         .map(|row| {
-            row.trim_matches(['"', '\''])
-                .split_whitespace()
+            row.split_whitespace()
                 .map(|cell| (!cell.chars().all(|c| c == '.')).then(|| Arc::from(cell)))
                 .collect::<Vec<_>>()
                 .into()
@@ -1132,19 +1138,12 @@ fn names_list_item(value: &CssValue) -> bool {
 }
 
 /// A `list-style-type`: a name picks a counter style, a `<string>` is the marker text itself.
-///
-/// The parsed value no longer says which of the two was written (see [`CssValue::String`]), so
-/// the text's shape decides: what could not be an identifier - `"-> "`, `"★"` - was a string.
-fn list_style_type(text: &str) -> ListStyleType {
-    let mut chars = text.chars();
-    let ident_like = chars
-        .next()
-        .is_some_and(|first| first == '-' || first == '_' || first.is_alphabetic())
-        && chars.all(|c| c == '-' || c == '_' || c.is_alphanumeric());
-    if !ident_like {
-        return ListStyleType::String(Arc::from(text));
+fn list_style_type(value: &CssValue) -> Option<ListStyleType> {
+    match value {
+        CssValue::QuotedString(text) => Some(ListStyleType::String(Arc::from(text.as_str()))),
+        CssValue::String(name) => Some(ListStyleType::from_name(name)),
+        _ => None,
     }
-    ListStyleType::from_name(text)
 }
 
 /// A `<line-style>`. The four `border-*-style` longhands share that grammar, so the top side's
@@ -1604,11 +1603,13 @@ fn resolve_font(map: &CssProperties, style: &mut ComputedStyle, parent: Option<&
     };
 }
 
-/// The family list as written, so the font system can walk it. A list arrives flat - `DejaVu
+/// The family names in order, so the font system can walk them. A list arrives flat - `DejaVu
 /// Sans` is two identifier tokens - so adjacent tokens are rejoined with a space and only a
-/// comma separates one family from the next.
+/// comma separates one family from the next. A quoted name is given without its quotes, the
+/// same as an unquoted one: the font system does not tell them apart.
 fn font_family(value: &CssValue) -> Option<Arc<str>> {
-    if let Some(single) = as_string(value) {
+    let family = |value| as_string(value).or_else(|| as_quoted_string(value));
+    if let Some(single) = family(value) {
         return Some(Arc::from(single));
     }
     let list = as_list(value)?;
@@ -1620,7 +1621,7 @@ fn font_family(value: &CssValue) -> Option<Arc<str>> {
             need_space = false;
             continue;
         }
-        let Some(name) = as_string(item) else { continue };
+        let Some(name) = family(item) else { continue };
         if need_space {
             names.push(' ');
         }
@@ -1806,7 +1807,7 @@ fn resolve_inherited(map: &CssProperties, style: &mut ComputedStyle, font_size: 
     }));
 
     read!(map, style, ListStyleType, inherited_mut, list_style_type, |value| {
-        as_string(value).map(list_style_type)
+        list_style_type(value)
     });
 
     read!(
@@ -2868,6 +2869,59 @@ mod tests {
         let child = computed_style(&map_of("color: red"), Some(&parent));
         assert_eq!(child.inherited.list_style_type, ListStyleType::LowerAlpha);
         assert_eq!(child.inherited.list_style_position, ListStylePosition::Inside);
+    }
+
+    /// A quoted string is the marker text whatever it spells, and a name is a counter style.
+    #[test]
+    fn a_list_style_string_is_text_even_when_it_spells_a_name() {
+        let of = |css| style_of(css).inherited.list_style_type.clone();
+        assert_eq!(
+            of("list-style-type: \"disc\""),
+            ListStyleType::String(Arc::from("disc"))
+        );
+        assert_eq!(of("list-style: \"none\""), ListStyleType::String(Arc::from("none")));
+        assert_eq!(of("list-style-type: disc"), ListStyleType::Disc);
+        assert_eq!(of("list-style-type: \"\""), ListStyleType::String(Arc::from("")));
+    }
+
+    /// The rows of `grid-template-areas` come from the strings, through the longhand and through
+    /// both shorthands. A quote inside a row is no cell (css-grid-2 §7.3), so it is not
+    /// stripped and read as the name it encloses: the declaration is invalid.
+    #[test]
+    fn grid_areas_are_read_from_the_strings() {
+        let name = |name: &str| Some(Arc::from(name));
+        let areas = |css| style_of(css).grid.template_areas.clone();
+        let longhand = areas("grid-template-areas: \"a a\" '. c'");
+        assert_eq!(&*longhand[0], [name("a"), name("a")]);
+        assert_eq!(&*longhand[1], [None, name("c")]);
+        for css in [
+            "grid-template: \"a a\" 40px '. c' / 1fr 2fr",
+            "grid: \"a a\" 40px '. c' / 1fr 2fr",
+        ] {
+            assert_eq!(areas(css), longhand, "{css}");
+        }
+        assert!(areas("grid-template-areas: \"'a'\"").is_empty());
+    }
+
+    /// A line name before the rows does not make `grid-template` the areas form: there is no
+    /// string in it.
+    #[test]
+    fn grid_template_with_line_names_and_no_strings_is_the_track_form() {
+        let style = style_of("grid-template: [top] 100px / 1fr");
+        assert!(style.grid.template_areas.is_empty());
+        assert_eq!(style.grid.template_rows.len(), 2, "{:?}", style.grid.template_rows);
+        assert_eq!(style.grid.template_columns.len(), 1);
+    }
+
+    /// A quoted family name reaches the font system as the name, without its quotes, the same
+    /// as an unquoted one.
+    #[test]
+    fn a_quoted_family_name_is_the_name() {
+        let family = |css| style_of(css).inherited.font_family.clone();
+        assert_eq!(&*family("font-family: \"Foo Bar\", serif"), "Foo Bar, serif");
+        assert_eq!(&*family("font-family: Foo Bar, serif"), "Foo Bar, serif");
+        assert_eq!(&*family("font-family: 'Foo'"), "Foo");
+        assert_eq!(&*family("font: 12px \"Foo Bar\", serif"), "Foo Bar, serif");
     }
 
     #[test]
@@ -4342,8 +4396,8 @@ mod tests {
     #[test]
     fn grid_areas_keep_their_rows() {
         let rows = CssValue::List(vec![
-            CssValue::String("'a a'".to_string()),
-            CssValue::String("'. c'".to_string()),
+            CssValue::QuotedString("a a".to_string()),
+            CssValue::QuotedString(". c".to_string()),
         ]);
         let style = computed_style(&map(&[("grid-template-areas", rows)]), None);
         let name = |name: &str| Some(Arc::from(name));
