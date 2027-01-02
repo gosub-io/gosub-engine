@@ -3196,6 +3196,55 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// The temp file of a cancelled offer is gone when it ends, not some time after. Seen by
+    /// the disk the spools hold, which is given back after the file goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancelled_offer_has_no_temp_file_left() {
+        use crate::events::{DownloadId, TabCommand};
+
+        let port = held_download_server().await;
+        let mut engine = engine_with_max_zones(1);
+        let spools = engine.context.download_spool.clone();
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..8 {
+            tab.navigate(format!("http://127.0.0.1:{port}/held.bin"))
+                .await
+                .expect("navigate");
+            let (url, offer) = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match events.recv().await {
+                        Ok(EngineEvent::DownloadRequested { url, offer, .. }) => return (url, offer),
+                        Ok(_) => continue,
+                        Err(e) => panic!("event stream closed: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("no offer");
+            tab.send(TabCommand::StartDownload {
+                id: DownloadId(n),
+                url: url.to_string(),
+                target_path: dir.path().join("held.bin"),
+                offer: Some(offer),
+            })
+            .await
+            .expect("start download");
+            assert!(
+                cancel_after_progress(&tab, &mut events, DownloadId(n)).await,
+                "offer {n} was not cancelled"
+            );
+            assert_eq!(spools.used(), 0, "offer {n} still holds its temp file");
+        }
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A save-link download can be cancelled while it arrives: it ends cancelled and the
     /// partly written file is removed.
     #[tokio::test]
@@ -3279,6 +3328,155 @@ mod tests {
                 "download {n} of {file} was not cancelled"
             );
         }
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Saves cancelled as soon as they report progress, many at once and on several threads: the
+    /// cancel can come while the file is being made, or while the body is being read. Each still
+    /// ends cancelled, with no file left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn saves_cancelled_at_any_point_leave_no_file() {
+        use crate::events::{DownloadId, TabCommand};
+
+        const ROUNDS: u64 = 8;
+        const AT_ONCE: u64 = 32;
+
+        let port = held_download_server().await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        // From a page, as the context menu offers it.
+        security_after(&tab, &mut events, format!("http://127.0.0.1:{port}/page")).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut not_cancelled = Vec::new();
+        for round in 0..ROUNDS {
+            let ids = round * AT_ONCE..(round + 1) * AT_ONCE;
+            for n in ids.clone() {
+                let file = if n % 2 == 0 { "held.bin" } else { "flowing.bin" };
+                tab.send(TabCommand::StartDownload {
+                    id: DownloadId(n),
+                    url: format!("http://127.0.0.1:{port}/{file}"),
+                    target_path: dir.path().join(format!("{n}-{file}")),
+                    offer: None,
+                })
+                .await
+                .expect("start download");
+            }
+            let mut running: std::collections::HashSet<u64> = ids.clone().collect();
+            let mut to_cancel = running.clone();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !running.is_empty() {
+                    match events.recv().await {
+                        Ok(EngineEvent::DownloadProgress { id, .. }) => {
+                            if to_cancel.remove(&id.0) {
+                                tab.send(TabCommand::CancelDownload { id }).await.expect("cancel");
+                            }
+                        }
+                        Ok(EngineEvent::DownloadCancelled { id, .. }) => {
+                            running.remove(&id.0);
+                        }
+                        Ok(
+                            event @ (EngineEvent::DownloadFailed { id, .. } | EngineEvent::DownloadFinished { id, .. }),
+                        ) => {
+                            running.remove(&id.0);
+                            not_cancelled.push(event);
+                        }
+                        Ok(_) => continue,
+                        Err(e) => panic!("event stream closed: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("a download did not end after the cancel");
+        }
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            not_cancelled.is_empty() && left.is_empty(),
+            "not cancelled: {not_cancelled:?}, files left: {left:?}"
+        );
+    }
+
+    /// A link on a `file:` page, whose body comes in one piece: it reports progress and is
+    /// saved whole, and a target that cannot be made fails with the reason.
+    #[tokio::test]
+    async fn a_file_link_is_saved_and_a_bad_target_fails() {
+        use crate::events::{DownloadId, TabCommand};
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        let dir = tempfile::tempdir().unwrap();
+        let payload = vec![9u8; 300 * 1024];
+        std::fs::write(dir.path().join("source.bin"), &payload).unwrap();
+        std::fs::write(dir.path().join("page.html"), "<html><body>page</body></html>").unwrap();
+        let file_url = |name: &str| url::Url::from_file_path(dir.path().join(name)).unwrap().to_string();
+        security_after(&tab, &mut events, file_url("page.html")).await;
+
+        let saved = dir.path().join("saved.bin");
+        let bad = dir.path().join("missing").join("saved.bin");
+        for (n, target) in [(1, &saved), (2, &bad)] {
+            tab.send(TabCommand::StartDownload {
+                id: DownloadId(n),
+                url: file_url("source.bin"),
+                target_path: target.clone(),
+                offer: None,
+            })
+            .await
+            .expect("start download");
+        }
+        let (mut progress, mut finished, mut failed) = (None, None, None);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while finished.is_none() || failed.is_none() {
+                match events.recv().await {
+                    Ok(EngineEvent::DownloadProgress {
+                        id: DownloadId(1),
+                        received_bytes,
+                        ..
+                    }) => progress = Some(received_bytes),
+                    Ok(EngineEvent::DownloadFinished {
+                        id: DownloadId(1),
+                        received_bytes,
+                        ..
+                    }) => finished = Some(received_bytes),
+                    Ok(EngineEvent::DownloadFailed {
+                        id: DownloadId(2),
+                        error,
+                        ..
+                    }) => failed = Some(error),
+                    Ok(
+                        event @ (EngineEvent::DownloadFinished { .. }
+                        | EngineEvent::DownloadFailed { .. }
+                        | EngineEvent::DownloadCancelled { .. }),
+                    ) => panic!("unexpected end: {event:?}"),
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the downloads did not end");
+
+        assert_eq!(progress, Some(payload.len() as u64));
+        assert_eq!(finished, Some(payload.len() as u64));
+        assert_eq!(std::fs::read(&saved).unwrap(), payload);
+        let reason = std::fs::File::create(&bad).unwrap_err().to_string();
+        let error = failed.unwrap();
+        assert!(error.contains(&reason), "{error:?} does not say {reason:?}");
 
         engine.close_zone(zone).await;
         engine.shutdown().await.expect("shutdown");

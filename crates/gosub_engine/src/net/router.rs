@@ -248,6 +248,13 @@ impl Spool {
         self.progress.clone()
     }
 
+    /// Resolves once the writing has ended, for when the `Spool` is dropped before
+    /// [`finish`](Self::finish): the temp file is gone by then, which the drop does not wait for.
+    pub(crate) fn ended(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut progress = self.progress();
+        async move { while progress.changed().await.is_ok() {} }
+    }
+
     /// Wait for the whole body and take its temp file. Dropping this future before it
     /// completes stops the writing, as dropping the `Spool` would.
     pub(crate) async fn finish(self) -> anyhow::Result<SpooledFile> {
@@ -287,15 +294,14 @@ async fn spool_body_to_temp(
         }
     };
 
-    let path = tempfile::Builder::new()
+    // Not opened again by its path: that runs on a blocking thread, and could make the file
+    // anew after this future is dropped and the file removed.
+    let (file, path) = tempfile::Builder::new()
         .prefix("gosub-download-")
         .tempfile()
         .context("create download temp file")?
-        .into_temp_path();
-
-    let mut file = tokio::fs::File::create(&path)
-        .await
-        .with_context(|| format!("open {}", path.display()))?;
+        .into_parts();
+    let mut file = tokio::fs::File::from_std(file);
 
     let written = match body {
         BodyContent::Buffered { body } => {
