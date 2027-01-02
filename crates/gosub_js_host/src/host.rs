@@ -4747,6 +4747,51 @@ pub(crate) mod tests {
             }
         }
 
+        /// A click of the user's that a script kept and dispatches is the script's from then on: a
+        /// disabled control does not stop it.
+        #[test]
+        fn a_kept_click_a_script_dispatches_is_not_trusted() {
+            let mut host = lending_host();
+            let mut doc = parse("<p id=p>x</p><div id=d><button id=b disabled>y</button></div>");
+            host.execute_with(
+                "globalThis.seen = []; globalThis.kept = null; \
+                 const on = (id) => document.getElementById(id).addEventListener('click', (e) => { \
+                     seen.push(id + ' ' + e.isTrusted); kept = e; \
+                     try { e.target.dispatchEvent(e) } catch (error) { seen.push(error.name + ' ' + e.isTrusted) } }); \
+                 on('p'); on('b'); on('d'); window.addEventListener('click', (e) => seen.push('window ' + e.isTrusted))",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            let click = MouseInput {
+                kind: "click",
+                target: doc.node_by_dom_id_in(NodeId::root(), &"p".into()).unwrap(),
+                button: 0,
+                client_x: 1.0,
+                client_y: 1.0,
+                detail: 1,
+            };
+            let window = "const click = kept; seen.length = 0; window.dispatchEvent(click); seen.join()";
+            assert_eq!(host.dispatch_mouse_with(&click, to_change(&mut doc)), Ok(true));
+            assert_eq!(
+                host.execute_with("seen.join()", &origin(), to_change(&mut doc)),
+                text("p true,InvalidStateError true,window true")
+            );
+            assert_eq!(
+                host.execute_with(window, &origin(), to_change(&mut doc)),
+                text("window false")
+            );
+            assert_eq!(host.dispatch_mouse_with(&click, to_change(&mut doc)), Ok(true));
+            assert_eq!(
+                host.execute_with(
+                    "seen.length = 0; document.getElementById('b').dispatchEvent(kept); seen.join()",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("b false,InvalidStateError false,d false,InvalidStateError false,window false")
+            );
+        }
+
         #[test]
         fn a_mouse_event_from_the_engine_is_trusted_and_says_when_it_was_canceled() {
             let mut host = lending_host();

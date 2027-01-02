@@ -301,7 +301,7 @@ impl EventTarget {
         #[this] object: R::Object<'s>,
         event: R::Object<'s>,
     ) -> JsResult<bool> {
-        dispatch::<R>(s, object, event, "EventTarget.dispatchEvent")
+        dispatch_from_script::<R>(s, object, event, "EventTarget.dispatchEvent")
     }
 }
 
@@ -1211,6 +1211,20 @@ fn path<'s, R: Runtime>(
     Ok((path, clear))
 }
 
+/// [`dispatch`] for a script's `dispatchEvent`, which makes the event untrusted (DOM 2.7), one of
+/// the user's that the script kept too.
+fn dispatch_from_script<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    target: R::Object<'s>,
+    event: R::Object<'s>,
+    label: &str,
+) -> JsResult<bool> {
+    if let Some(data) = s.unwrap::<Event>(event).filter(|data| !data.dispatching.get()) {
+        data.trusted.set(false);
+    }
+    dispatch::<R>(s, target, event, label)
+}
+
 /// `dispatchEvent(event)` on `target`: DOM 2.9's "dispatch", after the checks. False when
 /// a listener canceled the event.
 pub(crate) fn dispatch<'s, R: Runtime>(
@@ -1772,6 +1786,6 @@ fn window_dispatch<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> 
         return Err(s.throw_error(ErrorKind::TypeError, &message));
     };
     let global = s.global();
-    let result = dispatch::<R>(s, global, event, label)?;
+    let result = dispatch_from_script::<R>(s, global, event, label)?;
     Ok(s.boolean(result))
 }
