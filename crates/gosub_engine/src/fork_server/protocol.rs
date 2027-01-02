@@ -99,14 +99,10 @@ pub enum ToForkServer {
 }
 
 /// Broker → resident renderer, over the private link
-/// [`ToForkServer::SpawnRenderer`] handed over. One renderer hosts every tab
-/// of one (zone, site), so requests name their tab.
+/// [`ToForkServer::SpawnRenderer`] handed over. One renderer is for one
+/// tab on one site.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToRenderer {
-    /// A tab now lives in this renderer.
-    OpenTab { tab: String },
-    /// The tab left (closed, or moved to another site's renderer).
-    CloseTab { tab: String },
     /// Render this tab's page: the same one-shot pipeline as
     /// [`ToForkServer::RenderPage`], answered with the same streamed
     /// [`FromRenderer`] sequence ending in [`FromRenderer::Rendered`]. A
@@ -515,8 +511,8 @@ pub struct PageSummary {
     /// Where the page's `#fragment` targets are: the broker keeps no layout
     /// of a remotely rendered page, so navigating to `#section` looks here.
     pub fragment_targets: Vec<FragmentTarget>,
-    /// The renderer has no page retained for this tab (replaced after a
-    /// crash, or past its retained-page limit), so this pass rendered
+    /// The renderer has no page retained for this tab (it replaced one that
+    /// crashed or was shut down), so this pass rendered
     /// nothing. Said outright: an empty answer from a retained page - a blank
     /// page lays out 0px tall - looks the same otherwise.
     pub no_page: bool,

@@ -2,8 +2,8 @@
 //!
 //! Every isolation setting is on: the network stack runs in its own sandboxed
 //! process, each image decodes in a throwaway process, and every page is
-//! rendered by a resident renderer (one per site, forked from the fork server
-//! and shared by that site's tabs) — parse, style, layout, paint and
+//! rendered by a resident renderer (one per tab, forked from the fork
+//! server) — parse, style, layout, paint and
 //! rasterization all happen out of process, and the tiles come back as sealed
 //! shared memory. What this window composites was never produced in
 //! this process.
@@ -243,8 +243,22 @@ impl BrowserApp {
                     height: h,
                 })
                 .await;
-            let _ = handle.send(TabCommand::ResumeDrawing { fps: 30 }).await;
         });
+    }
+
+    /// Show tab `index`. The others stop drawing, which lets the engine shut their renderers
+    /// down when memory runs short.
+    fn show_tab(&mut self, index: usize) {
+        self.active = index;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let command = if i == index {
+                TabCommand::ResumeDrawing { fps: 30 }
+            } else {
+                TabCommand::SuspendDrawing
+            };
+            // waited for, so that a later switch is not overtaken by this one
+            let _ = TOKIO_RT.block_on(tab.handle.send(command));
+        }
     }
 
     fn new_tab(&mut self, url: Option<String>) {
@@ -266,7 +280,7 @@ impl BrowserApp {
             });
         }
         self.tabs.push(tab);
-        self.active = self.tabs.len() - 1;
+        self.show_tab(self.tabs.len() - 1);
         self.addr_focused = url.is_empty();
         self.request_redraw();
     }
@@ -281,9 +295,7 @@ impl BrowserApp {
             event_loop.exit();
             return;
         }
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
-        }
+        self.show_tab(self.active.min(self.tabs.len() - 1));
         self.request_redraw();
     }
 
@@ -306,7 +318,6 @@ impl BrowserApp {
         let handle = tab.handle.clone();
         TOKIO_RT.spawn(async move {
             let _ = handle.navigate(s).await;
-            let _ = handle.send(TabCommand::ResumeDrawing { fps: 30 }).await;
         });
         self.request_redraw();
     }
@@ -521,7 +532,7 @@ impl ApplicationHandler<UiEvent> for BrowserApp {
                     match button {
                         WinitMouseButton::Left => {
                             if let Some(i) = self.tab_at(pos.x) {
-                                self.active = i;
+                                self.show_tab(i);
                                 self.addr_focused = false;
                             } else if self.in_new_tab_button(pos.x) {
                                 self.new_tab(None);
@@ -814,21 +825,20 @@ fn print_process_tree() {
 }
 
 impl BrowserApp {
-    /// The engine's own view: which resident renderer serves which site, and
-    /// how many tabs each hosts.
+    /// The engine's own view: which resident renderer serves which tab.
     fn print_renderers(&self) {
         println!();
         #[cfg(target_os = "linux")]
         if let Some(pool) = self.engine.renderer_pool() {
             let running = pool.snapshot();
-            println!("resident renderers ({}), one per (zone, site):", running.len());
+            println!("resident renderers ({}), one per tab:", running.len());
             for r in running {
                 println!(
-                    "  pid {} (inside the renderer pid namespace: {})  {}  {} tab(s)",
+                    "  pid {} (inside the renderer pid namespace: {})  {}  tab {}",
                     r.pid,
                     ns_pid(r.pid as u32).unwrap_or_else(|| "?".into()),
                     r.key.site,
-                    r.tabs
+                    r.tab
                 );
             }
             return;

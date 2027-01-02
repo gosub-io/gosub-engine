@@ -483,7 +483,7 @@ struct InflightPass {
 /// configured font system's confinement tier, decided statically.
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
 pub enum RemoteRenderer {
-    /// A resident renderer from the engine's pool, one per (zone, site),
+    /// The tab's resident renderer from the engine's pool,
     /// forked from the warmed fork server (tier `Full`).
     Resident {
         pool: std::sync::Arc<crate::fork_server::pool::RendererPool>,
@@ -631,6 +631,23 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.remote_tab = tab;
     }
 
+    /// The tab is drawn from now on, or not any more. A renderer may be let go of while its tab
+    /// is hidden (see [`crate::fork_server::pool`]): the page is then loaded again here.
+    pub fn set_shown(&mut self, shown: bool) {
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        if let Some(RemoteRenderer::Resident { pool, tab, .. }) = &self.remote_renderer {
+            pool.set_shown(*tab, shown);
+            if shown && self.remote_page_ready && !pool.has_renderer(*tab) {
+                self.remote_page_ready = false;
+                // Whatever input waited was for that page.
+                self.remote_input_queue.clear();
+                self.damage.rebuild();
+            }
+        }
+        #[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
+        let _ = shown;
+    }
+
     /// This tab is closing: let go of whatever renderer process hosts it.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     pub fn release_remote_renderer(&mut self) {
@@ -638,6 +655,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             // Before the release: a pass thread still on its way to the pool
             // must find its page gone (see `RendererPool::renderer_for_live`).
             self.supersede_remote_passes();
+            pool.set_shown(tab, false);
             pool.release(tab);
         }
     }
@@ -2266,8 +2284,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
         match result {
             Ok(page) if !stale => {
-                // The renderer no longer has this page (replaced after a
-                // crash, or past its retained-page limit): only a full render
+                // The renderer does not have this page (it replaced one that
+                // crashed or was shut down): only a full render
                 // gets the tiles back.
                 if matches!(
                     inflight.what,

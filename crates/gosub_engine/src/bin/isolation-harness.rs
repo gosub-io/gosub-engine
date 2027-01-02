@@ -219,6 +219,7 @@ fn main() {
         "render-file" => with_font_backend!(render_file),
         "render-file-locked" => with_font_backend!(render_file_locked),
         "renderer-lifecycle" => with_font_backend!(renderer_lifecycle),
+        "engine-remote-hidden-tab" => with_font_backend!(engine_remote_hidden_tab),
         "renderer-document-media" => with_font_backend!(renderer_document_media),
         "renderer-scroll-window" => with_font_backend!(renderer_scroll_window),
         "renderer-hover" => with_font_backend!(renderer_hover),
@@ -3446,9 +3447,9 @@ fn render_file_locked<F: FontSystem + Default>() -> i32 {
 }
 
 /// Resident renderers, driven through the pool the engine uses: one process
-/// per (zone, site) shared by that site's tabs, a cross-site navigation
-/// moving a tab to another process, and the last tab leaving shutting the
-/// process down.
+/// per tab, a cross-site navigation moving it to another process, a tab that
+/// closes shutting its process down, and over the memory limit those of the
+/// tabs hidden longest.
 fn renderer_lifecycle<F: FontSystem + Default>() -> i32 {
     println!("font backend: {}", std::any::type_name::<F>());
     #[cfg(target_os = "linux")]
@@ -3470,7 +3471,11 @@ fn renderer_lifecycle<F: FontSystem + Default>() -> i32 {
             eprintln!("renderer-lifecycle needs the Full tier, got {:?}", server.confinement());
             return 2;
         }
-        let pool = RendererPool::new(Arc::new(parking_lot::Mutex::new(server)), None);
+        let limit = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let pool = RendererPool::new(Arc::new(parking_lot::Mutex::new(server)), None).with_memory_limit({
+            let limit = Arc::clone(&limit);
+            move || limit.load(std::sync::atomic::Ordering::Relaxed)
+        });
         let zone = ZoneId::new();
         let (tab_a, tab_b) = (TabId::new(), TabId::new());
         let loader = gosub_engine::net::resource_loader::NoResourceLoader;
@@ -3497,7 +3502,7 @@ fn renderer_lifecycle<F: FontSystem + Default>() -> i32 {
             Ok(renderer.pid())
         };
 
-        // Two tabs, one site: one process, and it survives both renders.
+        // Two tabs, one site: a process each, and it survives its tab's next render.
         let pid_a = match render("https://one.test", tab_a, "<p>tab a, render 1</p>") {
             Ok(pid) => pid,
             Err(e) => {
@@ -3519,18 +3524,37 @@ fn renderer_lifecycle<F: FontSystem + Default>() -> i32 {
                 return 1;
             }
         };
-        if pid_a != pid_b || pid_a != pid_a2 {
-            eprintln!("same-site tabs should share one renderer: {pid_a} / {pid_b} / {pid_a2}");
+        if pid_a == pid_b || pid_a != pid_a2 {
+            eprintln!("each tab should keep a renderer of its own: {pid_a} / {pid_b} / {pid_a2}");
             return 1;
         }
-        let running = pool.snapshot();
-        if running.len() != 1 || running[0].tabs != 2 {
-            eprintln!("expected one renderer hosting two tabs, got {running:?}");
+        let running = || {
+            let mut running: Vec<(String, TabId, i32)> = pool
+                .snapshot()
+                .into_iter()
+                .map(|r| (r.key.site, r.tab, r.pid))
+                .collect();
+            running.sort();
+            running
+        };
+        let expect = |what: &str, mut want: Vec<(String, TabId, i32)>| {
+            want.sort();
+            let now = running();
+            if now != want {
+                eprintln!("{what}: the renderers are {now:?}, not {want:?}");
+            }
+            now == want
+        };
+        let (one, two) = ("https://one.test".to_string(), "https://two.test".to_string());
+        if !expect(
+            "two tabs",
+            vec![(one.clone(), tab_a, pid_a), (one.clone(), tab_b, pid_b)],
+        ) {
             return 1;
         }
-        println!("two tabs on https://one.test share renderer pid {pid_a} (survived 3 renders)");
+        println!("two tabs on https://one.test have a renderer each: {pid_a} and {pid_b}");
 
-        // Tab A goes cross-site: a second process, while B keeps the first.
+        // Tab A goes cross-site: another process, and its first one goes. B keeps its own.
         let pid_other = match render("https://two.test", tab_a, "<p>tab a, elsewhere</p>") {
             Ok(pid) => pid,
             Err(e) => {
@@ -3542,20 +3566,50 @@ fn renderer_lifecycle<F: FontSystem + Default>() -> i32 {
             eprintln!("a cross-site navigation must land in a different renderer");
             return 1;
         }
-        let running = pool.snapshot();
-        if running.len() != 2 || running.iter().any(|r| r.tabs != 1) {
-            eprintln!("expected two renderers with one tab each, got {running:?}");
+        if !expect(
+            "a cross-site navigation",
+            vec![(two.clone(), tab_a, pid_other), (one.clone(), tab_b, pid_b)],
+        ) {
             return 1;
         }
         println!("tab a moved to https://two.test: renderer pid {pid_other}; b still on {pid_b}");
 
-        // The last tab leaving a site shuts its renderer down.
-        pool.release(tab_b);
-        let running = pool.snapshot();
-        if running.len() != 1 || running[0].key.site != "https://two.test" {
-            eprintln!("releasing the last tab should have shut https://one.test down, got {running:?}");
+        // Over the limit only the renderers of hidden tabs go, and not one that is in use. The
+        // pool looks once a second.
+        let look = || {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            pool.sweep_dead();
+        };
+        let (a, b) = ((two.clone(), tab_a, pid_other), (one.clone(), tab_b, pid_b));
+        pool.set_shown(tab_a, true);
+        pool.set_shown(tab_b, true);
+        limit.store(1, std::sync::atomic::Ordering::Relaxed);
+        look();
+        if !expect("over the limit, both tabs shown", vec![a.clone(), b.clone()]) {
             return 1;
         }
+        pool.set_shown(tab_b, false);
+        {
+            let held = match pool.renderer_for(zone, &one, tab_b) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("could not get tab b's renderer: {e}");
+                    return 1;
+                }
+            };
+            look();
+            if !expect("over the limit, the hidden tab's renderer in use", vec![a.clone(), b]) {
+                return 1;
+            }
+            drop(held);
+        }
+        look();
+        if !expect("over the limit, one tab hidden", vec![a]) || pool.has_renderer(tab_b) {
+            return 1;
+        }
+        println!("over the memory limit the hidden tab's renderer went, the shown one's stayed");
+        limit.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+
         pool.release(tab_a);
         if !pool.snapshot().is_empty() {
             eprintln!(
@@ -3564,11 +3618,11 @@ fn renderer_lifecycle<F: FontSystem + Default>() -> i32 {
             );
             return 1;
         }
-        println!("last tabs released: every renderer shut down");
+        println!("tabs released: every renderer shut down");
 
         // A tab that returns after its renderer went away gets a new one.
         match render("https://one.test", tab_b, "<p>tab b is back</p>") {
-            Ok(pid) if pid != pid_a => println!("returning tab got a fresh renderer, pid {pid}"),
+            Ok(pid) if pid != pid_b => println!("returning tab got a fresh renderer, pid {pid}"),
             Ok(pid) => {
                 eprintln!("a shut-down renderer's pid came back: {pid}");
                 return 1;
@@ -3594,8 +3648,7 @@ fn renderer_lifecycle<F: FontSystem + Default>() -> i32 {
 /// it again asks the broker for nothing, while the tab's next document at the same URL, and
 /// another tab's, ask for them again. What a document the tab has left loaded is let go of, and
 /// so is what a closed tab's document loaded, failed loads included; the site's other tabs keep
-/// theirs and the same renderer. A tab that leaves while the renderer is busy with another tab is
-/// told so before its next request: if it came back meanwhile, it keeps its new page.
+/// theirs. A tab that leaves a renderer that is busy, and comes back, is not given that one again.
 fn renderer_document_media<F: FontSystem + Default>() -> i32 {
     println!("font backend: {}", std::any::type_name::<F>());
     #[cfg(target_os = "linux")]
@@ -3622,35 +3675,30 @@ fn renderer_document_media<F: FontSystem + Default>() -> i32 {
         }
         let pool = RendererPool::new(Arc::new(parking_lot::Mutex::new(server)), None);
         let zone = ZoneId::new();
-        let (tab_a, tab_b, tab_c, tab_d, tab_e) =
-            (TabId::new(), TabId::new(), TabId::new(), TabId::new(), TabId::new());
+        let (tab_a, tab_b, tab_e) = (TabId::new(), TabId::new(), TabId::new());
         let loader = HarnessResourceLoader::default();
         let memory = Default::default();
         let site = "http://harness.invalid";
         let other_site = "http://other.invalid";
         let html = r#"<html><body><img src="/tile.png" width="64" height="64"></body></html>"#;
-        let no_images = r#"<html><body><p>no images</p></body></html>"#;
         let broken = r#"<html><body><img src="/missing.png" width="64" height="64"></body></html>"#;
         let asked = || {
             let paths = loader.paths.lock();
             let count = |name: &str| paths.iter().filter(|p| p.ends_with(name)).count();
             (count("/tile.png"), count("/missing.png"))
         };
-        let pid = || pool.snapshot().into_iter().find(|r| r.key.site == site).map(|r| r.pid);
+        let pid = || pool.snapshot().into_iter().find(|r| r.tab == tab_b).map(|r| r.pid);
 
         enum Step {
             Render(TabId, &'static str, &'static str, u64),
             Close(TabId),
-            // placed in the site's renderer without rendering anything
-            Open(TabId),
-            // the tab moves to the other site while the second tab holds the site's renderer
-            AwayWhileBusy(TabId, TabId),
-            // as AwayWhileBusy, then back and rendered before anything else reaches the renderer
-            AwayAndBackWhileBusy(TabId, TabId, &'static str, u64),
+            // the tab goes to the other site and comes back, and is rendered, while its first
+            // renderer is held the way an exchange would hold it
+            AwayAndBackWhileBusy(TabId, &'static str, u64),
             // an error if the renderer no longer holds the tab's page
             Scroll(TabId),
         }
-        use Step::{AwayAndBackWhileBusy, AwayWhileBusy, Close, Open, Render, Scroll};
+        use Step::{AwayAndBackWhileBusy, Close, Render, Scroll};
 
         let navigate = |renderer: &mut gosub_engine::fork_server::client::ResidentRenderer,
                         tab: TabId,
@@ -3682,22 +3730,12 @@ fn renderer_document_media<F: FontSystem + Default>() -> i32 {
                     let mut renderer = renderer.lock();
                     navigate(&mut renderer, tab, at, page, document)
                 }
-                // the site's renderer is held the way `busy`'s own exchange would hold it
-                AwayWhileBusy(tab, busy) => {
-                    let held = pool.renderer_for(zone, site, busy).map_err(|e| e.to_string())?;
+                AwayAndBackWhileBusy(tab, page, document) => {
+                    let held = pool.renderer_for(zone, site, tab).map_err(|e| e.to_string())?;
                     let _busy = held.lock();
-                    pool.renderer_for(zone, other_site, tab)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                }
-                AwayAndBackWhileBusy(tab, busy, page, document) => {
-                    let held = pool.renderer_for(zone, site, busy).map_err(|e| e.to_string())?;
-                    let back = {
-                        let _busy = held.lock();
-                        pool.renderer_for(zone, other_site, tab).map_err(|e| e.to_string())?;
-                        pool.renderer_for(zone, site, tab).map_err(|e| e.to_string())?
-                    };
-                    let mut renderer = back.lock();
+                    pool.renderer_for(zone, other_site, tab).map_err(|e| e.to_string())?;
+                    let back = pool.renderer_for(zone, site, tab).map_err(|e| e.to_string())?;
+                    let mut renderer = back.try_lock().ok_or("the busy renderer was given again")?;
                     navigate(&mut renderer, tab, site, page, document)
                 }
                 Scroll(tab) => {
@@ -3715,10 +3753,6 @@ fn renderer_document_media<F: FontSystem + Default>() -> i32 {
                     pool.release(tab);
                     Ok(())
                 }
-                Open(tab) => pool
-                    .renderer_for(zone, site, tab)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
             }
         };
 
@@ -3738,17 +3772,11 @@ fn renderer_document_media<F: FontSystem + Default>() -> i32 {
             ("another tab at the same URL", Render(tab_b, site, html, 2), (4, 0)),
             // nor do closed tabs come back; one that does shows its document was let go of
             ("the closed tab's document", Render(tab_a, site, html, 1), (5, 0)),
-            ("a tab with no images", Render(tab_c, site, no_images, 1), (5, 0)),
-            ("a tab with no images closes", Close(tab_c), (5, 0)),
-            ("the other tab after it", Render(tab_b, site, html, 2), (5, 0)),
-            ("a tab that never rendered", Open(tab_d), (5, 0)),
-            ("a tab that never rendered closes", Close(tab_d), (5, 0)),
-            ("the other tab after that", Render(tab_b, site, html, 2), (5, 0)),
             ("a failed load", Render(tab_e, site, broken, 1), (5, 1)),
             ("the same failed load again", Render(tab_e, site, broken, 1), (5, 1)),
             ("a tab with a failed load closes", Close(tab_e), (5, 1)),
             ("the closed tab's failed load", Render(tab_e, site, broken, 1), (5, 2)),
-            // the tab leaves the site's renderer the way a closed one does
+            // another site is another renderer
             (
                 "a tab moves to another site",
                 Render(tab_a, other_site, html, 1),
@@ -3756,19 +3784,13 @@ fn renderer_document_media<F: FontSystem + Default>() -> i32 {
             ),
             ("the tab back at the first site", Render(tab_a, site, html, 1), (7, 2)),
             (
-                "a tab leaves and comes back while the renderer is busy",
-                AwayAndBackWhileBusy(tab_a, tab_b, html, 3),
+                "a tab leaves and comes back while its renderer is busy",
+                AwayAndBackWhileBusy(tab_a, html, 3),
                 (8, 2),
             ),
             ("its page after that", Scroll(tab_a), (8, 2)),
             ("its document again", Render(tab_a, site, html, 3), (8, 2)),
-            (
-                "a tab leaves while the renderer is busy",
-                AwayWhileBusy(tab_a, tab_b),
-                (8, 2),
-            ),
-            ("the other tab after the move", Render(tab_b, site, html, 2), (8, 2)),
-            ("the tab back later", Render(tab_a, site, html, 3), (9, 2)),
+            ("the other tab after all that", Render(tab_b, site, html, 2), (8, 2)),
         ];
         let mut first_pid = None;
         for (what, step, want) in &steps {
@@ -3784,10 +3806,10 @@ fn renderer_document_media<F: FontSystem + Default>() -> i32 {
                 );
                 return 1;
             }
-            // a respawned renderer would ask again for everything, whatever it was told
+            // a respawned renderer would ask again for everything
             let now = pid();
-            if now.is_none() || (first_pid.is_some() && now != first_pid) {
-                eprintln!("{what}: the site's renderer went from {first_pid:?} to {now:?}");
+            if first_pid.is_some() && now != first_pid {
+                eprintln!("{what}: the second tab's renderer went from {first_pid:?} to {now:?}");
                 return 1;
             }
             first_pid = first_pid.or(now);
@@ -5170,53 +5192,22 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 }
             }
 
-            // A renderer keeps the pages of three tabs. A tab that does not draw and whose
-            // page it let go of is told so by its next script, and has the page back for
-            // the one after: nothing else would load it again.
-            let mut crowd = Vec::new();
-            for _ in 0..3 {
-                let Ok(tab) = zone.tab_builder().create().await else {
-                    eprintln!("could not create one more tab");
-                    return 1;
-                };
-                if tab.navigate(format!("http://127.0.0.1:{port}/quiet")).await.is_err() {
-                    eprintln!("navigate failed");
-                    return 1;
-                }
-                finished!(tab);
-                run_script!(tab, "q + 1");
-                expect_said!("a script in one more tab", "value: 6.0", "quiet");
-                crowd.push(tab);
-            }
+            // A tab that does not draw and whose renderer went is told so by its next script, and
+            // has the page back for the one after: nothing else would load it again.
+            let Some(pool) = engine.renderer_pool() else {
+                eprintln!("the renderer pool did not start");
+                return 1;
+            };
+            pool.release(undrawn.tab_id);
             run_script!(undrawn, "q");
             expect_said!(
-                "a script for a page the renderer let go of",
+                "a script for a page whose renderer went",
                 "error: the page is no longer loaded in its renderer"
             );
             run_script!(undrawn, "q");
             expect_said!("the script after it", "value: 50.0", "other");
 
-            // Which page goes is the one used longest ago, and a script is use: of the two
-            // crowd tabs still there, the older one runs a script and outlives the newer.
-            run_script!(crowd[1], "q = 7; q");
-            expect_said!("a script in the older tab", "value: 7.0");
-            let Ok(extra) = zone.tab_builder().create().await else {
-                eprintln!("could not create one more tab");
-                return 1;
-            };
-            if extra.navigate(format!("http://127.0.0.1:{port}/quiet")).await.is_err() {
-                eprintln!("navigate failed");
-                return 1;
-            }
-            finished!(extra);
-            run_script!(extra, "q + 1");
-            expect_said!("a script in the tab that pushed a page out", "value: 6.0", "quiet");
-            run_script!(crowd[1], "q");
-            expect_said!("a script in the tab that ran one last", "value: 7.0");
-            drop(extra);
-            drop(crowd);
-
-            println!("a tab that does not draw, a replaced page, a page the renderer let go of and a page without JavaScript behaved");
+            println!("a tab that does not draw, a replaced page, a page whose renderer went and a page without JavaScript behaved");
 
             engine.close_zone(zone).await;
             let _ = engine.shutdown().await;
@@ -5987,9 +5978,9 @@ fn engine_remote_controls<F: FontSystem + Default>() -> i32 {
     }
 }
 
-/// Two tabs on the same page in one resident renderer, each under its own media: one as
+/// Two tabs on the same page, each under its own media: one as
 /// printed in the dark scheme at an emulated 2.5 device pixel ratio, one on the screen in the
-/// light one at the host's. Then the overrides change on the pages the renderer retains: each
+/// light one at the host's. Then the overrides change on the pages the renderers retain: each
 /// is styled again there, by a resize pass at the size it has, without a navigation.
 fn engine_remote_media<F: FontSystem + Default>() -> i32 {
     println!("font backend: {}", std::any::type_name::<F>());
@@ -6168,7 +6159,7 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
                     return 1;
                 }
             }
-            println!("one renderer, two tabs, each in its own media");
+            println!("two tabs, each in its own media");
 
             while firehose.try_recv().is_ok() {}
             let _ = plain
@@ -6232,6 +6223,194 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
     }
 }
 
+/// Over the memory limit the renderer of a hidden tab goes, without a crash being announced; the
+/// tab on screen keeps its own. Shown again, the tab loads its page in a new one, unasked.
+fn engine_remote_hidden_tab<F: FontSystem + Default>() -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, TabCommand};
+        use gosub_engine::fork_server::protocol::ConfinementTier;
+        use gosub_engine::tab::TabId;
+        use gosub_engine::GosubEngine;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !cfg!(feature = "cairo-tiles") {
+            eprintln!("engine-remote-hidden-tab needs a rasterizer (feature cairo-tiles)");
+            return 2;
+        }
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-remote-hidden-tab needs a Full-tier font system");
+            return 2;
+        }
+        let page = b"<html><body><p>a page</p></body></html>".to_vec();
+        let Ok(port) = serve_routes(vec![("/", "text/html", page, std::time::Duration::ZERO)]) else {
+            eprintln!("could not start the test server");
+            return 1;
+        };
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async move {
+            let compositor = Arc::new(DefaultCompositor::default());
+            let mut engine: GosubEngine<TileConfig<F>> =
+                GosubEngine::new(None, Arc::new(NullBackend::new()), Arc::clone(&compositor));
+            for (key, value) in [
+                ("security.renderer_process", Setting::Bool(true)),
+                ("renderer.process.memory_budget_bytes", Setting::UInt(1 << 40)),
+            ] {
+                if let Err(e) = engine.settings().set(key, value) {
+                    eprintln!("could not set {key}: {e}");
+                    return 1;
+                }
+            }
+            let mut events = engine.subscribe_events();
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if !matches!(engine.renderer_process_tier(), Some(ConfinementTier::Full)) {
+                eprintln!("the engine did not start a Full-tier renderer fork server");
+                return 1;
+            }
+            let Some(pool) = engine.renderer_pool().cloned() else {
+                eprintln!("the renderer pool did not start");
+                return 1;
+            };
+            let Ok(mut zone) = engine.zone_builder().create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let pid = |tab: TabId| pool.snapshot().into_iter().find(|r| r.tab == tab).map(|r| r.pid);
+            let until = async |what: &str, holds: &dyn Fn() -> bool| {
+                while !holds() {
+                    if tokio::time::Instant::now() >= deadline {
+                        eprintln!("timed out waiting for {what}: {:?}", pool.snapshot());
+                        return false;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                true
+            };
+            let mut tabs = Vec::new();
+            for _ in 0..2 {
+                let Ok(tab) = zone.tab_builder().create().await else {
+                    eprintln!("could not create a tab");
+                    return 1;
+                };
+                let _ = tab
+                    .send(TabCommand::SetViewport {
+                        x: 0,
+                        y: 0,
+                        width: 800,
+                        height: 600,
+                    })
+                    .await;
+                let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+                if tab.navigate(format!("http://127.0.0.1:{port}/")).await.is_err() {
+                    eprintln!("navigate failed");
+                    return 1;
+                }
+                let id = tab.tab_id;
+                if !until("a frame", &|| compositor.frame_for(id).is_some() && pid(id).is_some()).await {
+                    return 1;
+                }
+                tabs.push(tab);
+            }
+            let (hidden, shown) = (tabs[0].tab_id, tabs[1].tab_id);
+            // longer than the pool takes to look
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let (first, other) = (pid(hidden), pid(shown));
+            if first.is_none() || other.is_none() {
+                eprintln!("the renderer of a tab on screen went: {:?}", pool.snapshot());
+                return 1;
+            }
+
+            // Under the limit a hidden tab keeps its renderer, and the page in it when shown.
+            let mut firehose = gosub_engine::telemetry::subscribe();
+            let _ = tabs[0].send(TabCommand::SuspendDrawing).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let _ = tabs[0].send(TabCommand::ResumeDrawing { fps: 30 }).await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let mut loaded = false;
+            while let Ok(event) = firehose.try_recv() {
+                loaded |= event.kind == "remote.navigate";
+            }
+            if loaded || pid(hidden) != first {
+                eprintln!(
+                    "a tab hidden under the limit did not keep its page: {:?}",
+                    pool.snapshot()
+                );
+                return 1;
+            }
+
+            if let Err(e) = engine
+                .settings()
+                .set("renderer.process.memory_budget_bytes", Setting::UInt(1))
+            {
+                eprintln!("could not lower the limit: {e}");
+                return 1;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            if pid(hidden) != first || pid(shown) != other {
+                eprintln!(
+                    "a tab on screen lost its renderer over the limit: {:?}",
+                    pool.snapshot()
+                );
+                return 1;
+            }
+            let _ = tabs[0].send(TabCommand::SuspendDrawing).await;
+            if !until("the hidden tab's renderer to go", &|| pid(hidden).is_none()).await {
+                return 1;
+            }
+            println!("the hidden tab's renderer went");
+            let mut firehose = gosub_engine::telemetry::subscribe();
+            let _ = tabs[0].send(TabCommand::ResumeDrawing { fps: 30 }).await;
+            if !until("the tab to have a renderer again", &|| pid(hidden).is_some()).await {
+                return 1;
+            }
+            let name = hidden.to_string();
+            loop {
+                match tokio::time::timeout_at(deadline, firehose.recv()).await {
+                    Ok(Ok(event)) if event.kind == "remote.navigate" && event.data["tab"] == name.as_str() => break,
+                    Ok(Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                    _ => {
+                        eprintln!("the page was not loaded again");
+                        return 1;
+                    }
+                }
+            }
+            if pid(hidden) == first || pid(shown) != other {
+                eprintln!("expected a new renderer for the one tab only: {:?}", pool.snapshot());
+                return 1;
+            }
+            while let Ok(event) = events.try_recv() {
+                if matches!(event, EngineEvent::RendererCrashed { .. }) {
+                    eprintln!("a renderer let go of was announced as a crash: {event:?}");
+                    return 1;
+                }
+            }
+            println!("shown again, its page was loaded in a new renderer");
+            engine.close_zone(zone).await;
+            let _ = engine.shutdown().await;
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the fork server exists only on Linux");
+        2
+    }
+}
+
 /// A page a resident renderer retains, scrolled far down, that printing makes shorter than the
 /// offset: the tab moves the offset onto the page, its history says so, and the next frames
 /// hold the page's tiles there.
@@ -6239,8 +6418,7 @@ fn engine_remote_scroll_clamp<F: FontSystem + Default>() -> i32 {
     remote_scroll_clamp::<F>(false)
 }
 
-/// The same for a page the renderer let go of first (three more tabs on the site push it past
-/// the retention cap): printing renders it again in full, and that render comes back shorter.
+/// The same for a page whose renderer went first: printing renders it again in full, and that render comes back shorter.
 fn engine_remote_scroll_clamp_lost<F: FontSystem + Default>() -> i32 {
     remote_scroll_clamp::<F>(true)
 }
@@ -6385,54 +6563,13 @@ fn remote_scroll_clamp<F: FontSystem + Default>(lost: bool) -> i32 {
                 return 1;
             }
             println!("scrolled to 3000 on the 5000px page");
-            let mut others = Vec::new();
             if lost {
-                for _ in 0..3 {
-                    let Ok(other) = zone.tab_builder().create().await else {
-                        eprintln!("could not create a tab");
-                        return 1;
-                    };
-                    let _ = other
-                        .send(TabCommand::SetViewport {
-                            x: 0,
-                            y: 0,
-                            width: 800,
-                            height: 600,
-                        })
-                        .await;
-                    if other.navigate(url.clone()).await.is_err() {
-                        eprintln!("navigate failed");
-                        return 1;
-                    }
-                    let _ = other.send(TabCommand::ResumeDrawing { fps: 30 }).await;
-                    let other_id = other.tab_id;
-                    let finished = move |e: &EngineEvent| {
-                        matches!(
-                            e,
-                            EngineEvent::Navigation {
-                                event: NavigationEvent::Finished { .. },
-                                tab_id: t,
-                                ..
-                            } if *t == other_id
-                        )
-                    };
-                    if let Err(e) = next_engine_event(&mut events, deadline, "another tab to load", finished).await {
-                        eprintln!("{e}");
-                        return 1;
-                    }
-                    loop {
-                        if tokio::time::Instant::now() >= deadline {
-                            eprintln!("timed out waiting for another tab's frame");
-                            return 1;
-                        }
-                        match compositor.frame_for(other.tab_id) {
-                            Some(ExternalHandle::TileCache { tiles, .. }) if !tiles.is_empty() => break,
-                            _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
-                        }
-                    }
-                    others.push(other);
-                }
-                println!("three more tabs on the site: the first page is let go of");
+                let Some(pool) = engine.renderer_pool() else {
+                    eprintln!("the renderer pool did not start");
+                    return 1;
+                };
+                pool.release(tab.tab_id);
+                println!("the page's renderer is gone");
             }
             let mut firehose = gosub_engine::telemetry::subscribe();
             let _ = tab
@@ -6448,7 +6585,7 @@ fn remote_scroll_clamp<F: FontSystem + Default>(lost: bool) -> i32 {
                 return 1;
             }
             // Which path printed the page: a retained page is laid out again by a resize pass,
-            // one let go of answers that pass with no page and is rendered again in full.
+            // one whose renderer went answers that pass with no page and is rendered again in full.
             let tab_name = tab.tab_id.to_string();
             let mut path = Vec::new();
             loop {
@@ -6837,9 +6974,8 @@ fn renderer_input_tall<F: FontSystem + Default>() -> i32 {
     }
 }
 
-/// A page the renderer let go of under its retention cap answers input with
-/// `no_page` and no effects, and the renderer stays itself for the tabs it
-/// still holds.
+/// A renderer that does not hold the tab's page answers input with `no_page` and no effects;
+/// the site's other tabs keep theirs.
 fn renderer_input_retained<F: FontSystem + Default>() -> i32 {
     println!("font backend: {}", std::any::type_name::<F>());
     #[cfg(target_os = "linux")]
@@ -6872,9 +7008,8 @@ fn renderer_input_retained<F: FontSystem + Default>() -> i32 {
         let zone = ZoneId::new();
         let loader = gosub_engine::net::resource_loader::NoResourceLoader;
         let html = "<html><body><p><input type=\"text\"></p></body></html>";
-        let tabs: Vec<TabId> = (0..4).map(|_| TabId::new()).collect();
+        let tabs = [TabId::new(), TabId::new()];
         let mut memories: Vec<TileMemory> = Vec::new();
-        let mut pid = None;
         for tab in &tabs {
             let renderer = match pool.renderer_for(zone, "https://retained.test", *tab) {
                 Ok(r) => r,
@@ -6884,11 +7019,6 @@ fn renderer_input_retained<F: FontSystem + Default>() -> i32 {
                 }
             };
             let mut renderer = renderer.lock();
-            if pid.is_some_and(|p| p != renderer.pid()) {
-                eprintln!("the four tabs should share one renderer");
-                return 1;
-            }
-            pid = Some(renderer.pid());
             let mut memory = TileMemory::default();
             match renderer.navigate(
                 html,
@@ -6908,6 +7038,7 @@ fn renderer_input_retained<F: FontSystem + Default>() -> i32 {
             }
             memories.push(memory);
         }
+        pool.release(tabs[0]);
         let renderer = match pool.renderer_for(zone, "https://retained.test", tabs[0]) {
             Ok(r) => r,
             Err(e) => {
@@ -6916,7 +7047,6 @@ fn renderer_input_retained<F: FontSystem + Default>() -> i32 {
             }
         };
         let mut renderer = renderer.lock();
-        // The first tab's page is the least recently used of four, one past the cap.
         match renderer.input(
             &tabs[0].to_string(),
             (0.0, 0.0),
@@ -6925,29 +7055,39 @@ fn renderer_input_retained<F: FontSystem + Default>() -> i32 {
             &memories[0],
         ) {
             Ok(page) if page.summary.no_page && page.effects.is_empty() => {
-                println!("input for the page let go of answers no_page with no effects");
+                println!("input in a renderer without the page answers no_page with no effects");
             }
             Ok(page) => {
-                eprintln!("expected no_page for the evicted tab, got {:?}", page.summary);
+                eprintln!("expected no_page from the new renderer, got {:?}", page.summary);
                 return 1;
             }
             Err(e) => {
-                eprintln!("input for the evicted tab failed the exchange: {e}");
-                return 1;
-            }
-        }
-        match renderer.scroll(&tabs[3].to_string(), (0.0, 0.0), &loader, &memories[3]) {
-            Ok(page) if !page.summary.no_page => println!("the newest tab still scrolls"),
-            Ok(_) => {
-                eprintln!("the newest tab's page should still be retained");
-                return 1;
-            }
-            Err(e) => {
-                eprintln!("scrolling the newest tab failed: {e}");
+                eprintln!("input in the new renderer failed the exchange: {e}");
                 return 1;
             }
         }
         drop(renderer);
+        let other = match pool.renderer_for(zone, "https://retained.test", tabs[1]) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("could not get the other tab's renderer: {e}");
+                return 1;
+            }
+        };
+        let other = other
+            .lock()
+            .scroll(&tabs[1].to_string(), (0.0, 0.0), &loader, &memories[1]);
+        match other {
+            Ok(page) if !page.summary.no_page => println!("the other tab still scrolls"),
+            Ok(_) => {
+                eprintln!("the other tab's page should still be retained");
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("scrolling the other tab failed: {e}");
+                return 1;
+            }
+        }
         pool.shutdown_all();
         pool.fork_server().lock().shutdown();
         0
@@ -7473,17 +7613,9 @@ fn renderer_crash<F: FontSystem + Default>() -> i32 {
             }
         }
         drop(renderer);
-        // The tab is registered with the replacement, not only placed on it:
-        // otherwise the replacement counts no tabs, and closing one of them
-        // would shut it down under the rest.
-        let tabs_on_replacement: Vec<usize> = pool
-            .snapshot()
-            .iter()
-            .filter(|r| r.key.site == "https://crash.test")
-            .map(|r| r.tabs)
-            .collect();
-        if tabs_on_replacement != [1] {
-            eprintln!("the replacement should hold the one tab, snapshot says {tabs_on_replacement:?}");
+        let held: Vec<TabId> = pool.snapshot().iter().map(|r| r.tab).collect();
+        if held != [tab] {
+            eprintln!("the replacement should be the tab's, the pool has {held:?}");
             return 1;
         }
 
@@ -7506,9 +7638,8 @@ fn renderer_crash<F: FontSystem + Default>() -> i32 {
             eprintln!("a superseded ask for another site got a renderer");
             return 1;
         }
-        let mut sites: Vec<(String, usize)> = pool.snapshot().iter().map(|r| (r.key.site.clone(), r.tabs)).collect();
-        sites.sort();
-        if sites != [("https://crash.test".to_string(), 1)] {
+        let sites: Vec<(String, TabId)> = pool.snapshot().iter().map(|r| (r.key.site.clone(), r.tab)).collect();
+        if sites != [("https://crash.test".to_string(), tab)] {
             eprintln!("a superseded ask moved the tab or spawned for it: {sites:?}");
             return 1;
         }
@@ -8265,8 +8396,7 @@ fn engine_internal_pages<F: FontSystem + Default>() -> i32 {
                 eprintln!("the renderer pool did not start");
                 return 1;
             };
-            // How many tabs the renderers hold between them.
-            let placed = || pool.snapshot().iter().map(|r| r.tabs).sum::<usize>();
+            let placed = || pool.snapshot().len();
             let mut events = engine.subscribe_events();
             let Ok(mut zone) = engine.zone_builder().create() else {
                 eprintln!("could not create a zone");
@@ -8345,8 +8475,7 @@ fn engine_internal_pages<F: FontSystem + Default>() -> i32 {
                 false
             }
 
-            // A web page places the tab in its site's renderer; an internal page after it takes
-            // the tab out again.
+            // A web page gives the tab a renderer; an internal page after it takes it away again.
             if tab.navigate(format!("http://127.0.0.1:{port}/")).await.is_err() {
                 eprintln!("navigate to the web page failed");
                 return 1;
@@ -9137,7 +9266,7 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// A long session in one resident renderer: many navigations with fresh
+/// A long session in resident renderers: many navigations with fresh
 /// images each, many scroll passes, many tabs opened and closed. Memory must
 /// level off rather than grow with every page, and the process must not
 /// leave zombies behind when its tabs go.
@@ -9295,8 +9424,8 @@ fn renderer_soak<F: FontSystem + Default>() -> i32 {
             return 1;
         }
 
-        // Many tabs on one site, opened and closed: the process is shared,
-        // survives, and is gone - reaped, not a zombie - once the last leaves.
+        // Many tabs on one site, opened and closed: each process is gone -
+        // reaped, not a zombie - once its tab is.
         let extra: Vec<TabId> = (0..30).map(|_| TabId::new()).collect();
         for t in &extra {
             let renderer = match pool.renderer_for(zone, site, *t) {
@@ -9324,8 +9453,8 @@ fn renderer_soak<F: FontSystem + Default>() -> i32 {
                 return 1;
             }
         }
-        if pool.snapshot().first().map(|r| r.tabs) != Some(31) {
-            eprintln!("expected 31 tabs on one renderer, got {:?}", pool.snapshot());
+        if pool.snapshot().len() != 31 {
+            eprintln!("expected a renderer for each of 31 tabs, got {:?}", pool.snapshot());
             return 1;
         }
         for t in &extra {
@@ -9333,7 +9462,7 @@ fn renderer_soak<F: FontSystem + Default>() -> i32 {
         }
         pool.release(tab);
         if !pool.snapshot().is_empty() {
-            eprintln!("renderer should be gone after its last tab: {:?}", pool.snapshot());
+            eprintln!("the renderers should be gone with their tabs: {:?}", pool.snapshot());
             return 1;
         }
         // Give the exit a moment, then look for zombies among the fork
@@ -9355,7 +9484,7 @@ fn renderer_soak<F: FontSystem + Default>() -> i32 {
             eprintln!("zombie renderers under the fork server: {zombies:?}");
             return 1;
         }
-        println!("30 tabs came and went on one renderer; no zombies under fork server {fork_server_pid}");
+        println!("30 tabs and their renderers came and went; no zombies under fork server {fork_server_pid}");
 
         pool.shutdown_all();
         pool.fork_server().lock().shutdown();
@@ -9611,10 +9740,9 @@ fn engine_soak<F: FontSystem + Default>() -> i32 {
             println!("renderers at the end:");
             for r in pool.snapshot() {
                 println!(
-                    "  pid {:>7}  {:<40} {} tab(s)  rss {} MiB  data {} MiB",
+                    "  pid {:>7}  {:<40} rss {} MiB  data {} MiB",
                     r.pid,
                     r.key.site,
-                    r.tabs,
                     r.rss_kb.map_or(0, |kb| kb / 1024),
                     r.data_kb.map_or(0, |kb| kb / 1024)
                 );
@@ -10186,11 +10314,10 @@ fn engine_stress<F: FontSystem + Default>() -> i32 {
                     );
                     for r in &renderers {
                         println!(
-                            "{}     pid {:>7} {:<38} {} tab(s) rss {} MiB",
+                            "{}     pid {:>7} {:<38} rss {} MiB",
                             stamp(),
                             r.pid,
                             r.key.site,
-                            r.tabs,
                             r.rss_kb.map_or(0, |kb| kb / 1024)
                         );
                     }

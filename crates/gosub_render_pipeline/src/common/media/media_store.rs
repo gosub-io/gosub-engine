@@ -267,7 +267,7 @@ impl MediaStore {
     }
 
     /// Answer for the document `partition` names from here on. A store shared by several
-    /// documents (a resident renderer's, across its site's tabs) switches before each one
+    /// documents (a resident renderer's, across the pages of its tab) switches before each one
     /// lays out; what earlier documents loaded stays until [`MediaStore::drop_partition`] or
     /// [`MediaStore::trim`] lets it go.
     pub fn set_partition(&self, partition: u64) {
