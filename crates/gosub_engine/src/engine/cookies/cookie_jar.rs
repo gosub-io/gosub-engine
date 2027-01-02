@@ -11,7 +11,10 @@
 //!   `Set-Cookie` line over 4096 bytes is ignored, and an origin keeps at most
 //!   180 cookies: expired ones make room first, then the oldest. Priorities are
 //!   not implemented.
-//! - Cookies are bucketed by origin (`url.origin().ascii_serialization()`).
+//! - Cookies are bucketed by the origin that set them (`url.origin().ascii_serialization()`).
+//!   The bucket only says where a cookie came from: a cookie is unique by name, domain,
+//!   host-only and path over the whole jar, and a host-only one is sent to its host on any
+//!   scheme and port.
 //! - This module is not internally synchronized. Use it via a
 //!   `CookieJarHandle = Arc<RwLock<dyn CookieJar + Send + Sync>>`.
 //!
@@ -416,6 +419,33 @@ fn keep_newest(bucket: &mut Vec<Cookie>, n: usize) {
     });
 }
 
+/// The host in a bucket's key (`scheme://host[:port]`); `None` for an opaque origin (`null`).
+fn bucket_host(origin: &str) -> Option<&str> {
+    let (_, authority) = origin.split_once("://")?;
+    if authority.starts_with('[') {
+        // An IPv6 address: its colons are not the port's.
+        return authority.find(']').map(|end| &authority[..=end]);
+    }
+    Some(authority.split_once(':').map_or(authority, |(host, _)| host))
+}
+
+/// Whether two buckets are of one host. An opaque origin has none: it is only itself.
+fn same_host(a: &str, b: &str) -> bool {
+    a == b || bucket_host(a).is_some_and(|host| Some(host) == bucket_host(b))
+}
+
+/// RFC 6265bis §5.1.3 domain-match, of canonicalized (lowercase) names.
+fn domain_matches(host: &str, domain: &str) -> bool {
+    host.strip_suffix(domain)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// RFC 6265bis §5.1.4 path-match.
+fn path_matches(path: &str, cookie_path: &str) -> bool {
+    path.strip_prefix(cookie_path)
+        .is_some_and(|rest| rest.is_empty() || cookie_path.ends_with('/') || rest.starts_with('/'))
+}
+
 /// Default cookie jar: in-memory only, no persistence. Cookies are stored per
 /// origin (`scheme://host:port`) and matched to requests via basic domain/path
 /// rules; `third_party_policy` governs cross-site behavior when `top_level` is
@@ -452,6 +482,29 @@ impl DefaultCookieJar {
 }
 
 impl DefaultCookieJar {
+    /// Whether `cookie`, set by `origin` over an insecure connection, would replace or shadow a
+    /// `Secure` one (RFC 6265bis §5.7 step 16). The paths are compared one way only: a cookie
+    /// for a path above the secure one's is let in, as the secure one still goes first.
+    fn overlays_secure_cookie(&self, origin: &str, cookie: &Cookie, now: i64) -> bool {
+        fn domain_of<'a>(origin: &'a str, cookie: &'a Cookie) -> Option<&'a str> {
+            cookie.domain.as_deref().or_else(|| bucket_host(origin))
+        }
+        let Some(domain) = domain_of(origin, cookie) else {
+            return false;
+        };
+        let path = cookie.path.as_deref().unwrap_or("/");
+        self.entries.iter().any(|(bucket_origin, bucket)| {
+            bucket.iter().any(|c| {
+                c.secure
+                    && c.name == cookie.name
+                    && c.expires.is_none_or(|exp| exp > now)
+                    && domain_of(bucket_origin, c)
+                        .is_some_and(|d| domain_matches(d, domain) || domain_matches(domain, d))
+                    && path_matches(path, c.path.as_deref().unwrap_or("/"))
+            })
+        })
+    }
+
     /// A jar read back from storage, held to the limits a jar built from
     /// `Set-Cookie` lines keeps. The file is outside the engine's control (an
     /// older build, another tool, damage), and the vault receives the whole jar
@@ -633,8 +686,6 @@ impl CookieJar for DefaultCookieJar {
             .rsplit_once('/')
             .map_or("/", |(a, _)| if a.is_empty() { "/" } else { a });
 
-        let bucket = self.entries.entry(origin.clone()).or_default();
-
         for header in headers.get_all("set-cookie") {
             // Use from_utf8 (not to_str) so that non-ASCII cookie values (e.g.
             // UTF-8 encoded characters) are accepted rather than silently dropped.
@@ -786,8 +837,15 @@ impl CookieJar for DefaultCookieJar {
                 continue;
             }
 
-            // Resolve expiry: Max-Age takes precedence over Expires (RFC 6265 §5.2).
             let now = OffsetDateTime::now_utc().unix_timestamp();
+            // Leave Secure cookies alone (§5.7 step 16): a host's cookies are shared between
+            // http and https, so anyone on the network path could otherwise replace, delete or
+            // shadow what https set.
+            if !cookie.secure && url.scheme() != "https" && self.overlays_secure_cookie(&origin, &cookie, now) {
+                continue;
+            }
+
+            // Resolve expiry: Max-Age takes precedence over Expires (RFC 6265 §5.2).
             cookie.expires = if let Some(ma) = max_age {
                 // Max-Age=0 (or negative) expires at the earliest representable time
                 // (RFC 6265bis §5.6.2).
@@ -803,26 +861,41 @@ impl CookieJar for DefaultCookieJar {
                     .map(|expires| expires.min(now + MAX_COOKIE_LIFETIME_SECS))
             };
 
+            // Cookies are unique by (name, domain, host-only, path) over the whole jar - RFC
+            // 6265bis §5.7 step 23 - so this one takes the place of its match in any bucket: a
+            // domain cookie is the same one whichever host set it, and a host-only cookie
+            // whichever scheme or port of its host did.
+            let is_same = |c: &Cookie| c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path;
+            let mut replaced_created_at: Option<i64> = None;
+            for (bucket_origin, bucket) in &mut self.entries {
+                // The match in this origin's own bucket is replaced in place below.
+                if *bucket_origin == origin || (cookie.domain.is_none() && !same_host(bucket_origin, &origin)) {
+                    continue;
+                }
+                bucket.retain(|c| {
+                    let replaced = is_same(c);
+                    if replaced {
+                        replaced_created_at = Some(replaced_created_at.map_or(c.created_at, |at| at.min(c.created_at)));
+                    }
+                    !replaced
+                });
+            }
+            let bucket = self.entries.entry(origin.clone()).or_default();
+
             // An expired cookie would be evicted as soon as it is stored (RFC 6265bis §5.7), so
             // it is not stored: it only deletes the cookie it matches. This covers Max-Age=0 and
             // a past Expires alike, and keeps a dead cookie from making a full origin evict a
-            // live one. Cookies are unique by (name, domain, path) - RFC 6265bis §5.6 - so only
-            // the exact match goes, not every same-named cookie in this origin.
+            // live one. Only the exact match goes, not every same-named cookie in this origin.
             if cookie.expires.is_some_and(|exp| exp <= now) {
-                bucket.retain(|c| !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path));
+                bucket.retain(|c| !is_same(c));
                 continue;
             }
 
-            // Cookies are unique by (name, domain, path) - RFC 6265bis §5.6.
             // On update, preserve the original creation time so path-based ordering
             // (RFC 6265bis §5.5) reflects when the cookie was *first* set.
-            if let Some(existing) = bucket
-                .iter_mut()
-                .find(|c| c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
-            {
-                let original_created_at = existing.created_at;
+            if let Some(existing) = bucket.iter_mut().find(|c| is_same(c)) {
+                cookie.created_at = replaced_created_at.map_or(existing.created_at, |at| at.min(existing.created_at));
                 *existing = cookie;
-                existing.created_at = original_created_at;
             } else {
                 // Per-origin cap: expired cookies go first (they are never sent
                 // again), then the oldest live one makes room, as browsers do.
@@ -842,14 +915,14 @@ impl CookieJar for DefaultCookieJar {
                     };
                     bucket.remove(oldest);
                 }
-                cookie.created_at = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+                cookie.created_at = replaced_created_at
+                    .unwrap_or_else(|| (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64);
                 bucket.push(cookie);
             }
         }
-        // A response that only deleted or was refused leaves no empty bucket behind.
-        if self.entries.get(&origin).is_some_and(Vec::is_empty) {
-            self.entries.remove(&origin);
-        }
+        // Neither a response that only deleted nor a cookie that moved here leaves an empty
+        // bucket behind.
+        self.entries.retain(|_, bucket| !bucket.is_empty());
         self.enforce_total_cap(OffsetDateTime::now_utc().unix_timestamp(), &origin);
     }
 
@@ -880,8 +953,9 @@ impl CookieJar for DefaultCookieJar {
         // Scan ALL origin buckets:
         // - Domain cookies (Some(domain)): send if request host matches the domain attribute,
         //   regardless of which origin set the cookie.
-        // - Host-only cookies (None domain): send only from the exact same origin (RFC 6265 §5.3,
-        //   "host-only-flag").
+        // - Host-only cookies (None domain): send only to the exact host that set them, on any
+        //   scheme and port (RFC 6265bis §5.8.3; §8.5 and §8.6: cookies are not isolated by
+        //   either).
         let mut matching: Vec<&Cookie> = self
             .entries
             .iter()
@@ -914,24 +988,13 @@ impl CookieJar for DefaultCookieJar {
                 match &cookie.domain {
                     Some(domain) => {
                         // Domain cookie: case-insensitive match against request host.
-                        let d = domain.cow_to_ascii_lowercase();
-                        host_lower == d || host_lower.ends_with(&format!(".{d}"))
+                        domain_matches(&host_lower, &domain.cow_to_ascii_lowercase())
                     }
-                    None => {
-                        // Host-only cookie: must originate from the exact same origin.
-                        *bucket_origin == origin.as_str()
-                    }
+                    // Host-only cookie: must originate from the exact same host.
+                    None => same_host(bucket_origin, &origin),
                 }
             })
-            .filter(|(_, cookie)| match &cookie.path {
-                // RFC 6265 §5.1.4 path-match.
-                Some(cookie_path) => {
-                    path == cookie_path
-                        || (path.starts_with(cookie_path.as_str())
-                            && (cookie_path.ends_with('/') || path[cookie_path.len()..].starts_with('/')))
-                }
-                None => true,
-            })
+            .filter(|(_, cookie)| cookie.path.as_deref().is_none_or(|p| path_matches(path, p)))
             .filter(|(_, cookie)| !cookie.secure || is_https)
             .map(|(_, c)| c)
             .collect::<Vec<_>>();
@@ -1069,6 +1132,149 @@ mod tests {
         assert!(same_site("::1", "[::1]"));
         assert!(same_site("LOCALHOST", "localhost"));
         assert!(same_site("EXAMPLE.com", "www.example.com"));
+    }
+
+    // ── One cookie per (name, domain, host-only, path) in the whole jar ───────
+
+    fn sent(jar: &DefaultCookieJar, to: &str) -> Option<String> {
+        jar.get_request_cookies(&url(to), None, SameSiteContext::SameSite)
+    }
+
+    /// RFC 6265bis §5.7 step 23: a domain cookie is the same cookie whichever host sets it.
+    #[test]
+    fn a_domain_cookie_is_replaced_from_another_host() {
+        let mut jar = DefaultCookieJar::new();
+        let (a, b) = (url("https://a.example.com/"), url("https://b.example.com/"));
+        jar.store_response_cookies(&a, &headers(&["sid=1; Domain=example.com; Path=/"]), None);
+        jar.store_response_cookies(&b, &headers(&["sid=2; Domain=example.com; Path=/"]), None);
+
+        assert_eq!(sent(&jar, "https://a.example.com/").as_deref(), Some("sid=2"));
+        assert_eq!(sent(&jar, "https://b.example.com/").as_deref(), Some("sid=2"));
+        assert_eq!(jar.cookies().unwrap().len(), 1);
+        assert_eq!(jar.entries.len(), 1, "no empty bucket is left behind");
+    }
+
+    /// A logout on one host deletes the domain cookie another host set.
+    #[test]
+    fn a_domain_cookie_is_deleted_from_another_host() {
+        let mut jar = DefaultCookieJar::new();
+        let (a, b) = (url("https://a.example.com/"), url("https://b.example.com/"));
+        jar.store_response_cookies(&a, &headers(&["sid=1; Domain=example.com; Path=/"]), None);
+        jar.store_response_cookies(&b, &headers(&["sid=; Domain=example.com; Path=/; Max-Age=0"]), None);
+
+        assert_eq!(sent(&jar, "https://a.example.com/"), None);
+        assert!(jar.entries.is_empty());
+    }
+
+    /// What differs in name, domain, host-only or path is another cookie, whoever sets it.
+    #[test]
+    fn a_cookie_of_another_host_domain_or_path_is_left_alone() {
+        let mut jar = DefaultCookieJar::new();
+        let (a, b) = (url("https://a.example.com/"), url("https://b.example.com/"));
+        let lines = [
+            "id=domain; Domain=example.com; Path=/",
+            "id=own; Domain=a.example.com; Path=/",
+            "id=host; Path=/",
+            "id=deep; Domain=example.com; Path=/deep",
+        ];
+        jar.store_response_cookies(&a, &headers(&lines), None);
+        jar.store_response_cookies(
+            &b,
+            &headers(&["id=b; Path=/", "other=b; Domain=example.com; Path=/"]),
+            None,
+        );
+        assert_eq!(jar.cookies().unwrap().len(), 6);
+        jar.store_response_cookies(&b, &headers(&["id=; Path=/; Max-Age=0"]), None);
+        assert_eq!(jar.cookies().unwrap().len(), 5, "only b's own host-only cookie goes");
+        assert!(sent(&jar, "https://a.example.com/").unwrap().contains("id=host"));
+    }
+
+    /// The replacement keeps the creation time of the cookie it replaces, which orders the header.
+    #[test]
+    fn a_cookie_replaced_from_another_host_keeps_its_creation_time() {
+        let mut jar = DefaultCookieJar::new();
+        let (a, b) = (url("https://a.example.com/"), url("https://b.example.com/"));
+        jar.store_response_cookies(&a, &headers(&["one=1; Domain=example.com; Path=/"]), None);
+        jar.store_response_cookies(&a, &headers(&["two=2; Domain=example.com; Path=/"]), None);
+        for (i, cookie) in jar.entries.values_mut().flatten().enumerate() {
+            cookie.created_at = 1000 + i as i64;
+        }
+        jar.store_response_cookies(&b, &headers(&["one=3; Domain=example.com; Path=/"]), None);
+        assert_eq!(sent(&jar, "https://a.example.com/").as_deref(), Some("one=3; two=2"));
+    }
+
+    /// §8.5 and §8.6: cookies give no isolation by port or by scheme, so a host-only cookie
+    /// is its host's.
+    #[test]
+    fn a_host_only_cookie_matches_on_the_host_alone() {
+        for host in ["example.com", "127.0.0.1", "[::1]"] {
+            let mut jar = DefaultCookieJar::new();
+            let page = url(&format!("http://{host}/"));
+            jar.store_response_cookies(&page, &headers(&["id=1; Path=/"]), None);
+            for to in ["https://H/", "http://H:8080/", "https://H:8443/"] {
+                let to = to.cow_replace("H", host);
+                assert_eq!(sent(&jar, &to).as_deref(), Some("id=1"), "{to}");
+            }
+            // One cookie still, when another port sets it.
+            let other = url(&format!("http://{host}:8080/"));
+            jar.store_response_cookies(&other, &headers(&["id=2; Path=/"]), None);
+            assert_eq!(sent(&jar, page.as_str()).as_deref(), Some("id=2"));
+        }
+        let mut jar = DefaultCookieJar::new();
+        jar.store_response_cookies(&url("http://example.com/"), &headers(&["id=1; Path=/"]), None);
+        assert_eq!(sent(&jar, "http://www.example.com/"), None);
+        assert_eq!(sent(&jar, "http://example.com.evil.test/"), None);
+    }
+
+    /// A `Secure` cookie set over https still does not go out over http.
+    #[test]
+    fn a_secure_host_only_cookie_stays_off_http() {
+        let mut jar = DefaultCookieJar::new();
+        jar.store_response_cookies(&url("https://example.com/"), &headers(&["id=1; Path=/; Secure"]), None);
+        assert_eq!(sent(&jar, "http://example.com/"), None);
+        assert_eq!(sent(&jar, "https://example.com:8443/").as_deref(), Some("id=1"));
+    }
+
+    /// §5.7 step 16: with one cookie per host, http could otherwise replace, delete or shadow
+    /// what https set as `Secure`. The spec's own example, and the deletion.
+    #[test]
+    fn an_insecure_response_does_not_overlay_a_secure_cookie() {
+        let (secure, plain) = (url("https://example.com/"), url("http://example.com/"));
+        let after = |set: &str, line: &str| {
+            let mut jar = DefaultCookieJar::new();
+            jar.store_response_cookies(&secure, &headers(&[set]), None);
+            jar.store_response_cookies(&plain, &headers(&[line]), None);
+            jar.cookies()
+                .unwrap()
+                .into_iter()
+                .map(|(_, c)| c.value)
+                .collect::<Vec<_>>()
+        };
+        let login = "a=safe; Path=/login; Secure";
+        for refused in [
+            "a=evil; Path=/login",
+            "a=evil; Path=/login/en",
+            "a=; Path=/login; Max-Age=0",
+            "a=evil; Path=/login; Domain=example.com",
+        ] {
+            assert_eq!(after(login, refused), ["safe"], "{refused}");
+        }
+        for taken in ["a=other; Path=/", "a=other; Path=/foo", "b=other; Path=/login"] {
+            assert_eq!(after(login, taken).len(), 2, "{taken}");
+        }
+        // One that is not Secure is anyone's on the host.
+        assert_eq!(after("a=plain; Path=/", "a=new; Path=/"), ["new"]);
+        // A subdomain's insecure cookie is held back by the parent's Secure domain cookie.
+        let mut jar = DefaultCookieJar::new();
+        jar.store_response_cookies(&secure, &headers(&["a=safe; Domain=example.com; Path=/; Secure"]), None);
+        jar.store_response_cookies(&url("http://www.example.com/"), &headers(&["a=evil; Path=/"]), None);
+        assert_eq!(sent(&jar, "https://www.example.com/").as_deref(), Some("a=safe"));
+        // An expired one protects nothing.
+        for cookie in jar.entries.values_mut().flatten() {
+            cookie.expires = Some(1);
+        }
+        jar.store_response_cookies(&plain, &headers(&["a=new; Path=/"]), None);
+        assert_eq!(sent(&jar, "http://example.com/").as_deref(), Some("a=new"));
     }
 
     // ── ThirdPartyCookiePolicy::Allow (default) ───────────────────────────────
