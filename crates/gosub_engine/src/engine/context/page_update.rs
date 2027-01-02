@@ -6,6 +6,7 @@ use super::{BrowsingContext, Frame, FrameContent, InputProvenance, PageWheel};
 use crate::engine::diagnostics::PageDiagnostics;
 use crate::fork_server::protocol::Effect;
 use crate::html::RenderConfiguration;
+use gosub_interface::script::ScriptError;
 
 /// One answer of the document half. It says what the document decided (content, effects,
 /// where it put the scroll); what the tab half asked meanwhile is told apart by the `acked` of
@@ -37,6 +38,8 @@ pub(super) enum PageUpdate {
     /// A wheel turn the page did not take (no dropdown or textarea under it): the page
     /// scrolls by it.
     WheelNotTaken(PageWheel),
+    /// What a script sent to the page evaluated to, or why it did not run to its end.
+    Script(Result<serde_json::Value, ScriptError>),
 }
 
 /// How soon a change of the page is to be drawn.
@@ -107,6 +110,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             }
             PageUpdate::Autofocused(moved) => self.page_notes.focus_moved |= moved,
             PageUpdate::WheelNotTaken(wheel) => self.page_notes.wheel.push(wheel),
+            PageUpdate::Script(result) => self.page_notes.scripts.push(result),
         }
     }
 

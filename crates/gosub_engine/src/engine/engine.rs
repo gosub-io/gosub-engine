@@ -10956,35 +10956,177 @@ mod tests {
 
     #[cfg(feature = "js")]
     #[tokio::test]
-    async fn a_script_that_outlives_its_page_answers_with_an_error() {
+    async fn a_script_on_a_page_is_ended_at_the_limit_set_after_the_load() {
         let (mut engine, mut events, tab) = script_tab(true).await;
-        load_html(&tab, &mut events, "<html><body><p>first</p></body></html>").await;
+        let set_limit = |ms| {
+            engine
+                .settings()
+                .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(ms))
+                .expect("setting");
+        };
+        // longer than `script_answer` waits
+        set_limit(600_000);
+        load_html(&tab, &mut events, "<html><body><script>1</script></body></html>").await;
+        set_limit(200);
 
-        tab.send(crate::events::TabCommand::ExecuteScript {
-            source: "const from = Date.now(); while (Date.now() - from < 1000) {} 'late'".to_owned(),
+        let (message, ..) = script_error(script_answer(&tab, &mut events, "for (;;) {}").await);
+        assert_eq!(message, "script execution was terminated");
+        assert_eq!(
+            script_value(script_answer(&tab, &mut events, "document.body.tagName").await),
+            serde_json::json!("BODY")
+        );
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// What `script_answer` says of values, errors and order holds on a page as on a tab without
+    /// a document, which runs its scripts another way.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn scripts_sent_to_a_page_answer_with_values_and_errors_in_order() {
+        use crate::events::TabCommand;
+        use serde_json::json;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient(
+                "scripting.heap_limit_bytes",
+                gosub_config::settings::Setting::UInt(32 * 1024 * 1024),
+            )
+            .expect("setting");
+        load_html(&tab, &mut events, "<html><body><p>page</p></body></html>").await;
+
+        let (message, line, column) = script_error(script_answer(&tab, &mut events, "var = 1").await);
+        assert!(message.starts_with("SyntaxError"), "{message}");
+        assert_eq!((line, column), (1, 5));
+        let (message, line, column) = script_error(script_answer(&tab, &mut events, "\n  missing()").await);
+        assert_eq!(message, "ReferenceError: missing is not defined");
+        assert_eq!((line, column), (2, 3));
+
+        for n in 0..20 {
+            tab.send(TabCommand::ExecuteScript { source: n.to_string() })
+                .await
+                .expect("send script");
+        }
+        // `script_answer` takes the first answer there is, which is not its own
+        let mut answers = vec![script_value(script_answer(&tab, &mut events, "'last'").await)];
+        for _ in 0..20 {
+            let answer = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Ok(answer @ EngineEvent::ScriptResult { .. }) = events.recv().await {
+                        return script_value(answer);
+                    }
+                }
+            });
+            answers.push(answer.await.expect("not every script answered"));
+        }
+        let mut expected: Vec<_> = (0..20).map(|n| json!(f64::from(n))).collect();
+        expected.push(json!("last"));
+        assert_eq!(answers, expected);
+
+        let hoard = "(function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()";
+        let (message, ..) = script_error(script_answer(&tab, &mut events, hoard).await);
+        assert_eq!(message, "script reached the heap limit");
+        let (message, ..) = script_error(script_answer(&tab, &mut events, "1 + 1").await);
+        assert_eq!(message, "the page's scripts were ended: they reached the heap limit");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A fragment navigation comes after the script sent before it, as after any other command
+    /// to the page.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_fragment_navigation_waits_for_the_script_sent_before_it() {
+        use crate::engine::script::test_gate;
+        use crate::events::{NavigationEvent, TabCommand};
+
+        const GATE: &str = "a-fragment-navigation-waits-for-the-script";
+        let _open = test_gate::OpenOnDrop(GATE);
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(&tab, &mut events, "<html><body><p id=x>page</p></body></html>").await;
+        tab.send(TabCommand::ExecuteScript {
+            source: format!("console.log('gate:{GATE}'); location.hash"),
         })
         .await
         .expect("send script");
-        tab.send(crate::events::TabCommand::LoadHtml {
+        tab.navigate("https://example.test/#x").await.expect("navigate");
+        // time for the navigation to be made, if it does not wait
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        test_gate::open(GATE);
+
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while seen.len() < 2 {
+                match events.recv().await {
+                    Ok(EngineEvent::ScriptResult { result, .. }) => seen.push(format!("script {result}")),
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Started { url, .. },
+                        ..
+                    }) => seen.push(format!("navigation {url}")),
+                    Ok(_) => {}
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the script and the navigation");
+        assert_eq!(seen, ["script \"\"", "navigation https://example.test/#x"]);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The errors come when the page is replaced: nobody waits for the script, which is held
+    /// until they are in, or for the one behind it.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_script_that_outlives_its_page_answers_with_an_error() {
+        use crate::engine::script::test_gate;
+        use crate::events::TabCommand;
+
+        const GATE: &str = "a-script-that-outlives-its-page";
+        let _open = test_gate::OpenOnDrop(GATE);
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(&tab, &mut events, "<html><body><p>first</p></body></html>").await;
+        // one that is answered is not answered again
+        assert_eq!(script_value(script_answer(&tab, &mut events, "1").await), 1.0);
+
+        for source in [format!("console.log('gate:{GATE}'); 'late'"), "'later'".to_owned()] {
+            tab.send(TabCommand::ExecuteScript { source })
+                .await
+                .expect("send script");
+        }
+        let held = tokio::time::timeout(Duration::from_secs(20), async {
+            while test_gate::waiting(GATE) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        held.await.expect("the first script runs");
+        tab.send(TabCommand::LoadHtml {
             html: "<html><body><p>next</p></body></html>".to_owned(),
             base_url: "https://example.test/next.html".into(),
         })
         .await
         .expect("load");
 
-        let answer = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                match events.recv().await {
-                    Ok(EngineEvent::ScriptResult { result, .. }) => return Ok(result),
-                    Ok(EngineEvent::JavaScriptError { message, .. }) => return Err(message),
-                    Ok(_) => continue,
-                    Err(e) => panic!("event stream closed: {e}"),
+        for _ in 0..2 {
+            let answer = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    match events.recv().await {
+                        Ok(EngineEvent::ScriptResult { result, .. }) => return Ok(result),
+                        Ok(EngineEvent::JavaScriptError { message, .. }) => return Err(message),
+                        Ok(_) => continue,
+                        Err(e) => panic!("event stream closed: {e}"),
+                    }
                 }
-            }
-        })
-        .await
-        .expect("no answer to the script");
-        assert_eq!(answer, Err("the page was replaced while the script ran".to_owned()));
+            })
+            .await
+            .expect("no answer while the script is held");
+            assert_eq!(answer, Err("the page was replaced while the script ran".to_owned()));
+        }
+        assert_eq!(test_gate::waiting(GATE), 1, "the script is still there");
+        test_gate::open(GATE);
 
         // the page that replaced it runs scripts as any other
         assert_eq!(

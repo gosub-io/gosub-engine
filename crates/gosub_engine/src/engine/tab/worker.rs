@@ -363,8 +363,10 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// Counts the documents this tab committed. A script that was sent under an earlier
     /// count ran in a page that is gone.
     script_page: u64,
-    /// Answers of the scripts that ran here, from the script thread, each with the page
-    /// it was sent to.
+    /// The scripts sent to the page's document half that it has not answered yet.
+    page_scripts_due: usize,
+    /// Answers of the scripts that ran here before there was a document, from the script thread,
+    /// each with the page it was sent to.
     local_script_replies: tokio::sync::mpsc::UnboundedSender<LocalScriptReply>,
     local_script_inbox: tokio::sync::mpsc::UnboundedReceiver<LocalScriptReply>,
     /// What the scripts of a page asked of the tab (`history.pushState`, `history.back()`),
@@ -652,6 +654,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             remote_script_inbox,
             remote_script_next: 0,
             script_page: 0,
+            page_scripts_due: 0,
             local_script_replies,
             local_script_inbox,
             script_asks,
@@ -1196,6 +1199,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         let thread =
                             adopt_pending(&mut self.pending_script, nav_id).unwrap_or_else(|| self.new_script_thread());
                         self.script = Some(Arc::clone(&thread));
+                        self.give_up_page_scripts();
                         self.document_in_renderer = false;
                         self.context.set_document(Arc::clone(&doc), thread);
                         self.context.set_document_referrer_policy(referrer_policy);
@@ -1213,6 +1217,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         self.script = None;
                         // a newer navigation's thread stays for when that one commits
                         drop(adopt_pending(&mut self.pending_script, nav_id));
+                        self.give_up_page_scripts();
                         self.document_in_renderer = true;
                         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
                         {
@@ -2388,8 +2393,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
         self.services.javascript_enabled && self.zone_context.config_store.get_bool("scripting.javascript_enabled")
     }
 
-    /// `TabCommand::ExecuteScript`. The script runs on the page's script thread; its result
-    /// goes out as an event when it has one, without holding up the tab.
+    /// `TabCommand::ExecuteScript`. The script runs on the page's script thread, in turn with
+    /// the other commands to the page; its result goes out as an event when it has one, without
+    /// holding up the tab.
     fn execute_script(&mut self, source: String) {
         use crate::engine::script;
 
@@ -2407,13 +2413,21 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
         };
 
+        let url = self.script_origin();
+        let limit = self.script_time_limit();
+        if self.context.page_on_thread() {
+            self.context.execute_script(source, url, limit);
+            self.page_scripts_due += 1;
+            return;
+        }
+
+        // a tab that shows no document yet: nothing to lend the script
         let origin = ScriptOrigin {
-            url: self.script_origin(),
+            url,
             line: 0,
             element: None,
             muted_errors: false,
         };
-        let limit = self.script_time_limit();
         let (finished, done) = oneshot::channel();
         let replies = self.local_script_replies.clone();
         let sent_to = self.script_page;
@@ -2433,6 +2447,14 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 tokio::spawn(async move { thread.watch(id, limit, done).await });
             }
             Err(e) => self.send_event(script_error_event(self.tab_id, e)),
+        }
+    }
+
+    /// Answer the scripts the document half has not, now that its page is replaced: nobody waits
+    /// for them to end.
+    fn give_up_page_scripts(&mut self) {
+        for _ in 0..std::mem::take(&mut self.page_scripts_due) {
+            self.send_event(script_event(self.tab_id, Err(page_replaced())));
         }
     }
 
@@ -2810,6 +2832,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.scroll.reset(x, y);
                 self.scroll_anim_last = None;
                 self.runtime.dirty = true;
+            }
+            for result in notes.scripts {
+                self.page_scripts_due = self.page_scripts_due.saturating_sub(1);
+                self.send_event(script_event(self.tab_id, result));
             }
             for wheel in notes.wheel {
                 let _ = self.wheel_scrolls_page(wheel);
@@ -5023,10 +5049,14 @@ fn local_script_event(
     page: u64,
     result: Result<serde_json::Value, ScriptError>,
 ) -> EngineEvent {
-    if sent_to != page {
-        let gone = crate::engine::script::unavailable("the page was replaced while the script ran");
-        return script_error_event(tab_id, gone);
-    }
+    script_event(tab_id, if sent_to == page { result } else { Err(page_replaced()) })
+}
+
+fn page_replaced() -> ScriptError {
+    crate::engine::script::unavailable("the page was replaced while the script ran")
+}
+
+fn script_event(tab_id: TabId, result: Result<serde_json::Value, ScriptError>) -> EngineEvent {
     match result {
         Ok(result) => EngineEvent::ScriptResult { tab_id, result },
         Err(e) => script_error_event(tab_id, e),

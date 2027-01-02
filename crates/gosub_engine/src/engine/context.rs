@@ -31,6 +31,7 @@ use gosub_interface::css3::{CssSystem, HoverFingerprints};
 use gosub_interface::document::Document as _;
 use gosub_interface::interaction::{InteractionSnapshot, InteractionState};
 use gosub_interface::node::{NodeType, QuirksMode};
+use gosub_interface::script::ScriptError;
 use gosub_render_pipeline::common::browser_state::{BrowserState, WireframeState};
 use gosub_render_pipeline::common::document::pipeline_doc::{GosubDocumentAdapter, PipelineDocument};
 // The form tests reach it through `super::*`; hit testing itself moved to `input`.
@@ -986,6 +987,13 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             self.seq = seq;
         }
         true
+    }
+
+    /// Run `source` as a script of the page, named after `url` and ended when it runs longer than
+    /// `limit`; the answer comes as a note ([`PageNotes::scripts`]). Only with a document half
+    /// to run it ([`Self::page_on_thread`]): without one nothing is answered.
+    pub(crate) fn execute_script(&mut self, source: String, url: String, limit: std::time::Duration) {
+        self.send_page(PageCommand::ExecuteScript { source, url, limit });
     }
 
     /// [`Self::send_page`] for what only this process can hand over.
@@ -3735,6 +3743,9 @@ pub(crate) struct PageNotes {
     /// The scroll moved to where the document half put the page
     /// ([`BrowsingContext::scroll_xy`]).
     pub scroll_moved: bool,
+    /// The answers of scripts sent to the page ([`BrowsingContext::execute_script`]), in the
+    /// order they were sent.
+    pub scripts: Vec<Result<serde_json::Value, ScriptError>>,
 }
 
 /// A wheel turn offered to the page ([`BrowsingContext::page_wheel`]), in page pixels, as the
@@ -9318,7 +9329,7 @@ mod tests {
             }
         }
 
-        /// A script sent to the page's thread (ExecuteScript) is lent the document half's
+        /// A script the thread runs on its own, as it does a timer, is lent the document half's
         /// document to change, also once a render shares it: the change is news for the tab
         /// half, which has the page rendered again.
         #[cfg(feature = "js")]
@@ -9767,6 +9778,52 @@ mod tests {
             })
             .await;
             assert_eq!(held.as_deref(), Some("late"));
+        }
+
+        /// A script is run in turn with the other commands, on the document half's document, and
+        /// its answer comes with what it changed.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_script_answers_in_turn_with_the_other_commands() {
+            use serde_json::json;
+            let limit = std::time::Duration::from_secs(10);
+            let (mut ctx, _thread) = with_scripts("<div id=a style='height: 5000px'>one</div>");
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+
+            let run = |ctx: &mut Ctx, source: &str| {
+                ctx.execute_script(source.to_owned(), "http://test.local/a".to_owned(), limit);
+            };
+            run(&mut ctx, "scrollY");
+            // within what is rasterized already
+            ctx.set_scroll(0.0, 50.0);
+            run(&mut ctx, "scrollY");
+            run(&mut ctx, "nope()");
+            settle(&mut ctx).await;
+            assert!(!ctx.page_needs_render(), "they changed nothing");
+            run(&mut ctx, "document.getElementById('a').textContent = 'two'");
+            run(&mut ctx, "new Error('x').stack.includes('http://test.local/a:1')");
+            settle(&mut ctx).await;
+
+            assert!(ctx.page_needs_render());
+            let notes = ctx.take_page_notes();
+            assert!(notes.dirty);
+            let answers: Vec<_> = notes
+                .scripts
+                .into_iter()
+                .map(|answer| answer.map_err(|e| e.message))
+                .collect();
+            assert_eq!(
+                answers,
+                [
+                    Ok(json!(0.0)),
+                    Ok(json!(50.0)),
+                    Err("ReferenceError: nope is not defined".to_owned()),
+                    Ok(json!("two")),
+                    Ok(json!(true)),
+                ]
+            );
         }
 
         /// A script after the render that changes nothing leaves the render as it is.

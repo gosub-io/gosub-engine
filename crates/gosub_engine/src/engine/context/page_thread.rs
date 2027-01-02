@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 static SETUPS: AtomicU64 = AtomicU64::new(0);
 
 /// The answer to one posted task, or news nothing posted asked for: a script the thread ran on
-/// its own (a timer, ExecuteScript) changed the document.
+/// its own (a timer) changed the document.
 pub(super) struct PageReply {
     /// The number of the last post the document half took: the one this answers, or for news
     /// the one it comes after.
@@ -45,9 +45,9 @@ struct Resident<C: RenderConfiguration> {
 }
 
 /// What a thread that holds a document half of `C` lends a script it runs on its own
-/// (ExecuteScript, a timer): the document half it holds, whichever set-up put it there, or
-/// nothing before one is there. What the script changed goes to the tab half as news. A thread
-/// that holds something else is a bug: the script is not run, and fails.
+/// (a timer, a script queued before there was a page): the document half it holds, whichever
+/// set-up put it there, or nothing before one is there. What the script changed goes to the tab
+/// half as news. A thread that holds something else is a bug: the script is not run, and fails.
 pub(crate) fn lender<C: RenderConfiguration>() -> Lender {
     Box::new(|slot, run| match slot.as_mut() {
         None => run(Lent::default()),
@@ -779,6 +779,11 @@ mod tests {
                 color_scheme: gosub_css3::media_query::ColorScheme::Dark,
                 reduced_motion: gosub_css3::media_query::ReducedMotion::Reduce,
             }),
+            PageCommand::ExecuteScript {
+                source: "1 + 1".to_owned(),
+                url: "http://test.local/".to_owned(),
+                limit: std::time::Duration::from_millis(200),
+            },
             PageCommand::DevicePixelRatio(Some(2.0)),
             PageCommand::Scroll { x: 3.0, y: 40.5 },
             PageCommand::ScrollScale(2.0),
@@ -853,6 +858,7 @@ mod tests {
             PageCommand::FlushAutofocus => 19,
             PageCommand::Diagnostics => 20,
             PageCommand::Preferences(_) => 21,
+            PageCommand::ExecuteScript { .. } => 22,
         }
     }
 
@@ -865,7 +871,7 @@ mod tests {
         let mut seen: Vec<_> = commands.iter().map(variant).collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen, (0..22).collect::<Vec<_>>(), "each variant");
+        assert_eq!(seen, (0..23).collect::<Vec<_>>(), "each variant");
         for command in commands {
             assert_eq!(format!("{:?}", over_the_wire(&command)), format!("{command:?}"));
         }
