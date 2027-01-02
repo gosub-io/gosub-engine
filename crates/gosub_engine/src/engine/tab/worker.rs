@@ -132,9 +132,8 @@ enum HtmlSource {
     Spooled(crate::net::Spool),
 }
 
-/// Stream a response body to `path`, emitting `DownloadProgress` roughly every 256 KiB
-/// and `DownloadFinished` once the file is fully written. `created` is set as `path` becomes
-/// this download's file, so a cancel removes only what it wrote.
+/// Stream a response body to `file`, the open file at `path`, emitting `DownloadProgress`
+/// roughly every 256 KiB. Returns the size once the file is fully written.
 #[allow(clippy::too_many_arguments)]
 async fn stream_to_file(
     id: crate::engine::events::DownloadId,
@@ -144,19 +143,13 @@ async fn stream_to_file(
     peek_buf: crate::engine::types::PeekBuf,
     shared: Arc<crate::net::SharedBody>,
     path: &std::path::Path,
-    created: &std::sync::atomic::AtomicBool,
-) -> anyhow::Result<()> {
+    file: &mut tokio::fs::File,
+) -> anyhow::Result<u64> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const REPORT_EVERY: u64 = 256 * 1024;
     // Lossless: the body waits for the disk rather than dropping this reader.
     let mut reader = crate::net::SharedBody::combined_reader_lossless(peek_buf, shared);
-    // Before the create, not after: it runs on a blocking thread, so a cancel can drop this
-    // future with the file already made (and an old one truncated).
-    created.store(true, std::sync::atomic::Ordering::Relaxed);
-    let mut file = tokio::fs::File::create(path)
-        .await
-        .with_context(|| format!("create {}", path.display()))?;
     let mut received: u64 = 0;
     let mut last_reported: u64 = 0;
     let mut buf = vec![0u8; 64 * 1024];
@@ -180,13 +173,43 @@ async fn stream_to_file(
         }
     }
     file.flush().await.context("flush")?;
-    let _ = event_tx.send(EngineEvent::DownloadFinished {
-        tab_id,
-        id,
-        path: path.to_path_buf(),
-        received_bytes: received,
-    });
-    Ok(())
+    Ok(received)
+}
+
+/// Write a fetched body to `file`, the open file at `path`, and return its size.
+async fn write_download(
+    id: crate::engine::events::DownloadId,
+    tab_id: TabId,
+    event_tx: &crate::engine::types::EventChannel,
+    result: FetchResult,
+    path: &std::path::Path,
+    file: &mut tokio::fs::File,
+) -> anyhow::Result<u64> {
+    use tokio::io::AsyncWriteExt;
+
+    match result {
+        FetchResult::Stream { meta, peek_buf, shared } => {
+            stream_to_file(id, tab_id, event_tx, meta.content_length, peek_buf, shared, path, file).await
+        }
+        FetchResult::Buffered { body, .. } => {
+            // Buffered mode: the body is complete, so progress is a single report
+            // (keeps the shell's event sequence uniform with a streaming future).
+            let size = body.len() as u64;
+            let _ = event_tx.send(EngineEvent::DownloadProgress {
+                tab_id,
+                id,
+                received_bytes: size,
+                total_bytes: Some(size),
+            });
+            file.write_all(&body)
+                .await
+                .with_context(|| format!("write {}", path.display()))?;
+            file.flush().await.context("flush")?;
+            Ok(size)
+        }
+        // Not reached: the caller returns on it, before the file is made.
+        FetchResult::Error(e) => Err(anyhow!("{e}")),
+    }
 }
 
 /// Minimal scope guard: runs `f` on drop. Used where a task must clean up on every exit
@@ -1692,6 +1715,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             let cancel = tokio_util::sync::CancellationToken::new();
             let cancelled = cancel.clone();
             let task = spawn_named("tab-download-place", async move {
+                let spool_ended = body.ended();
                 // Cancellable until the body is all written: dropping the spool stops the
                 // writing and removes its temp file. Placement, once begun, finishes.
                 let written = tokio::select! {
@@ -1708,6 +1732,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         body.finish().await
                     } => written,
                     _ = cancelled.cancelled() => {
+                        spool_ended.await;
                         let _ = event_tx.send(EngineEvent::DownloadCancelled { tab_id, id });
                         return;
                     }
@@ -1799,88 +1824,71 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let cancel = tokio_util::sync::CancellationToken::new();
         let cancelled = cancel.clone();
         let fetch_cancel = cancel.child_token();
-        let cancel_tx = self.zone_context.event_tx.clone();
-        let partial = target_path.clone();
-        // Set once the target is this download's file. A cancel before then (while the
-        // request is submitted, or waiting for headers) leaves whatever was at the path.
-        let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let wrote = created.clone();
         let task = spawn_named("tab-download", async move {
-            tokio::select! {
-                // First: a cancel also ends the stream with an error, which is no failed download.
-                biased;
-                // The fetch is cancelled with it; what was written so far goes.
-                _ = cancelled.cancelled() => {
-                    if created.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _ = tokio::fs::remove_file(&partial).await;
-                    }
-                    let _ = cancel_tx.send(EngineEvent::DownloadCancelled { tab_id, id });
+            // Set once the target is this download's file: a cancel before then leaves whatever
+            // was at the path.
+            let mut created = false;
+            let saved = async {
+                // Remove the routing entry however the download ends.
+                let _cleanup = scopeguard(move || {
+                    reference_map.write().remove(&reference);
+                });
+
+                let fetch = async {
+                    let (_handle, rx) = submit_to_io(zone_id, Some(tab_id), req, io_tx, Some(fetch_cancel))
+                        .await
+                        .context("submit failed")?;
+                    rx.await.map_err(|_| anyhow!("fetch channel closed"))
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = cancelled.cancelled() => return Err(anyhow!("cancelled")),
+                    result = fetch => result?,
+                };
+                let meta = match &result {
+                    FetchResult::Stream { meta, .. } | FetchResult::Buffered { meta, .. } => meta,
+                    FetchResult::Error(e) => return Err(anyhow!("{e}")),
+                };
+                if meta.status != 200 {
+                    return Err(anyhow!("HTTP {} {}", meta.status, meta.status_text));
                 }
-                _ = async move {
-                    // Remove the routing entry however the download ends.
-                    let _cleanup = scopeguard(move || {
-                        reference_map.write().remove(&reference);
-                    });
 
-                    let fail = |error: String| {
-                        let _ = event_tx.send(EngineEvent::DownloadFailed { tab_id, id, error });
-                    };
-
-                    let result = match submit_to_io(zone_id, Some(tab_id), req, io_tx, Some(fetch_cancel)).await {
-                        Ok((_handle, rx)) => match rx.await {
-                            Ok(result) => result,
-                            Err(_) => return fail("fetch channel closed".into()),
-                        },
-                        Err(e) => return fail(format!("submit failed: {e}")),
-                    };
-
-                    match result {
-                        FetchResult::Stream { meta, peek_buf, shared } => {
-                            if meta.status != 200 {
-                                return fail(format!("HTTP {} {}", meta.status, meta.status_text));
-                            }
-                            if let Err(e) = stream_to_file(
-                                id,
-                                tab_id,
-                                &event_tx,
-                                meta.content_length,
-                                peek_buf,
-                                shared,
-                                &target_path,
-                                &wrote,
-                            )
-                            .await
-                            {
-                                fail(e.to_string());
-                            }
-                        }
-                        FetchResult::Buffered { meta, body } => {
-                            if meta.status != 200 {
-                                return fail(format!("HTTP {} {}", meta.status, meta.status_text));
-                            }
-                            // Buffered mode: the body is complete, so progress is a single report
-                            // (keeps the shell's event sequence uniform with a streaming future).
-                            let _ = event_tx.send(EngineEvent::DownloadProgress {
-                                tab_id,
-                                id,
-                                received_bytes: body.len() as u64,
-                                total_bytes: Some(body.len() as u64),
-                            });
-                            wrote.store(true, std::sync::atomic::Ordering::Relaxed);
-                            if let Err(e) = tokio::fs::write(&target_path, &body).await {
-                                return fail(format!("write {}: {e}", target_path.display()));
-                            }
-                            let _ = event_tx.send(EngineEvent::DownloadFinished {
-                                tab_id,
-                                id,
-                                path: target_path,
-                                received_bytes: body.len() as u64,
-                            });
-                        }
-                        FetchResult::Error(e) => fail(e.to_string()),
-                    }
-                } => {}
+                // Not stopped by a cancel: the file is made on a blocking thread, which goes on
+                // when this future is dropped, and could make it after a cancel removed it.
+                let mut file = tokio::fs::File::create(&target_path)
+                    .await
+                    .with_context(|| format!("create {}", target_path.display()))?;
+                created = true;
+                tokio::select! {
+                    biased;
+                    _ = cancelled.cancelled() => Err(anyhow!("cancelled")),
+                    written = write_download(id, tab_id, &event_tx, result, &target_path, &mut file) => written,
+                }
             }
+            .await;
+
+            let event = match saved {
+                Ok(received_bytes) => EngineEvent::DownloadFinished {
+                    tab_id,
+                    id,
+                    path: target_path,
+                    received_bytes,
+                },
+                // A cancel also ends the fetch and its stream with an error, and that can be
+                // seen before the cancel is.
+                Err(_) if cancelled.is_cancelled() => {
+                    if created {
+                        let _ = tokio::fs::remove_file(&target_path).await;
+                    }
+                    EngineEvent::DownloadCancelled { tab_id, id }
+                }
+                Err(e) => EngineEvent::DownloadFailed {
+                    tab_id,
+                    id,
+                    error: format!("{e:#}"),
+                },
+            };
+            let _ = event_tx.send(event);
         });
         self.track_download(id, cancel, task);
     }
