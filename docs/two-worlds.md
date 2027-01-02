@@ -1,6 +1,6 @@
-# The two worlds: interface DOM vs. pipeline document
+# The two worlds: the DOM and the pipeline's view of it
 
-The most confusing architectural fact in this workspace, stated up front: **there are two parallel document/style models.** One is where parsing happens, the other is what the renderer consumes; they are different types in different crates and meet at exactly one adapter. This page explains what each world is, where the seam between them sits, and which code runs when.
+There is **one document**: the DOM the HTML parser builds and scripts change. The render pipeline does not use its types. It reads the DOM through an adapter, which answers in the pipeline's own types and adds the boxes CSS generates. So there are two sets of document types, in different crates, but not two documents to keep in sync. This page explains what each side is, where the seam between them sits, and which code runs when.
 
 > **Layout is no longer part of the split.** This page used to describe *three* duplicated concerns — document, style, *and* layout — because `gosub_taffy` implemented the interface-world layout traits and shipped its own `TaffyLayouter` alongside the pipeline's. Both are gone: the crate was removed, and with it the now-unimplemented `gosub_interface::layout` / `HasLayouter` traits. There is exactly one layouter, and it lives in the pipeline.
 
@@ -20,11 +20,11 @@ This is the world where **parsing happens**. When a tab loads a page, the engine
 
 ## World 2: the pipeline world (rendering)
 
-`gosub_render_pipeline` — everything documented under [render-pipeline/](render-pipeline/README.md) — has its **own, self-contained document model** under `src/common/document/`:
+`gosub_render_pipeline` (everything documented under [render-pipeline/](render-pipeline/README.md)) has its **own document types** under `src/common/document/`: `Node`, `NodeType` and `ElementData` in `node.rs`. They are a view, not a second tree. `PipelineDocument::get_node_by_id` builds a `Node` from the DOM each time it is asked for one, and the `RenderTree` stores node ids, not nodes. Changing a `Node` does not change the document.
 
--   its own `Node` / `NodeType` / element data (`node.rs`).
+It has no style model of its own. Style is `gosub_interface::style::ComputedStyle`, a typed struct with one field per property the pipeline reads, built once per element by the CSS crate. HTML presentational attributes are not its business either: `bgcolor`, `width`, `cellspacing` and `cellpadding` are mapped to CSS declaration text by the HTML crate (`Document::presentational_hints`, implemented in `gosub_html5`) and cascaded by the CSS crate like any other author-level declaration.
 
-It no longer owns a style model, and it no longer handles HTML presentational attributes: `bgcolor`, `width`, `cellspacing` and `cellpadding` are mapped to CSS declaration text by the HTML crate (`Document::presentational_hints`, implemented in `gosub_html5`) and cascaded by the CSS crate like any other author-level declaration. Style is `gosub_interface::style::ComputedStyle`, a typed struct with one field per property the pipeline reads, built once per element by the CSS crate. The pipeline's `Node` does not implement `gosub_interface` traits, which is what makes the pipeline independently testable — its unit tests build documents from pipeline types directly, without an HTML parser or CSS engine in sight.
+The library depends on neither `gosub_html5` nor `gosub_css3`, only on the `gosub_interface` traits. Its tests do use both: they parse HTML with `html_compile` and go through the same adapter as the engine.
 
 The pipeline also owns the **only** layouter in the workspace: `layouter/taffy.rs`'s `TaffyLayouter`, behind the pipeline-local `CanLayout` trait (documented in [render-pipeline/layout.md](render-pipeline/layout.md)), plus its `gosub_lattice` table bridge in `layouter/table.rs`. There is no counterpart in world 1 anymore, so a search for `TaffyLayouter` now has exactly one answer.
 
@@ -32,21 +32,26 @@ The pipeline also owns the **only** layouter in the workspace: `layouter/taffy.r
 
 The two worlds meet in one file: [`common/document/pipeline_doc.rs`](../crates/gosub_render_pipeline/src/common/document/pipeline_doc.rs).
 
-**`PipelineDocument`** is the narrow trait the whole pipeline consumes: tree navigation (`root`/`children`/`parent`), node classification (`node_kind`/`tag_name`), and style — `computed_style(id) -> Arc<ComputedStyle>`, one struct in which every field already holds a value: the element's own, the one it inherited, or the property's initial. A `declared` set on the side answers the separate question of whether the element's own cascade said anything about a property, which a handful of readers need.
+**`PipelineDocument`** is the narrow trait the whole pipeline consumes. `GosubDocumentAdapter` is its only implementation. It covers tree navigation (`root`/`children`/`parent`), node classification (`node_kind`/`tag_name`), and style: `computed_style(id) -> Arc<ComputedStyle>`, one struct in which every field already holds a value: the element's own, the one it inherited, or the property's initial. A `declared` set on the side answers the separate question of whether the element's own cascade said anything about a property, which a handful of readers need.
 
-**`GosubDocumentAdapter<C: HasDocument>`** implements that trait over an `Arc<C::Document>` from world 1. It is where all the translation lives:
+**`GosubDocumentAdapter<C: HasDocument>`** implements that trait over an `Arc<C::Document>` from world 1. It is where the two sides are joined:
 
 -   **Lazy computed styles**: on first `computed_style` for a node, the adapter runs world 1's CSS selector matching (`C::CssSystem`), caches the resulting property map, and converts it into a `ComputedStyle` against the parent's. Nothing is computed for nodes the pipeline never asks about. The map is kept alongside the struct: the cascade's own questions (custom-property scope, which origin won a declaration) and `getComputedStyle` still read it.
 -   **Value translation**: `CssPropertyMap::computed_style` in gosub_css3 is the one place a CSS value becomes a typed field — colours, display keywords, lengths, grid track lists.
 -   **Inline styles**: the `style=""` attribute is an ordinary stylesheet at inline specificity, cascaded by the CSS crate like any other.
--   **Generated content**: `::before` / `::after` have no DOM node, so the adapter mints *synthetic* `NodeId`s (bit-encoded: flag + role + owner id) and materializes pseudo-boxes lazily. The rest of the pipeline treats them as ordinary nodes.
--   **Invalidation**: `invalidate_style_for_nodes` / `clear_style_cache` let hover repaints re-run selector matching (`:hover`) for just the affected nodes.
+-   **Generated boxes**: `::before`, `::after` and `::marker` have no DOM node, and neither do the anonymous boxes CSS puts around stray table parts. The adapter gives them *synthetic* `NodeId`s (bit-encoded: flag bits + the id of the owner or first member) and builds them lazily. The rest of the pipeline treats them as ordinary nodes.
+-   **Invalidation**: `clear_style_cache` drops every cached style, `invalidate_style_for_nodes` only those of the named nodes. Their descendants' styles go too when an inherited custom property changed, but not when only another inherited value did, such as `color`: the descendants then keep the old value. A caller that changes one of those has to name the descendants as well, or clear the cache.
 
-The handoff happens in `gosub_engine`'s pipeline entry points (`crates/gosub_engine/src/engine/context.rs`): each rebuild wraps the parsed document in a fresh adapter and hands it to the pipeline's render-tree builder:
+The engine keeps the adapter, and with it the style cache, across frames. In process it sits on `DocumentState` (`crates/gosub_engine/src/engine/context/document.rs`), in a renderer process on `RetainedPage` (`fork_server/renderer.rs`). Two things can make it out of date:
+
+-   **A script changes what the page shows.** While a render holds the document, the script writes to a copy, which then takes the document's place. `DocumentState` drops the adapter, and the next pass makes a new one from the new document (`lend`).
+-   **The document is the same but its styles are not**, because of `:hover`, say, or a new viewport size. The adapter stays and the styles have to be invalidated. `DocumentState` does that from the accumulated damage, before each rebuild (`invalidate_damaged_styles`). A change that is not in the damage paints with the old styles.
+
+A rebuild hands the adapter to the pipeline's render-tree builder:
 
 ``` rust
-let adapter = GosubDocumentAdapter::<C>::new(doc);   // world 1 in, world 2 out
-let mut render_tree = RenderTree::new(Arc::new(adapter));
+let adapter = self.prepare_adapter()?;            // the kept one, or a new one
+let mut render_tree = RenderTree::new(adapter);   // world 2 from here on
 ```
 
 Everything upstream of that line is world 1; everything downstream is world 2.
@@ -63,17 +68,24 @@ Everything upstream of that line is world 1; everything downstream is world 2.
                                                   │   layouter/taffy.rs (the only layouter)
 ```
 
-## Duplications to be aware of
+## What each side calls it
 
 | Concept | World 1 | World 2 |
 |---------|---------|---------|
-| Document model | `C::Document` — the arena DOM | own `Node`/`NodeType` under `common/document/` |
-| Style representation | `CssSystem` property maps; general | `ComputedStyle`, one typed field per property; closed, render-oriented |
-| Node identity | `gosub_shared::node::NodeId` | same `NodeId`, plus synthetic pseudo-element ids |
+| Document | `C::Document`, the arena DOM: the only stored document tree | `Node`/`NodeType` under `common/document/`, built from the DOM on request |
+| Style | `CssSystem` property maps; general | `ComputedStyle`, built from the map; one typed field per property |
+| Node identity | `gosub_shared::node::NodeId` | same `NodeId`, plus synthetic ids for generated boxes |
 | Layout | *(none)* | `layouter/taffy.rs`, `CanLayout`, `PipelineTableTree` |
 
 Layout is listed only to head off an old assumption: `gosub_interface` has **no** layout contract. `layout.rs` (`Layouter<C>`, `LayoutTree<C>`, `LayoutNode`, `LayoutCache`, `Layout`, `TextLayout`/`HasTextLayout`) and the `HasLayouter` view were removed once `gosub_taffy` — their only implementor — went away. Adding or swapping a layouter today means implementing the pipeline's `CanLayout`.
 
-## Why it is this way (and where it might go)
+## Why it is this way
 
-The trade is isolation versus duplication. Owning its document model lets the pipeline be developed and tested without routing every experiment through the full parse/cascade machinery, and gives the painter closed enums it can match on exhaustively; the cost is a conversion on every rebuild and one place to teach about any new CSS property — a field on `ComputedStyle` and the arm that fills it. The style half of the duplication is gone: the conversion lives in gosub_css3 and answers to `gosub_interface::style`, so there is no second property table, no second inheritance walk and no second parser of the `style` attribute.
+The pipeline needs a tree the DOM does not have: shadow trees flattened, generated boxes added, `display` known. The adapter is the one place that makes it, so the layouter and the painter do not each work it out, and the DOM holds no boxes that are not in the document.
+
+The cost is small but real:
+
+-   `get_node_by_id` copies the text or the attributes of the node on every call. Code that needs one answer should ask for that (`node_kind`, `tag_name`, `attribute`, `computed_style`).
+-   A new CSS property needs a field on `ComputedStyle` and the arm that fills it, in `gosub_css3`.
+
+There is no second property table, no second inheritance walk and no second parser of the `style` attribute.
