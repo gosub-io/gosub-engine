@@ -175,6 +175,11 @@ fn referrer_policy(doc: &dyn DomTree, id: NodeId) -> Option<String> {
     attribute(doc, id, "referrerpolicy")
 }
 
+/// Whether `id` has an activation behavior, if only one that does nothing.
+pub(crate) fn activates(doc: &dyn DomTree, id: NodeId) -> bool {
+    kind(doc, id).is_some()
+}
+
 /// What activation behavior `id` has, if any. A disabled input has none; a button always has
 /// one, if only one that does nothing.
 fn kind(doc: &dyn DomTree, id: NodeId) -> Option<Kind> {

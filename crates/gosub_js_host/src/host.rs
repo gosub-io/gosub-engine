@@ -4721,6 +4721,32 @@ pub(crate) mod tests {
             );
         }
 
+        /// What is in a disabled button still does what a click on it does: only the button is
+        /// disabled.
+        #[test]
+        fn a_click_by_the_user_follows_a_link_in_a_disabled_button() {
+            let mut host = lending_host();
+            let mut doc = parse(
+                "<button disabled><a href='/x'><span id=in>x</span></a><b id=text>y</b></button>\
+                 <a href='/y'><button disabled><i id=out>z</i></button></a>",
+            );
+            for (target, done) in [("in", true), ("text", false), ("out", false)] {
+                let click = MouseInput {
+                    kind: "click",
+                    target: doc.node_by_dom_id_in(NodeId::root(), &target.into()).unwrap(),
+                    button: 0,
+                    client_x: 1.0,
+                    client_y: 1.0,
+                    detail: 1,
+                };
+                assert_eq!(
+                    host.dispatch_mouse_with(&click, to_change(&mut doc)),
+                    Ok(done),
+                    "{target}"
+                );
+            }
+        }
+
         #[test]
         fn a_mouse_event_from_the_engine_is_trusted_and_says_when_it_was_canceled() {
             let mut host = lending_host();

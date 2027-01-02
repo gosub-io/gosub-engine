@@ -320,7 +320,8 @@ pub struct EventData<R: Runtime> {
     dispatching: Cell<bool>,
     /// Fired by the engine for what the user did, not by a script.
     pub(crate) trusted: Cell<bool>,
-    /// A disabled control was in the path of this click of the user's. Such a click is not
+    /// A disabled control was in the path of this click of the user's, and nothing in the control
+    /// has an activation behavior (a link does). Such a click is not
     /// dispatched on the control (HTML 4.10.19.5), nor on what is around it, as browsers agreed
     /// on (whatwg/html#2368); what is in the control still gets it.
     stopped: Cell<bool>,
@@ -1171,7 +1172,9 @@ fn path<'s, R: Runtime>(
             let disabled = |step: &Step| step.node.is_some_and(|node| disabled_control(doc, node));
             if let Some(at) = steps.iter().position(disabled) {
                 steps.truncate(at);
-                data.stopped.set(true);
+                // a link in a disabled button is still followed
+                let activates = |step: &Step| step.node.is_some_and(|node| activation::activates(doc, node));
+                data.stopped.set(!steps.iter().any(activates));
             }
         }
         let clear = clears_targets(doc, &steps);
