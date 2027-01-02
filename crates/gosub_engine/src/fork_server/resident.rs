@@ -1,7 +1,7 @@
 //! The resident renderer: a forked, confined child that stays alive and
-//! renders for every tab of one (zone, site) until its last tab closes.
+//! renders for one tab until it closes or leaves the site.
 //!
-//! Each tab's page is retained after `Navigate` (see
+//! The tab's page is retained after `Navigate` (see
 //! [`renderer::RetainedPage`]), so a `Scroll` only tiles, paints and
 //! rasterizes what came into the raster window - no parse, no layout.
 
@@ -22,13 +22,6 @@ use std::sync::Arc;
 /// Decoded media a resident renderer keeps between pages. Above this, a new
 /// page starts with an empty media cache; the broker still holds the bytes.
 const MEDIA_CACHE_BUDGET: usize = 64 * 1024 * 1024;
-
-/// Retained pages one renderer holds at once. A heavy site with many tabs
-/// would otherwise stack a laid-out page per tab until the process's memory
-/// limit kills it; past the cap the least recently used tab's page is let go
-/// of, and its next scroll comes back empty - which makes the broker render
-/// it afresh.
-const MAX_RETAINED_PAGES: usize = 3;
 
 /// The longest one request may run before this process ends itself with
 /// `SIGALRM`. The broker gives up on a render well before (and replaces the
@@ -78,21 +71,15 @@ pub fn serve<C: RenderConfiguration>(
     let link = Arc::new(Mutex::new(link));
     forked_loader.connect(Arc::clone(&link));
     let fonts: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(fonts));
-    let _ = label; // the pool's key; the process is named after itself
+    let _ = label; // the site; the process is named after itself
     let comm = comm();
 
     let mut pages: HashMap<String, RetainedPage<C>> = HashMap::new();
-    // The media store's partition for each tab's document: the store is shared by every tab
-    // of the site, and one document's answer for a URL is not another's.
+    // The media store's partition for each tab's document: the store outlives a document, and
+    // one document's answer for a URL is not another's.
     let mut documents: HashMap<String, u64> = HashMap::new();
     // The script host of each tab's document, for as long as its page is retained.
     let mut scripts: HashMap<String, PageScripts> = HashMap::new();
-    // Tab names, most recently used last; parallel to `pages`.
-    let mut recent: Vec<String> = Vec::new();
-    let touch = |recent: &mut Vec<String>, tab: &str| {
-        recent.retain(|t| t != tab);
-        recent.push(tab.to_string());
-    };
     loop {
         let request = link.lock().recv::<ToRenderer>();
         let request = match request {
@@ -101,22 +88,12 @@ pub fn serve<C: RenderConfiguration>(
             Err(_) => gosub_sandbox::exit_now(0),
         };
         // Armed per request, not per process: a resident lives as long as
-        // its site's tabs, so only the work in flight is bounded.
+        // its tab stays on the site, so only the work in flight is bounded.
         if gosub_sandbox::arm_deadline(REQUEST_DEADLINE).is_err() {
             gosub_sandbox::exit_now(1);
         }
         let request_ends = std::time::Instant::now() + REQUEST_DEADLINE;
         match request {
-            ToRenderer::OpenTab { .. } => {}
-            ToRenderer::CloseTab { tab } => {
-                pages.remove(&tab);
-                // Closed, or moved to another site's renderer: nothing here shows its document again.
-                if let Some(partition) = documents.remove(&tab) {
-                    media_store.drop_partition(partition);
-                }
-                scripts.remove(&tab);
-                recent.retain(|t| t != &tab);
-            }
             ToRenderer::Shutdown => gosub_sandbox::exit_now(0),
             ToRenderer::CrashForTest => gosub_sandbox::exit_now(139),
             ToRenderer::Audit => {
@@ -143,7 +120,7 @@ pub fn serve<C: RenderConfiguration>(
                 let _ = &url;
                 gosub_sandbox::set_process_title(&comm, &title());
                 // A new page: what earlier pages decoded is dead weight past
-                // the budget, and this process lives as long as the site's tabs.
+                // the budget, and this process lives as long as the tab stays on the site.
                 media_store.trim(MEDIA_CACHE_BUDGET);
                 let partition = document_partition(&tab, &url, document);
                 // The tab's last document is not shown again: a reload is a new one.
@@ -192,16 +169,7 @@ pub fn serve<C: RenderConfiguration>(
                 let focus = page.flush_autofocus();
                 let pass = page.render(Some((scroll_x, scroll_y)), &known_tiles);
                 let hit_regions = page.hit_regions.clone();
-                touch(&mut recent, &tab);
                 pages.insert(tab, page);
-                while pages.len() > MAX_RETAINED_PAGES {
-                    let Some(oldest) = recent.first().cloned() else {
-                        break;
-                    };
-                    recent.remove(0);
-                    pages.remove(&oldest);
-                    scripts.remove(&oldest);
-                }
                 if !send_script_reports(&mut link.lock(), reports) {
                     gosub_sandbox::exit_now(1);
                 }
@@ -230,7 +198,6 @@ pub fn serve<C: RenderConfiguration>(
                 let known: HashSet<u64> = known_tiles.into_iter().collect();
                 let (pass, hit_regions, effects) = match pages.get_mut(&tab) {
                     Some(page) => {
-                        touch(&mut recent, &tab);
                         let out = page.input((scroll_x, scroll_y), &known, event);
                         // The geometry changed only when the page was laid out again;
                         // the broker keeps the regions it has otherwise.
@@ -272,7 +239,6 @@ pub fn serve<C: RenderConfiguration>(
                 let known: HashSet<u64> = known_tiles.into_iter().collect();
                 let (pass, hit_regions) = match pages.get_mut(&tab) {
                     Some(page) => {
-                        touch(&mut recent, &tab);
                         let out = page.resize(
                             (viewport_width, viewport_height),
                             dpr,
@@ -309,7 +275,6 @@ pub fn serve<C: RenderConfiguration>(
                 let known: HashSet<u64> = known_tiles.into_iter().collect();
                 let (pass, hit_regions) = match pages.get_mut(&tab) {
                     Some(page) => {
-                        touch(&mut recent, &tab);
                         let out = page.media_landed((scroll_x, scroll_y), &known);
                         (out.pass, page.hit_regions.clone())
                     }
@@ -333,10 +298,6 @@ pub fn serve<C: RenderConfiguration>(
             } => {
                 let reports = match scripts.get(&tab) {
                     Some(page_scripts) => {
-                        // a page whose scripts are being used is not the one to let go of
-                        if pages.contains_key(&tab) {
-                            touch(&mut recent, &tab);
-                        }
                         page_scripts.begin_request(request_ends);
                         page_scripts.execute(&source, std::time::Duration::from_millis(max_run_ms));
                         page_scripts.take_reports()
@@ -367,17 +328,11 @@ pub fn serve<C: RenderConfiguration>(
             } => {
                 media_store.set_partition(documents.get(&tab).copied().unwrap_or_default());
                 let run: PagePass<C> = Box::new(move |page| page.render(Some((scroll_x, scroll_y)), &HashSet::new()));
-                incremental_pass(&link, &mut pages, &mut recent, tab, run);
+                incremental_pass(&link, &mut pages, tab, run);
             }
             ToRenderer::Hover { tab, node } => {
                 media_store.set_partition(documents.get(&tab).copied().unwrap_or_default());
-                incremental_pass(
-                    &link,
-                    &mut pages,
-                    &mut recent,
-                    tab,
-                    Box::new(move |page| page.hover(node)),
-                );
+                incremental_pass(&link, &mut pages, tab, Box::new(move |page| page.hover(node)));
             }
         }
         gosub_sandbox::disarm_deadline();
@@ -408,16 +363,11 @@ fn document_partition(tab: &str, url: &str, document: u64) -> u64 {
 fn incremental_pass<C: RenderConfiguration>(
     link: &Mutex<Endpoint>,
     pages: &mut HashMap<String, RetainedPage<C>>,
-    recent: &mut Vec<String>,
     tab: String,
     run: PagePass<C>,
 ) {
     let pass = match pages.get_mut(&tab) {
-        Some(page) => {
-            recent.retain(|t| t != &tab);
-            recent.push(tab);
-            run(page)
-        }
+        Some(page) => run(page),
         None => no_page_pass(),
     };
     // Hit regions travel with the navigate pass only; the broker

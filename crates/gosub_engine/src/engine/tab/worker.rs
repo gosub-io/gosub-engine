@@ -2344,6 +2344,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
             TabCommand::ResumeDrawing { fps: wanted_fps } => {
                 self.runtime.drawing_enabled = true;
+                self.context.set_shown(true);
                 self.runtime.fps = wanted_fps.max(1) as u32;
                 let period = Duration::from_secs_f64(1.0 / (self.runtime.fps as f64));
                 self.runtime.interval = tokio::time::interval(period);
@@ -2355,6 +2356,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
             TabCommand::SuspendDrawing => {
                 self.runtime.drawing_enabled = false;
+                self.context.set_shown(false);
                 ControlFlow::Continue
             }
             TabCommand::CancelNavigation => {

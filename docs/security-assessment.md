@@ -234,10 +234,10 @@ a renderer.
 - **Favicon bytes are handed to the embedder undecoded** (`FavIconChanged`),
   so an embedder that decodes them does so in the broker. The event's
   documentation says so; the mini-browser ignores it.
-- **All host-less documents of a zone (`data:`, `LoadHtml` with a host-less
-  base) share one renderer.** An embedder showing its own content that way
-  shares a process with page-controlled `data:` documents; key such content
-  on a base URL with a host.
+- **All host-less documents (`data:`, `LoadHtml` with a host-less base) are one
+  site.** A tab that goes from one to another keeps its renderer, so an embedder
+  showing its own content that way may show it in a process that held a
+  page-controlled `data:` document; key such content on a base URL with a host.
 - **Input to a remote page is handled by the renderer, and its answers are
   requests.** Every press, key and text goes to the process that holds the
   page's DOM; what comes back (focus, cursor, a navigation, a picker, the

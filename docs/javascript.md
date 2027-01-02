@@ -247,11 +247,11 @@ Differences from a page parsed in the broker:
   frame, or with the first `ExecuteScript` when no frame is drawn. That can be after the
   navigation's `Finished`.
 - Every full render sends the document to the renderer again, which parses it again: its
-  scripts run again, in a new global scope. That is a renderer replaced after a crash, a
-  page let go of past the retained-page limit, and anything else that rebuilds the whole
+  scripts run again, in a new global scope. That is a renderer replaced after a crash, one
+  shut down over the memory limit while its tab was hidden, and anything else that rebuilds the whole
   page (a change of device pixel ratio does). An `ExecuteScript` in flight then answers
   with an error.
-- An `ExecuteScript` for a page the renderer let go of answers with an error and is not
+- An `ExecuteScript` for a page whose renderer went answers with an error and is not
   run again, and so do the ones sent before that answer came. The page is loaded again
   before the next one after it.
 - A page's stylesheets do not hold its scripts back there; nothing a script can do shows

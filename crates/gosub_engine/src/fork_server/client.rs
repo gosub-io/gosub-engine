@@ -762,8 +762,8 @@ fn bound_effects(effects: &mut Vec<Effect>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Why a script did not run: the renderer no longer holds the tab's page (replaced after
-/// a crash, or past its retained-page limit). Loading it again helps.
+/// Why a script did not run: the renderer does not hold the tab's page (it replaced one
+/// that crashed or was shut down). Loading it again helps.
 #[derive(Debug)]
 pub struct PageNotRetained;
 
@@ -1288,7 +1288,6 @@ impl ForkServer {
             pid,
             pidfd: Some(pidfd),
             dead: Default::default(),
-            outbox: Default::default(),
         })
     }
 
@@ -1390,25 +1389,6 @@ pub struct ResidentRenderer {
     /// Shared and atomic so the pool can read it without taking the lock a
     /// failing exchange may be holding.
     dead: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// What the pool could not tell the renderer while it was busy.
-    outbox: Outbox,
-}
-
-/// `OpenTab`s and `CloseTab`s for a resident renderer that is mid-exchange
-/// for another tab. Filled without the renderer's lock, and sent in order
-/// ahead of the renderer's next request, whoever makes it: a tab that left
-/// and came back must not have its old close arrive after its new page.
-#[derive(Clone, Default)]
-pub struct Outbox(std::sync::Arc<parking_lot::Mutex<Vec<ToRenderer>>>);
-
-impl Outbox {
-    pub fn open_tab(&self, tab: &str) {
-        self.0.lock().push(ToRenderer::OpenTab { tab: tab.to_string() });
-    }
-
-    pub fn close_tab(&self, tab: &str) {
-        self.0.lock().push(ToRenderer::CloseTab { tab: tab.to_string() });
-    }
 }
 
 impl std::fmt::Debug for ResidentRenderer {
@@ -1430,7 +1410,6 @@ impl ResidentRenderer {
             pid: 0,
             pidfd: None,
             dead: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            outbox: Default::default(),
         }
     }
 
@@ -1451,20 +1430,6 @@ impl ResidentRenderer {
         std::sync::Arc::clone(&self.dead)
     }
 
-    /// A handle to the outbox, usable without this renderer's lock.
-    pub fn outbox(&self) -> Outbox {
-        self.outbox.clone()
-    }
-
-    /// Send what the outbox holds now, without a request of its own.
-    pub fn send_queued(&mut self) -> anyhow::Result<()> {
-        let queued = std::mem::take(&mut *self.outbox.0.lock());
-        for msg in &queued {
-            self.send_now(msg)?;
-        }
-        Ok(())
-    }
-
     /// Dead to the broker is dead: whatever the process is doing - wedged,
     /// spinning, hostile - it ends now, through the pidfd, so a renderer the
     /// broker gave up on never keeps a core or its memory. Idempotent.
@@ -1477,11 +1442,6 @@ impl ResidentRenderer {
     }
 
     fn send(&mut self, msg: &ToRenderer) -> anyhow::Result<()> {
-        self.send_queued()?;
-        self.send_now(msg)
-    }
-
-    fn send_now(&mut self, msg: &ToRenderer) -> anyhow::Result<()> {
         if self.is_dead() {
             anyhow::bail!("renderer process is gone");
         }
@@ -1490,14 +1450,6 @@ impl ResidentRenderer {
             anyhow::bail!("renderer link failed: {e}");
         }
         Ok(())
-    }
-
-    pub fn open_tab(&mut self, tab: &str) -> anyhow::Result<()> {
-        self.send(&ToRenderer::OpenTab { tab: tab.to_string() })
-    }
-
-    pub fn close_tab(&mut self, tab: &str) -> anyhow::Result<()> {
-        self.send(&ToRenderer::CloseTab { tab: tab.to_string() })
     }
 
     /// Render `html` for `tab` - the raster window around `scroll` of it -

@@ -227,7 +227,7 @@ async fn stream_events_with(mut stream: TcpStream, heartbeat: std::time::Duratio
     }
 }
 
-/// The resident renderer pool: one entry per process, with its tab count.
+/// The resident renderer pool: one entry per process, with its tab.
 fn build_renderers_json(context: &EngineContext) -> String {
     use serde_json::json;
 
@@ -243,7 +243,7 @@ fn build_renderers_json(context: &EngineContext) -> String {
                         "pid": r.pid,
                         "zone": r.key.zone.to_string(),
                         "site": r.key.site,
-                        "tabs": r.tabs,
+                        "tab": r.tab.to_string(),
                         "rss_kb": r.rss_kb,
                         "data_kb": r.data_kb,
                     })

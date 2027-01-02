@@ -215,7 +215,7 @@ or on `<area>`; a fetch a stylesheet makes uses the document, not the sheet, as 
 **Works, on Linux.** Untrusted parsing and rendering run in sandboxed child processes of the
 embedder's process (the broker): a network process, a cookie vault, a localStorage process, a
 throwaway process per decoded image, and a fork server that forks one resident renderer per
-(zone, site). They are on by default on Linux for an embedder that calls
+tab. They are on by default on Linux for an embedder that calls
 `child_process::dispatch_with::<C>()` (plain `dispatch()` cannot run the fork server);
 `security.process_isolation` and the five `security.*` settings under it turn them off or on one
 by one. A renderer that crashes leaves its tab blank and raises `EngineEvent::RendererCrashed`;
@@ -227,8 +227,7 @@ and test it, is in [process-isolation.md](process-isolation.md);
 Windows sandbox backends but stay off there until those have run in CI; set them explicitly to
 try them. Android has no sandbox backend, so everything runs in-process there. Font systems that
 read font files while shaping (Pango, Skia) get a fresh renderer per render rather than a
-resident one, and only when the embedder opts in. Same-site tabs share a renderer and wait on
-each other's renders. Tiles cross the process boundary as CPU pixels.
+resident one, and only when the embedder opts in. Tiles cross the process boundary as CPU pixels.
 
 
 ## JavaScript

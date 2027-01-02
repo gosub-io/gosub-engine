@@ -664,9 +664,8 @@ impl<C: RenderConfiguration> RetainedPage<C> {
     }
 
     /// Make this thread style and paint for this page: its tab's media, its
-    /// viewport and its document's scripting flag. The thread is shared by
-    /// every tab of the site, so each pass starts here, whatever another
-    /// tab's pass left behind.
+    /// viewport and its document's scripting flag. Each pass starts here,
+    /// whatever the page before it left behind.
     fn enter(&self) {
         apply_media_prefs(self.dpr, self.media);
         gosub_css3::stylesheet::set_layout_viewport(self.viewport_width as f32, self.viewport_height as f32);

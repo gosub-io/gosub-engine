@@ -1334,8 +1334,8 @@ pub enum EngineEvent {
         zone_id: ZoneId,
         error: String,
     },
-    /// A renderer process died (or could not be started). `tabs` are the
-    /// tabs it hosted; the engine replaces the process on their next render,
+    /// A renderer process died (or could not be started). `tabs` holds the
+    /// tab it rendered; the engine replaces the process on its next render,
     /// so most recover on their own - an embedder may still want to show
     /// something meanwhile. When `tabs` has one entry and the error names
     /// the fork server, that tab could not be rendered at all: page content

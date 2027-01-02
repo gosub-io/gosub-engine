@@ -47,8 +47,8 @@ broker (the embedder's process: engine, zones, tabs, navigation, compositing)
 ├── gosub-decoder       raster image decoding; one throwaway process per image
 └── gosub-forksrv       the fork server: fonts warmed once, renderers forked from it
     ├── pidns-anchor    PID 1 of the renderers' private PID namespace
-    ├── renderer-<id>   resident renderer for one (zone, site)
-    └── renderer-<id>   … one per site with open tabs
+    ├── renderer-<id>   resident renderer for one tab
+    └── renderer-<id>   … one per tab with a page
 ```
 
 Every child renames itself for `ps`/`pstree` (comm + cmdline), so the tree above
@@ -61,7 +61,7 @@ dumps, and little else), no terminal (stdin and stdout are `/dev/null`; stderr i
 (`pids.max`) and a memory ceiling sized for its role in its own cgroup, where
 cgroup v2 is delegated; a forked renderer is moved out of the fork server's
 cgroup into one of its own as soon as the fork server announces it, so one
-site's renderer never trips a cap shared with another's. Roles that may write
+tab's renderer never trips a cap shared with another's. Roles that may write
 files (the storage service), read and reach the network (gosub-net), or read
 font files while rendering page content (the font-readable renderer tier)
 refuse to start on a kernel without Landlock rather than run unscoped; the
@@ -160,11 +160,19 @@ engine then falls back in-process and says so.
   renderer closes the fork server's broker link and the anchor pipe before its
   own lockdown — fork ignores `FD_CLOEXEC`, and either fd in a renderer would
   let it forge broker traffic or kill every sibling.
-- **renderer-\<id\>** processes are *resident*: one per `(zone, site)` — site
-  being scheme + eTLD+1, Chromium's definition — hosting every tab of that site
-  in that zone, alive until the site's last tab closes. They are forked from the
+- **renderer-\<id\>** processes are *resident*: one per tab, alive until the
+  tab closes or goes to another site — scheme + eTLD+1, Chromium's definition —
+  which gets a new process. So a slow page or a long script holds up no other
+  tab, and a crash takes one. They are forked from the
   fork server on demand; the broker then talks to each renderer directly over a
-  socket handed across with `SCM_RIGHTS`.
+  socket handed across with `SCM_RIGHTS`. Together they may use a quarter of the
+  machine's memory (`renderer.process.memory_budget_bytes`). Above that the
+  renderers of the tabs hidden longest are shut down; a tab is hidden unless
+  `ResumeDrawing` was sent for it and no `SuspendDrawing` since. Such a tab keeps
+  its last frame and loads its page again when it is shown, without what was
+  typed in it, its focus and what its scripts had. A tab on screen keeps its
+  renderer, whatever the limit. What a renderer uses is its anonymous memory
+  less the fork server's, which it shares until it writes to it.
 
 What each process can still reach is not left to reading: `isolation-harness
 escape-audit` asks every child of a running engine - net, decoder, vault,
@@ -247,7 +255,7 @@ the tiers and why they exist.
    own pages, rendered in the broker, are then rasterized with the same forked
    rasterizer and arrive as tiles like every other page.
 5. **Listen for `EngineEvent::RendererCrashed { zone_id, site, tabs, error }`.**
-   A dead renderer is replaced transparently on its tabs' next render — most
+   A dead renderer is replaced transparently on its tab's next render — most
    pages recover on their own — but the embedder may want to show something
    meanwhile, and when the error names the fork server the tab could not be
    rendered at all.
@@ -304,8 +312,7 @@ retained per tab and rasterizes **only the raster window** around the viewport
   else coalesces) and goes out after a pending resize and before a pending
   hover; a navigation invalidates stale results by generation and drops the
   queue.
-- Renders on one renderer are strictly serial (one socket, request/reply), so
-  same-site tabs take turns — see [Known limits](#known-limits-and-roadmap).
+- Renders on one renderer are strictly serial (one socket, request/reply).
 
 **Pixels travel as sealed shared memory.** The renderer rasterizes a tile,
 copies it once into a `memfd`, seals it (`F_SEAL_WRITE|SHRINK|GROW`), sends the
@@ -389,9 +396,11 @@ waits on an image download.
 **Memory is bounded at three levels**: decodes are refused above hard limits
 and huge images are kept downscaled (with their true intrinsic size preserved
 for layout); the renderer's decoded-image cache holds at most ~96 MiB, evicting
-LRU pixels and re-decoding on use from kept encoded bytes; and a renderer
-retains at most 3 laid-out pages (LRU tab's page is dropped; its next scroll
-comes back empty, which makes the broker re-render it). The renderer family -
+LRU pixels and re-decoding on use from kept encoded bytes; and all renderers
+together stay under `renderer.process.memory_budget_bytes` (a quarter of the
+machine's memory by default) as far as hidden tabs allow: the renderer of the tab
+hidden longest goes first, and the page loads again when that tab is shown. The
+renderer family -
 forked and exec'd alike - runs under a 1 GiB `RLIMIT_DATA`; other children get
 512 MiB. On the broker's side a tab keeps at most 512 MiB and 20 000 of its
 renderer's tiles (the oldest go, and the renderer ships them again if the page
@@ -433,7 +442,7 @@ drops its effect. A multipart body comes as its entries (the broker picks the
 boundary and encodes it) and is measured as it will be sent, delimiters,
 headers and CRLFs included. A pass is held to a 5 s deadline in the renderer,
 against the 120 s a render gets. The renderer keeps a page's focus and gestures with the page:
-one it let go of under the retention cap answers input with `no_page`, and
+one that replaced another and does not hold the page answers input with `no_page`, and
 the broker renders it afresh, unfocused.
 
 Measured on the workstation (`engine-remote-latency`, Cairo tiles in both
@@ -548,7 +557,7 @@ vault) is tracked separately; see [Known limits](#known-limits-and-roadmap).
   pid inside the private PID namespace.
 - With the engine's `metrics` feature and `telemetry.metrics_enabled` on (it
   is off by default), `127.0.0.1:9090` serves `/metrics` (timing
-  aggregates), `/renderers` (the pool: site, pid, tabs, RSS), and `/events`
+  aggregates), `/renderers` (the pool: site, pid, tab, RSS), and `/events`
   — the **telemetry firehose**, newline-delimited JSON of engine
   events: `remote.navigate`/`remote.media`/`remote.scroll`/`remote.hover`/`remote.input`/`remote.resize`
   (exchange time, tiles, per-stage renderer timings), `net.load` (every brokered fetch:
@@ -567,7 +576,7 @@ vault) is tracked separately; see [Known limits](#known-limits-and-roadmap).
   — the end-to-end suite (net, decoder, fork server, resident renderer
   lifecycle/scroll-window/hover/crash/soak, input on the renderer directly and
   through the engine - every control on one page, a tall page laid out again,
-  the retention cap, a renderer that lies about its effects - and the engine
+  a renderer without the page, one that lies about its effects - and the engine
   wiring), driven through the `isolation-harness` binary, which dispatches
   child roles like a real embedder.
 - `cargo test -p gosub_sandbox` — sandbox unit tests plus enforcement probes
@@ -588,10 +597,9 @@ vault) is tracked separately; see [Known limits](#known-limits-and-roadmap).
 
 ## Known limits and roadmap
 
-- **Same-site tabs serialize** on their shared renderer: a slow render delays
-  the site's other tabs, and a keystroke in one waits behind another's render
-  (measured, deliberate for now; the fix is request interleaving in the
-  renderer, planned together with the script protocol).
+- **A tab on a site costs a process**, also when another tab shows the same
+  page: about 8 MiB more than in one process for a small page with scripts and
+  22 MiB for one of 400 items, measured. Images are decoded per tab.
 - **A re-layout after input costs a full layout** (about 150 ms on a page of
   forty paragraphs, in-process and out alike); incremental layout in the
   pipeline is the follow-up, not the protocol.

@@ -120,7 +120,7 @@ pub struct EngineContext {
     /// protocol is strictly serial.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     pub renderer_process: OnceLock<Arc<Mutex<crate::fork_server::client::ForkServer>>>,
-    /// The resident renderers forked from it, one per (zone, site); set
+    /// The resident renderers forked from it, one per tab; set
     /// together with `renderer_process`. Tabs render through this.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     pub renderer_pool: OnceLock<Arc<crate::fork_server::pool::RendererPool>>,
@@ -575,13 +575,18 @@ impl<C: RenderConfiguration> GosubEngine<C> {
                         log::info!("renderer fork server ready (confinement tier: {tier:?})");
                         // Set once, like `io_tx`; `start()` refuses to run twice.
                         let server = Arc::new(Mutex::new(server));
-                        let _ = self
-                            .context
-                            .renderer_pool
-                            .set(Arc::new(crate::fork_server::pool::RendererPool::new(
-                                Arc::clone(&server),
-                                Some(self.context.event_tx.clone()),
-                            )));
+                        let settings = self.context.config_store.clone();
+                        let pool = crate::fork_server::pool::RendererPool::new(
+                            Arc::clone(&server),
+                            Some(self.context.event_tx.clone()),
+                        )
+                        .with_memory_limit(move || {
+                            match settings.get_uint("renderer.process.memory_budget_bytes") {
+                                0 => crate::fork_server::pool::default_memory_limit(),
+                                limit => limit as u64,
+                            }
+                        });
+                        let _ = self.context.renderer_pool.set(Arc::new(pool));
                         let _ = self.context.renderer_process.set(server);
                     }
                 }
@@ -661,7 +666,7 @@ impl<C: RenderConfiguration> GosubEngine<C> {
     }
 
     /// The pool of resident renderers, when `security.renderer_process` is on
-    /// and the fork server started: one process per (zone, site), listable
+    /// and the fork server started: one process per tab, listable
     /// for diagnostics.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     pub fn renderer_pool(&self) -> Option<&Arc<crate::fork_server::pool::RendererPool>> {

@@ -998,12 +998,12 @@ fn the_fork_server_forks_a_confined_renderer_with_cosmic_text() {
     );
 }
 
-/// Resident renderers: one process per (zone, site) shared by its tabs, a
-/// cross-site navigation moving a tab to another process, and the last tab
-/// leaving shutting the process down.
+/// Resident renderers: one process per tab, a cross-site navigation moving it
+/// to another, a tab that closes shutting its process down, and over the memory
+/// limit that of a hidden tab.
 #[cfg(target_os = "linux")]
 #[test]
-fn resident_renderers_are_keyed_by_site_and_live_with_their_tabs() {
+fn each_tab_has_a_renderer_that_lives_with_it_on_one_site() {
     let out = run("renderer-lifecycle");
 
     if out.status.code() == Some(2) {
@@ -1018,8 +1018,8 @@ fn resident_renderers_are_keyed_by_site_and_live_with_their_tabs() {
 }
 
 /// A resident renderer keeps a document's decoded images for that document, not for the tab's
-/// next document at the same URL, and lets go of them when the tab closes. A tab that leaves
-/// while the renderer is busy and comes back keeps its new page.
+/// next document at the same URL, and lets go of them when the tab closes. A tab that leaves a
+/// busy renderer and comes back is not given that one again.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_resident_renderer_keeps_images_per_document() {
@@ -1032,6 +1032,25 @@ fn a_resident_renderer_keeps_images_per_document() {
     assert!(
         out.status.success(),
         "images per document in the resident renderer failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Over the memory limit a hidden tab's renderer goes, and its page is loaded again when the tab
+/// is shown.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hidden_tab_over_the_memory_limit_loads_its_page_again_when_shown() {
+    let out = run("engine-remote-hidden-tab");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "engine-remote-hidden-tab failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -1154,11 +1173,11 @@ fn input_through_the_engine_covers_every_control() {
     );
 }
 
-/// Two tabs in one renderer process style the same page each under its own media overrides,
-/// and new overrides style the pages the renderer retains again.
+/// Two tabs style the same page each under its own media overrides, and new overrides style
+/// the page each renderer retains again.
 #[cfg(target_os = "linux")]
 #[test]
-fn two_tabs_in_one_renderer_style_the_same_page_each_under_its_own_media() {
+fn two_tabs_style_the_same_page_each_under_its_own_media() {
     let out = run("engine-remote-media");
 
     if out.status.code() == Some(2) {
@@ -1192,7 +1211,7 @@ fn a_retained_page_made_shorter_than_its_scroll_offset_is_shown_on_the_page() {
     );
 }
 
-/// The same for a page the renderer let go of before it was printed: the full render that
+/// The same for a page whose renderer went before it was printed: the full render that
 /// brings it back is shorter than the offset.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1250,11 +1269,11 @@ fn a_resize_lays_the_retained_page_out_again_at_the_new_width() {
     );
 }
 
-/// A page the renderer let go of under its retention cap answers input with
-/// no_page and no effects, and the renderer serves the tabs it still holds.
+/// A renderer that does not hold the tab's page answers input with no_page and
+/// no effects.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_page_let_go_of_under_the_retention_cap_answers_input_with_no_page() {
+fn a_renderer_without_the_page_answers_input_with_no_page() {
     let out = run("renderer-input-retained");
 
     if out.status.code() == Some(2) {
