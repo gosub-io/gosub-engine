@@ -40,7 +40,7 @@ The two worlds meet in one file: [`common/document/pipeline_doc.rs`](../crates/g
 -   **Value translation**: `CssPropertyMap::computed_style` in gosub_css3 is the one place a CSS value becomes a typed field — colours, display keywords, lengths, grid track lists.
 -   **Inline styles**: the `style=""` attribute is an ordinary stylesheet at inline specificity, cascaded by the CSS crate like any other.
 -   **Generated boxes**: `::before`, `::after` and `::marker` have no DOM node, and neither do the anonymous boxes CSS puts around stray table parts. The adapter gives them *synthetic* `NodeId`s (bit-encoded: flag bits + the id of the owner or first member) and builds them lazily. The rest of the pipeline treats them as ordinary nodes.
--   **Invalidation**: `clear_style_cache` drops every cached style, `invalidate_style_for_nodes` only those of the named nodes, and of their descendants when what they inherit changed.
+-   **Invalidation**: `clear_style_cache` drops every cached style, `invalidate_style_for_nodes` only those of the named nodes. Their descendants' styles go too when an inherited custom property changed, but not when only another inherited value did, such as `color`: the descendants then keep the old value. A caller that changes one of those has to name the descendants as well, or clear the cache.
 
 The engine keeps the adapter, and with it the style cache, across frames. In process it sits on `DocumentState` (`crates/gosub_engine/src/engine/context/document.rs`), in a renderer process on `RetainedPage` (`fork_server/renderer.rs`). Two things can make it out of date:
 
