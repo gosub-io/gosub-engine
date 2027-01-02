@@ -96,6 +96,7 @@ mod router;
 pub mod security;
 mod shared_body;
 pub mod ssrf;
+pub mod system_proxy;
 pub mod tab_identity;
 pub mod types;
 mod utils;

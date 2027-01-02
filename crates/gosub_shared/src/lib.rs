@@ -16,6 +16,8 @@ pub mod memory;
 pub mod microsyntax;
 pub mod node;
 pub mod position_index;
+#[cfg(target_os = "macos")]
+pub mod proxy_settings;
 pub mod subresource;
 pub mod svg_limits;
 pub mod tab_id;

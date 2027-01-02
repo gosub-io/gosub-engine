@@ -8,9 +8,14 @@ pub use gosub_sonar::net::fetcher_context::FetcherContext;
 /// present falls back to [`FetcherConfig::default`] (the gosub-sonar defaults, including the user
 /// agent).
 pub fn fetcher_config_from(cfg: &gosub_config::Config) -> FetcherConfig {
+    zone_settings(cfg).fetcher_config()
+}
+
+/// The settings for a zone's fetchers in this process.
+pub(crate) fn zone_settings(cfg: &gosub_config::Config) -> FetcherSettings {
     // Runs on each zone's first fetch; the DNS settings are not needed here, and parsing a
     // large override table every time would be wasted work.
-    FetcherSettings::with_dns(cfg, gosub_dns::DnsConfig::default()).fetcher_config()
+    FetcherSettings::with_dns(cfg, gosub_dns::DnsConfig::default())
 }
 
 /// The `dns.*` settings, with the system files they need read from `files`.
@@ -72,7 +77,8 @@ pub struct FetcherSettings {
     /// What the resolver is built from ([`gosub_dns::build`]), errors included: the network
     /// process has to fail closed on the same settings the broker does.
     pub dns: gosub_dns::DnsConfig,
-    /// The proxy variables as the broker read them: the network process cannot see its own.
+    /// The proxy variables and the system's proxy as the broker read them: the network process
+    /// cannot see its own.
     pub proxy: crate::net::proxy_vars::ProxyVars,
 }
 
@@ -84,8 +90,8 @@ impl FetcherSettings {
         Self::with_dns(cfg, dns_config_from(cfg, &gosub_dns::SystemFiles::default()))
     }
 
-    /// The `net.*` settings from `cfg` and the proxy from the environment, with `dns` read
-    /// already.
+    /// The `net.*` settings from `cfg` and the proxy from the environment or the system, with
+    /// `dns` read already.
     pub(crate) fn with_dns(cfg: &gosub_config::Config, dns: gosub_dns::DnsConfig) -> Self {
         use std::time::Duration;
 
@@ -108,7 +114,7 @@ impl FetcherSettings {
             read_idle_timeout: Duration::from_secs(cfg.get_uint("net.timeout.read_idle_secs") as u64),
             total_body_timeout: (body_secs > 0).then(|| Duration::from_secs(body_secs as u64)),
             dns,
-            proxy: crate::net::proxy_vars::ProxyVars::from_env(),
+            proxy: crate::net::proxy_vars::ProxyVars::in_use(),
         }
     }
 
@@ -723,7 +729,7 @@ mod settings_tests {
         }
     }
 
-    /// A zone's fetchers are built from `fetcher_config_from`, so it must not read (and parse)
+    /// A zone's fetchers are built from `zone_settings`, so it must not read (and parse)
     /// the override table each time.
     #[test]
     fn the_zone_fetcher_config_reads_no_dns_settings() {

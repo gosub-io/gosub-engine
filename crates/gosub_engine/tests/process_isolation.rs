@@ -507,6 +507,26 @@ fn the_network_process_goes_through_the_http_proxy() {
     expect_ok(&["engine-proxy", "http-user"]);
 }
 
+/// The http proxy in the system's settings, which the sandbox keeps the network process from
+/// reading on macOS. A name for it that leads to this machine carries subresources too, an
+/// address in its exceptions goes direct, and a proxy variable goes before it.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_network_process_goes_through_the_system_s_proxy() {
+    expect_ok(&["engine-proxy", "system"]);
+    expect_ok(&["engine-proxy", "system-set-aside"]);
+    expect_ok(&["engine-proxy", "unusable-system"]);
+}
+
+/// The same in process.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_engine_goes_through_the_system_s_proxy() {
+    expect_ok(&["engine-proxy", "system-in-process"]);
+    expect_ok(&["engine-proxy", "system-set-aside-in-process"]);
+    expect_ok(&["engine-proxy", "unusable-system-in-process"]);
+}
+
 /// A proxy variable that names no usable proxy fails what the proxy would have carried,
 /// rather than letting it go out directly, and the network process stays.
 #[cfg(feature = "gopher")]

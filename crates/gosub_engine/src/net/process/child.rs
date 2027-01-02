@@ -146,9 +146,9 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // zones choose; this process serves every zone. The broker says which
     // serves a request.
     //
-    // None with a proxy variable that names no usable proxy: every http(s) request then fails,
-    // saying why. Ending the process would have the broker go on without one. The engine's
-    // own protocols need no fetcher, and judge `ALL_PROXY` for themselves.
+    // None with a proxy variable or a system proxy that is not usable: every http(s) request
+    // then fails, saying why. Ending the process would have the broker go on without one. The
+    // engine's own protocols need no fetcher, and judge `ALL_PROXY` for themselves.
     let unusable_proxy = settings.proxy.unusable();
     let caches: &[DnsCache] = match unusable_proxy {
         Some(_) => &[],

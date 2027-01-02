@@ -15,7 +15,7 @@
 //! connect directly. A value that is no usable proxy URL fails every connection the proxy would
 //! have carried, rather than letting it go out directly: sonar skips such a value with a
 //! warning, but a user who set a proxy for privacy is not to be connected without it. The
-//! operating system's proxy settings, which sonar also reads on macOS and Windows, are not
+//! operating system's proxy settings, which http(s) goes by on macOS and Windows, are not
 //! read here.
 //!
 //! The proxy resolves the host, whatever the URL's scheme says: `socks5://` is taken as

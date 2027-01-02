@@ -381,6 +381,10 @@ jobs:
           tool: nextest
       - name: Test
         run: cargo nextest run --locked -p gosub_ipc -p gosub_sandbox -p gosub_dns -p gosub_engine --no-fail-fast
+      # gosub_shared's reader of the macOS proxy settings is compiled on macOS only.
+      - name: Test the proxy settings reader
+        if: ${{ !cancelled() && matrix.os == 'macos-latest' }}
+        run: cargo nextest run --locked -p gosub_shared proxy_settings
       - name: Check (isolation enabled)
         if: ${{ !cancelled() }}
         run: cargo check --locked -p gosub_ipc -p gosub_sandbox -p gosub_dns -p gosub_engine --all-targets --target ${{ matrix.target }}

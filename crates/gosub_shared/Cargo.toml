@@ -38,6 +38,10 @@ web-sys = { workspace = true, features = ["Performance", "Window"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 futures = { workspace = true }
 
+# Reads the system's proxy. The version hyper-util has.
+[target.'cfg(target_os = "macos")'.dependencies]
+system-configuration = "0.7"
+
 [dev-dependencies]
 rand = { workspace = true }
 # Pinned to the version `usvg` parses with, so the differential test compares against the parser

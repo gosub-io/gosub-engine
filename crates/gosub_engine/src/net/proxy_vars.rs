@@ -1,11 +1,13 @@
-//! The proxy the environment names, as the broker reads it and hands it on.
+//! The proxy the environment names, or else the system's settings, as the broker reads it and
+//! hands it on.
 //!
-//! The network process does not see the variables: the sandbox keeps them out of its
-//! environment. It gets these values over its link instead, so it goes through the same
-//! proxy as the in-process network stack.
+//! The network process sees neither: the sandbox keeps the variables out of its environment,
+//! and on macOS the settings out of its reach. It gets these values over its link instead, so
+//! it goes through the same proxy as the in-process network stack.
 
 use crate::net::dns_proxy::{DnsProxies, HttpProxy, Named};
 use crate::net::protocols::socks::{redacted, NoProxy, Proxies, Proxy, DEFAULT_PORT};
+use crate::net::system_proxy::{self, SystemProxy};
 use gosub_sonar::{ProxyConfig, ProxyRule};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -19,24 +21,29 @@ pub struct ProxyVars {
     https: Option<Var>,
     all: Option<Var>,
     no_proxy: Option<String>,
+    /// The system's proxy, where the engine reads it ([`ProxyVars::in_use`]). Counts only when
+    /// no variable names one, and for http(s) only.
+    system: Option<SystemProxy>,
 }
 
-/// A variable that is set, by the name it was read from.
+/// A variable that is set, by the name it was read from, or one of the system's proxies.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Var {
-    name: String,
-    value: String,
+pub(crate) struct Var {
+    pub(crate) name: String,
+    pub(crate) value: String,
 }
 
 /// Without the credentials in the values.
 impl std::fmt::Debug for ProxyVars {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let shown = |var: &Option<Var>| var.as_ref().map(|var| redacted(&var.value));
+        let system = self.system.as_ref();
         f.debug_struct("ProxyVars")
             .field("http", &shown(&self.http))
             .field("https", &shown(&self.https))
             .field("all", &shown(&self.all))
             .field("no_proxy", &self.no_proxy)
+            .field("system", &system.map(|s| (shown(&s.http), shown(&s.https), &s.bypass)))
             .finish()
     }
 }
@@ -45,6 +52,18 @@ impl ProxyVars {
     /// The variables of this process.
     pub fn from_env() -> Self {
         Self::read(|name| std::env::var(name).ok())
+    }
+
+    /// The variables of this process, and the system's proxy when they name none.
+    pub(crate) fn in_use() -> Self {
+        Self::from_env().or_system(system_proxy::read)
+    }
+
+    fn or_system(mut self, read: impl FnOnce() -> Option<SystemProxy>) -> Self {
+        if !self.names_one() {
+            self.system = read();
+        }
+        self
     }
 
     /// The variables `var` answers.
@@ -71,6 +90,7 @@ impl ProxyVars {
             https: first(&["HTTPS_PROXY", "https_proxy"]),
             all: first(&["ALL_PROXY", "all_proxy"]),
             no_proxy: first(&["NO_PROXY", "no_proxy"]).map(|var| var.value),
+            system: None,
         }
     }
 
@@ -79,35 +99,34 @@ impl ProxyVars {
         self.http.is_some() || self.https.is_some() || self.all.is_some()
     }
 
-    /// Why there is no http(s) through these variables: one of them names no usable proxy, and
-    /// what it would have carried must not go out directly. Without the value's credentials.
+    /// Why there is no http(s) through these variables or the system's proxy: one of them names
+    /// no usable proxy, and what it would have carried must not go out directly. Without the
+    /// value's credentials.
     pub(crate) fn unusable(&self) -> Option<String> {
+        let system = self.system.iter().flat_map(|system| [&system.http, &system.https]);
         [&self.http, &self.https, &self.all]
             .into_iter()
+            .chain(system)
             .find_map(|var| var.as_ref()?.usable().err())
     }
 
     /// The proxy for http(s). With no variable set that is the operating system's, which sonar
-    /// reads where it can. For values that are usable ([`ProxyVars::unusable`]).
+    /// reads where the engine does not. For values that are usable ([`ProxyVars::unusable`]).
     pub(crate) fn for_http(&self) -> ProxyConfig {
-        if !self.names_one() {
-            return ProxyConfig::System;
+        if self.names_one() {
+            return rules(&self.http, &self.https, &self.all, self.no_proxy.clone());
         }
-        let rule = |new: fn(String) -> ProxyRule, var: &Option<Var>| {
-            let mut rule = new(resolving(&var.as_ref()?.value));
-            rule.no_proxy = self.no_proxy.clone();
-            Some(rule)
+        let Some(system) = &self.system else {
+            return ProxyConfig::System;
         };
-        ProxyConfig::Rules(
-            [
-                rule(ProxyRule::http, &self.http),
-                rule(ProxyRule::https, &self.https),
-                rule(ProxyRule::all, &self.all),
-            ]
+        // `NO_PROXY` counts for the system's proxy too.
+        let lists: Vec<&str> = [&self.no_proxy, &system.bypass]
             .into_iter()
             .flatten()
-            .collect(),
-        )
+            .map(String::as_str)
+            .collect();
+        let no_proxy = (!lists.is_empty()).then(|| lists.join(","));
+        rules(&system.http, &system.https, &None, no_proxy)
     }
 
     /// The proxy for the protocols the engine speaks itself.
@@ -164,6 +183,25 @@ impl Var {
         let url = Url::parse(&resolving(&self.value)).map_err(|e| self.unusable(&e.to_string()))?;
         Ok(Arc::new(HttpProxy::new(&url).map_err(|why| self.unusable(&why))?))
     }
+}
+
+/// The proxies for http, https and both as sonar's rules, each bypassing `no_proxy`.
+fn rules(http: &Option<Var>, https: &Option<Var>, all: &Option<Var>, no_proxy: Option<String>) -> ProxyConfig {
+    let rule = |new: fn(String) -> ProxyRule, var: &Option<Var>| {
+        let mut rule = new(resolving(&var.as_ref()?.value));
+        rule.no_proxy = no_proxy.clone();
+        Some(rule)
+    };
+    ProxyConfig::Rules(
+        [
+            rule(ProxyRule::http, http),
+            rule(ProxyRule::https, https),
+            rule(ProxyRule::all, all),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+    )
 }
 
 /// `value` as a proxy URL that has a SOCKS proxy resolve the names, as [`socks`] has it:
@@ -270,6 +308,78 @@ mod tests {
             ])
         );
         assert_eq!(vars(&[("NO_PROXY", "direct.test")]).for_http(), ProxyConfig::System);
+    }
+
+    fn system(http: Option<&str>, https: Option<&str>, bypass: Option<&str>) -> Option<SystemProxy> {
+        let var = |scheme: &str, value: Option<&str>| {
+            value.map(|value| Var {
+                name: format!("the system's {scheme} proxy"),
+                value: value.into(),
+            })
+        };
+        Some(SystemProxy {
+            http: var("HTTP", http),
+            https: var("HTTPS", https),
+            bypass: bypass.map(String::from),
+        })
+    }
+
+    #[test]
+    fn the_system_s_proxy_counts_when_no_variable_names_one() {
+        let read = || system(Some("h.test:3128"), Some("s.test"), Some("local"));
+        for (set, no_proxy) in [
+            (&[][..], "local"),
+            (&[("NO_PROXY", "direct.test")], "direct.test,local"),
+            // A request header in a CGI process, not a proxy.
+            (&[("REQUEST_METHOD", "GET"), ("HTTP_PROXY", "http://v.test")], "local"),
+        ] {
+            assert_eq!(
+                vars(set).or_system(read).for_http(),
+                ProxyConfig::Rules(vec![
+                    ProxyRule::http("http://h.test:3128").bypassing(no_proxy),
+                    ProxyRule::https("http://s.test").bypassing(no_proxy),
+                ])
+            );
+        }
+        for name in ["HTTP_PROXY", "https_proxy", "ALL_PROXY"] {
+            let set = [(name, "http://v.test")];
+            let with_system = vars(&set).or_system(|| panic!("the system was asked"));
+            assert_eq!(with_system.for_http(), vars(&set).for_http(), "{name}");
+        }
+        // Read and nothing set, so sonar has nothing to read itself.
+        let none = vars(&[]).or_system(|| system(None, None, Some("local")));
+        assert_eq!(none.for_http(), ProxyConfig::Rules(Vec::new()));
+        assert_eq!(vars(&[]).or_system(|| None).for_http(), ProxyConfig::System);
+    }
+
+    #[test]
+    fn the_system_s_proxy_is_for_http_only() {
+        let set = vars(&[]).or_system(|| system(Some("h.test"), Some("s.test"), None));
+        assert!(!set.names_one());
+        assert!(set.for_dns().is_none() && set.dns_proxy_hosts().is_empty());
+        assert!(set.for_protocols().for_target("page.test", 70).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unusable_system_proxy_is_named() {
+        for bad in [
+            "${PROXY_HOST}:3128",
+            "bad host:3128",
+            "h.test:99999",
+            "ftp://alice:hunter2@h.test",
+        ] {
+            for (http, https, name) in [
+                (Some(bad), Some("s.test"), "the system's HTTP proxy"),
+                (Some("h.test"), Some(bad), "the system's HTTPS proxy"),
+            ] {
+                let set = vars(&[]).or_system(|| system(http, https, None));
+                let why = set.unusable().unwrap();
+                assert!(why.starts_with(name) && !why.contains("hunter2"), "{why}");
+                assert!(!format!("{set:?}").contains("hunter2"), "{set:?}");
+            }
+        }
+        let good = vars(&[]).or_system(|| system(Some("[::1]:3128"), Some("s.test"), None));
+        assert_eq!(good.unusable(), None);
     }
 
     #[test]
