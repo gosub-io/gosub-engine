@@ -197,6 +197,7 @@ fn main() {
         "engine-security" => engine_security(),
         "oversized" => oversized(),
         "resolve" => resolve(),
+        "resolve-existing" => resolve_existing(),
         #[cfg(target_os = "linux")]
         "quiet-start" => quiet_start(),
         "nameservers" => nameservers(),
@@ -428,6 +429,69 @@ fn resolve() -> i32 {
         }
         other => {
             eprintln!("the network process did not survive: {other:?}");
+            1
+        }
+    }
+}
+
+/// `resolve-existing <name>`: the first lookup of a network process, in `system` mode, is for a
+/// name that exists. A server on this machine is reached by it, so it has to be this machine's.
+/// Nothing here is skipped: a name that does not resolve outside
+/// the sandbox either is a failure, with its own message.
+fn resolve_existing() -> i32 {
+    use gosub_engine::net::process::client::{NetProcess, Outbound};
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let Some(name) = std::env::args().nth(2) else {
+        eprintln!("resolve-existing wants a name");
+        return 2;
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    // Outside the sandbox first: a failure after this is the sandbox's.
+    let found = match runtime.block_on(gosub_dns::lookup(&gosub_dns::System, &name, gosub_dns::Purpose::Page)) {
+        Ok(answer) if answer.source == gosub_dns::Source::System => answer.addrs,
+        other => {
+            eprintln!("the system's resolver does not answer {name} outside the sandbox: {other:?}");
+            return 1;
+        }
+    };
+    println!("outside the sandbox {name} is {found:?}");
+    let Some(listener) = found.iter().find_map(|addr| TcpListener::bind(addr).ok()) else {
+        eprintln!("no address of {name} can be listened on: {found:?}");
+        return 1;
+    };
+    let Ok(addr) = listener.local_addr() else {
+        eprintln!("the test server has no address");
+        return 1;
+    };
+    let port = addr.port();
+    serve_tagged(listener, BODY);
+
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let out = Outbound {
+        reach: AddressSpace::Loopback,
+        ..Outbound::get(format!("http://{name}:{port}/"))
+    };
+    let outcome = runtime.block_on(net.fetch(out, &cancel, None)).outcome;
+    net.shutdown();
+    match outcome {
+        FetchOutcome::Ok { status: 200, .. } => {
+            println!("{name} resolved in the sandbox");
+            0
+        }
+        other => {
+            eprintln!("{name} did not load through the network process: {other:?}");
             1
         }
     }
@@ -864,15 +928,22 @@ fn serve_proxy(body: &'static str, dns_port: u16) -> std::io::Result<(u16, Arc<p
 /// - `http`: `HTTP_PROXY` carries http, and gopher goes direct;
 /// - `http-named`: the same for a proxy given by a name that leads to this machine;
 /// - `http-user`: the same for a proxy with a user name and no password;
+/// - `system`: as `http-named`, with the proxy in the system's settings; an address in their
+///   exceptions list is reached directly, a name in it is not;
+/// - `system-set-aside`: as `http`, with another proxy in the system's settings: the variable
+///   counts;
 /// - `unusable`: `ALL_PROXY` names no usable proxy: nothing loads, and nothing connects;
 /// - `unusable-host`: the same for a proxy whose host is no ASCII name;
 /// - `unusable-http`: `HTTP_PROXY` names no usable proxy: http does not load, gopher does;
-/// - `unusable-placeholder`: the same for a value the http client skips without an error.
+/// - `unusable-placeholder`: the same for a value the http client skips without an error;
+/// - `unusable-system`: the same for the HTTP proxy in the system's settings.
 #[cfg(feature = "gopher")]
 fn engine_proxy() -> i32 {
     use gosub_config::settings::Setting;
+    use gosub_engine::net::system_proxy::{stand_in, Value};
     use std::sync::atomic::Ordering;
 
+    const SYSTEM: &str = "the system's HTTP proxy";
     let variant = std::env::args().nth(2).unwrap_or_default();
     let servers = (|| -> std::io::Result<_> {
         let listen = || -> std::io::Result<(u16, TcpListener)> {
@@ -915,6 +986,9 @@ fn engine_proxy() -> i32 {
         "http" => ("HTTP_PROXY", format!("http://127.0.0.1:{proxy}")),
         "http-user" => ("HTTP_PROXY", format!("http://token@127.0.0.1:{proxy}")),
         "http-named" => ("HTTP_PROXY", format!("http://proxy.test:{proxy}")),
+        "system" => (SYSTEM, "proxy.test".to_string()),
+        "system-set-aside" => ("HTTP_PROXY", format!("http://127.0.0.1:{proxy}")),
+        "unusable-system" => (SYSTEM, "${PROXY_HOST}".to_string()),
         "unusable" => ("ALL_PROXY", format!("socks://127.0.0.1:{proxy}")),
         "unusable-host" => ("ALL_PROXY", format!("socks5://b\u{fc}cher.test:{proxy}")),
         "unusable-http" => ("HTTP_PROXY", format!("socks://127.0.0.1:{proxy}")),
@@ -922,13 +996,31 @@ fn engine_proxy() -> i32 {
         other => {
             eprintln!(
                 "unknown variant {other:?}; one of socks, socks-localhost, socks-short-address, \
-                 http, http-named, http-user, unusable, unusable-host, unusable-http, \
-                 unusable-placeholder, each with -in-process or not"
+                 http, http-named, http-user, system, system-set-aside, unusable, unusable-host, \
+                 unusable-http, unusable-placeholder, unusable-system, each with -in-process or not"
             );
             return 2;
         }
     };
-    std::env::set_var(name, value);
+    let system = |host: &str, port: u16| {
+        stand_in(vec![
+            ("HTTPEnable", Value::Number(1)),
+            ("HTTPProxy", Value::Text(host.into())),
+            ("HTTPPort", Value::Number(port.into())),
+            (
+                "ExceptionsList",
+                Value::List(vec!["*.named.test".into(), "127.*".into()]),
+            ),
+        ]);
+    };
+    if name == SYSTEM {
+        system(&value, proxy);
+    } else {
+        std::env::set_var(name, value);
+    }
+    if kind == "system-set-aside" {
+        system("127.0.0.1", 9);
+    }
     if variant.starts_with("socks") {
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
     }
@@ -945,7 +1037,11 @@ fn engine_proxy() -> i32 {
             ("security.network_process", Setting::Bool(isolated)),
             // The engine loads the page's subresources itself, whatever this was built with.
             ("security.renderer_process", Setting::Bool(false)),
-            ("dns.local.table", Setting::Map(vec!["proxy.test=127.0.0.1".into(), "blocked.test=".into()])),
+            ("dns.local.table", Setting::Map(vec![
+                "proxy.test=127.0.0.1".into(),
+                "blocked.test=".into(),
+                "a.named.test=127.0.0.1".into(),
+            ])),
             ("dns.mode", Setting::String("nameservers".into())),
             (
                 "dns.remote.nameservers",
@@ -1010,17 +1106,27 @@ fn engine_proxy() -> i32 {
                 }
             }
             match kind.as_str() {
-                "http" | "http-named" | "http-user" => {
+                "http" | "http-named" | "http-user" | "system" | "system-set-aside" => {
                     visit(http_at("page.test")).await?;
                     subresources_are_right().await?;
                     visit(gopher_at("127.0.0.1")).await?;
                     if direct() != (0, 1) {
                         return Err(format!("the proxy got {asked:?}, the servers {:?}", direct()));
                     }
+                    if kind == "system" {
+                        visit(http_at("a.named.test")).await?;
+                        if direct() != (0, 1) || !asked.lock().iter().any(|host| host == "a.named.test") {
+                            return Err(format!("a.named.test went past the proxy, which got {asked:?}"));
+                        }
+                        visit(http_at("127.0.0.1")).await?;
+                        if direct().0 == 0 {
+                            return Err(format!("127.0.0.1 went to the proxy, which got {asked:?}"));
+                        }
+                    }
                 }
                 kind if kind.starts_with("unusable") => {
                     let gopher_loads = visit(gopher_at("127.0.0.1")).await.is_ok();
-                    let expected = name == "HTTP_PROXY";
+                    let expected = name != "ALL_PROXY";
                     match visit(http_at("127.0.0.1")).await {
                         Ok(()) => {
                             return Err(format!(
@@ -1161,6 +1267,25 @@ async fn finished(events: &mut EngineEvents, url: &str) -> Result<(), String> {
     next_engine_event(events, deadline, url, done).await.map(|_| ())
 }
 
+/// Whether the broker logged that the hosts file was cut for the network process.
+struct HostsCut(std::sync::atomic::AtomicBool);
+
+static HOSTS_CUT: HostsCut = HostsCut(std::sync::atomic::AtomicBool::new(false));
+
+impl log::Log for HostsCut {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        if record.args().to_string().contains("the hosts file does not fit") {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 /// The DoH settings of the network process scenarios, for a server at `url`, with no
 /// fallback.
 fn doh_config(url: &str) -> Result<gosub_dns::DnsConfig, String> {
@@ -1194,15 +1319,23 @@ fn doh_config(url: &str) -> Result<gosub_dns::DnsConfig, String> {
 ///   over the pooled connection;
 /// - `blocked`: the table then blocks `a.test`, and the next request fails;
 /// - `respawn`: the table points at ::1 and the process is ended; the respawned one keeps
-///   the new table.
+///   the new table;
+/// - `large`: as `moved`, with names behind `a.test`, and a hosts file, that are over the
+///   message limit together. Names come from the hosts file too, the broker logs that it was
+///   cut, and a respawned process is sent both again.
+///   The process starts, and takes the new table without a respawn.
+/// - `reset-fails <link>` (Linux): the trust store, a symlink that `SSL_CERT_FILE` names too,
+///   is gone while the table moves `a.test`, so no fetcher can drop its connections. Once it
+///   is back, the next request through each fetcher goes to the new address.
 fn dns_live() -> i32 {
     use gosub_engine::net::process::client::{NetProcess, Outbound};
     use gosub_engine::net::process::protocol::FetchOutcome;
     use gosub_engine::net::ssrf::AddressSpace;
 
     let variant = std::env::args().nth(2).unwrap_or_default();
-    if !["moved", "blocked", "respawn"].contains(&variant.as_str()) {
-        eprintln!("unknown variant {variant:?}; one of moved, blocked, respawn");
+    let known = ["moved", "blocked", "respawn", "large"].contains(&variant.as_str());
+    if !known && !(cfg!(target_os = "linux") && variant == "reset-fails") {
+        eprintln!("unknown variant {variant:?}; one of moved, blocked, respawn, large, reset-fails");
         return 2;
     }
     let (v4, v6) = match loopback_pair() {
@@ -1218,16 +1351,48 @@ fn dns_live() -> i32 {
     };
     let first = serve_tagged(v4, "first");
     serve_tagged(v6, "second");
+    let more: String = if variant == "large" {
+        let rest = "a".repeat(190);
+        (0..100_000).map(|i| format!(",{i:06}{rest}.test=")).collect()
+    } else {
+        String::new()
+    };
+    let hosts = match variant.as_str() {
+        "large" => [
+            b"127.0.0.1 h.test\n".as_slice(),
+            // Comments: a long list of names takes a debug build too long to load.
+            &b"# a comment line\n".repeat(8 * 1024 * 1024 / 17 - 1),
+        ]
+        .concat(),
+        _ => Vec::new(),
+    };
     let config = |table: &str| {
         gosub_dns::DnsConfig::from_settings_and_files(
             |key| match key {
                 "dns.local.enabled" => "true".to_string(),
-                "dns.local.table" => table.to_string(),
+                "dns.local.table" => format!("{table}{more}"),
+                "dns.mode" if variant == "large" => "nameservers".to_string(),
+                "dns.remote.nameservers" if variant == "large" => "192.0.2.1".to_string(),
+                "dns.remote.timeout" if variant == "large" => "2".to_string(),
+                "dns.remote.retries" if variant == "large" => "1".to_string(),
+                "dns.remote.use_hosts_file" if variant == "large" => "true".to_string(),
                 _ => String::new(),
             },
-            |_| Ok(Vec::new()),
+            |_| Ok(hosts.clone()),
         )
     };
+    if variant == "large" {
+        let errors = config("a.test=127.0.0.1").errors().to_vec();
+        if !errors.is_empty() {
+            eprintln!("the DNS settings have errors: {errors:?}");
+            return 1;
+        }
+        if log::set_logger(&HOSTS_CUT).is_err() {
+            eprintln!("a logger is already installed");
+            return 1;
+        }
+        log::set_max_level(log::LevelFilter::Warn);
+    }
     let settings = gosub_engine::net::FetcherSettings {
         dns: config("a.test=127.0.0.1"),
         ..gosub_engine::net::FetcherSettings::default()
@@ -1243,10 +1408,11 @@ fn dns_live() -> i32 {
         eprintln!("could not start a runtime");
         return 1;
     };
-    let get = |net: &NetProcess| {
+    let get_by = |net: &NetProcess, dns_cache: gosub_engine::zone::DnsCache| {
         let cancel = tokio_util::sync::CancellationToken::new();
         let out = Outbound {
             reach: AddressSpace::Loopback,
+            dns_cache,
             ..Outbound::get(format!("http://a.test:{port}/"))
         };
         match runtime.block_on(net.fetch(out, &cancel, None)).outcome {
@@ -1254,6 +1420,7 @@ fn dns_live() -> i32 {
             other => Err(format!("{other:?}")),
         }
     };
+    let get = |net: &NetProcess| get_by(net, gosub_engine::zone::DnsCache::Shared);
 
     let result = (|| -> Result<String, String> {
         if get(&net)? != "first" {
@@ -1267,12 +1434,87 @@ fn dns_live() -> i32 {
                     other => Err(format!("a.test still answered from 127.0.0.1 ({other})")),
                 }
             }
+            "large" => {
+                let cut = || HOSTS_CUT.0.swap(false, std::sync::atomic::Ordering::Relaxed);
+                if !cut() {
+                    return Err("the cut at the start was not logged".into());
+                }
+                let pid = net.pid();
+                net.set_dns(config("a.test=::1"));
+                if !cut() {
+                    return Err("the cut on the change was not logged".into());
+                }
+                let body = get(&net)?;
+                if net.pid() != pid {
+                    return Err("the network process was respawned".into());
+                }
+                if body != "second" {
+                    return Err(format!("a.test still answered from 127.0.0.1 ({body})"));
+                }
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let out = Outbound {
+                    reach: AddressSpace::Loopback,
+                    ..Outbound::get(format!("http://h.test:{port}/"))
+                };
+                match runtime.block_on(net.fetch(out, &cancel, None)).outcome {
+                    FetchOutcome::Ok { status: 200, .. } => {}
+                    other => return Err(format!("h.test did not come from the hosts file: {other:?}")),
+                }
+                net.condemn();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while net.is_alive() {
+                    if std::time::Instant::now() > deadline {
+                        return Err("the broker did not notice the kill".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                net.ensure_alive();
+                match get(&net)?.as_str() {
+                    "second" => Ok("a.test moved to ::1 in a large table, also after a respawn".into()),
+                    other => Err(format!("the respawned process went back to 127.0.0.1 ({other})")),
+                }
+            }
             "blocked" => {
                 net.set_dns(config("a.test="));
                 match get(&net) {
                     Err(e) => Ok(format!("a.test is blocked: {e}")),
                     Ok(body) => Err(format!("a blocked a.test still loaded ({body})")),
                 }
+            }
+            #[cfg(target_os = "linux")]
+            "reset-fails" => {
+                use gosub_engine::zone::DnsCache::{Off, Shared};
+                let expect = |dns_cache, body: &str, when: &str| match get_by(&net, dns_cache)? {
+                    got if got == body => Ok(()),
+                    got => Err(format!("{when}: {got} answered, not {body} ({dns_cache:?})")),
+                };
+                let link = std::env::args().nth(3).ok_or("no link to the trust store given")?;
+                let io = |e: std::io::Error| format!("{link}: {e}");
+                let store = std::fs::read_link(&link).map_err(io)?;
+                let take_away = || std::fs::remove_file(&link).map_err(io);
+                let put_back = || std::os::unix::fs::symlink(&store, &link).map_err(io);
+
+                expect(Off, "first", "at the start")?;
+                take_away()?;
+                net.set_dns(config("a.test=::1"));
+                expect(Shared, "first", "no trust store")?;
+                expect(Shared, "first", "no trust store, second try")?;
+                put_back()?;
+                expect(Shared, "second", "the trust store is back")?;
+                take_away()?;
+                expect(Shared, "second", "nothing left to reset")?;
+                expect(Off, "first", "no trust store, the other fetcher")?;
+                put_back()?;
+                expect(Off, "second", "the trust store is back, the other fetcher")?;
+                take_away()?;
+                net.set_dns(config("a.test=127.0.0.1"));
+                expect(Shared, "second", "moved again, no trust store")?;
+                put_back()?;
+                expect(Shared, "first", "moved again, the trust store is back")?;
+                net.set_dns(config("a.test=::1"));
+                expect(Shared, "second", "moved with a trust store")?;
+                expect(Off, "second", "moved with a trust store")?;
+                Ok("every fetcher dropped its connections once it could".into())
             }
             _ => {
                 net.set_dns(config("a.test=::1"));
@@ -2017,7 +2259,18 @@ fn engine_dns_ask() -> i32 {
                 .settings()
                 .set("dns.remote.timeout", Setting::UInt(3))
                 .map_err(|e| format!("could not set dns.remote.timeout: {e}"))?;
-            // The change reaches the network process through the I/O thread.
+            // The change reaches the network process through the I/O thread. No lookup runs on
+            // the resolver it replaces, which takes the question back.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while let Some(question) = engine.dns_fallback_question() {
+                if std::time::Instant::now() > deadline {
+                    return Err(format!(
+                        "the question about {} is still out after the settings change",
+                        question.host
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
             let mut second = (false, false);
             for _ in 0..20 {
                 tab.navigate("http://b.invalid/")
@@ -7988,6 +8241,7 @@ fn engine_remote_stand_in_title<F: FontSystem + Default>() -> i32 {
                     html: "<html><head><title>Problem loading page</title></head><body><p>offline</p></body></html>"
                         .into(),
                     base_url: dead.into(),
+                    failed_nav_id: None,
                 })
                 .await;
             if !titled.await {
@@ -8374,6 +8628,7 @@ fn engine_internal_pages<F: FontSystem + Default>() -> i32 {
                 .send(TabCommand::LoadHtml {
                     html: "<html><head><title>Embedder page</title></head><body><p>x</p></body></html>".into(),
                     base_url: "about:blank".into(),
+                    failed_nav_id: None,
                 })
                 .await;
             let committed = loop {
@@ -14384,6 +14639,7 @@ fn engine_security() -> i32 {
             tab.send(TabCommand::LoadHtml {
                 html: "<html><head><title>Problem loading page</title></head><body>offline</body></html>".into(),
                 base_url: url.clone(),
+                failed_nav_id: None,
             })
             .await
             .map_err(|e| format!("load html at {url}: {e}"))?;

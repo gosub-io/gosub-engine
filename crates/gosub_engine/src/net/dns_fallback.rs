@@ -4,10 +4,10 @@
 //! [`GosubEngine::answer_dns_fallback`](crate::GosubEngine::answer_dns_fallback); an allow starts
 //! each navigation that failed waiting for it again.
 
-use crate::engine::events::{EngineEvent, TabCommand};
-use crate::engine::types::EventChannel;
+use crate::engine::events::EngineEvent;
+use crate::engine::types::{EventChannel, NavigationId, TabMessage};
 use crate::tab::TabId;
-use gosub_dns::{AskFallback, FallbackQuestion, FallbackReply, ResolveError};
+use gosub_dns::{AskFallback, FallbackQuestion, FallbackReply, FALLBACK_PENDING};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +31,8 @@ pub(crate) struct DnsFallbackPrompt {
     state: Mutex<State>,
 }
 
-/// A question's server and reason. An answer covers the questions out with the same.
+/// A question's server and reason. An answer covers the questions out with the same, and a
+/// lookup waits for the one of its own resolver.
 type Group = (String, DnsFallbackReason);
 
 #[derive(Default)]
@@ -42,18 +43,18 @@ struct State {
     open: Vec<Open>,
     /// The token of the last question taken.
     last_token: u64,
-    /// Names a lookup failed on with `FallbackPending`, with the groups out at the time: the
-    /// lookup waits for one of them, which one is not known here.
+    /// Names a lookup failed on with `FallbackPending`, with the groups such lookups wait for,
+    /// the newest last. More than one when two resolvers looked the name up.
     pending: HashMap<String, Vec<Group>>,
     /// Tabs whose navigation failed on one of those names.
     failed: HashMap<TabId, Failed>,
-    /// Names an allow let through, with the tabs started again for them since. A navigation
-    /// whose failure on one comes in after the answer is started again at once, once: a
-    /// lookup that still waits does not start it over and over. The next allow counts anew.
-    allowed: HashMap<String, HashSet<TabId>>,
-    /// The last answer let every name through, and no question was put since: a name whose
-    /// lookup noted itself only after that answer counts as allowed too.
-    every_name: bool,
+    /// Names an allow let through. A navigation whose failure on one comes in after the answer
+    /// is started again at once, once: a lookup that still waits does not start it over and
+    /// over. The next allow counts anew.
+    allowed: HashMap<String, Allowed>,
+    /// The group of the last answer, when that let every name through and no question was put
+    /// since: a name whose lookup noted itself only after that answer counts as allowed too.
+    every_name: Option<Group>,
     /// The token of the newest question whose answer set `every_name`. The answer to an older
     /// one, still on its way to the resolvers meanwhile, leaves it alone.
     every_name_by: u64,
@@ -71,12 +72,29 @@ struct Applying {
     names: Vec<String>,
 }
 
+/// A name an allow let through.
+struct Allowed {
+    /// Of the question allowed.
+    group: Group,
+    /// The tabs started again for it since.
+    started: HashSet<TabId>,
+}
+
 /// A navigation that failed waiting for the answer.
 struct Failed {
     /// The name it waited on.
     name: String,
+    /// The question it waits for.
+    group: Group,
     /// Weak, so a closed tab is not kept.
-    tab: mpsc::WeakSender<TabCommand>,
+    tab: FailedTab,
+}
+
+/// A tab, and its navigation that failed.
+#[derive(Clone)]
+pub(crate) struct FailedTab {
+    pub(crate) nav_id: NavigationId,
+    pub(crate) tx: mpsc::WeakSender<TabMessage>,
 }
 
 /// Where the answer to a question goes: a resolver in this process, or one in the network
@@ -181,7 +199,7 @@ impl DnsFallbackPrompt {
         let token = state.last_token;
         state.open.push(Open { token, question, reply });
         if state.open.len() == 1 {
-            state.every_name = false;
+            state.every_name = None;
             state.tell(events);
         }
         Ok(())
@@ -240,17 +258,17 @@ impl DnsFallbackPrompt {
         let retry = state.settle(&group, only, allow);
         if token > state.every_name_by {
             state.every_name_by = token;
-            state.every_name = every_name;
+            state.every_name = every_name.then(|| group.clone());
         }
         if every_name {
             // The names allowed before are allowed anew.
-            state.allowed.values_mut().for_each(HashSet::clear);
+            state.allowed.values_mut().for_each(|allowed| allowed.started.clear());
         }
         if allow {
             // An embedder that answers from the event handler can be in before the lookup that
             // asked has noted its name.
             for name in hosts {
-                state.allow(name);
+                state.allow(name, group.clone());
             }
         }
         drop(state);
@@ -259,53 +277,62 @@ impl DnsFallbackPrompt {
         }
     }
 
-    /// A lookup of `host` failed with `FallbackPending`. Kept only while a question is out.
-    pub(crate) fn note_pending(&self, host: &str) {
+    /// A lookup of `host` failed with `FallbackPending`, waiting for the question with `server`
+    /// and `reason`. Kept only while `server` has a question out: one for the other reason will
+    /// do, as the resolver asks about this name after it.
+    pub(crate) fn note_pending(&self, host: &str, server: &str, reason: DnsFallbackReason) {
         let Some(name) = name_of(host) else { return };
         let mut state = self.state.lock();
-        let mut groups: Vec<Group> = state.open.iter().map(Open::group).collect();
-        groups.extend(state.applying.iter().map(|applying| applying.group.clone()));
-        if groups.is_empty() || (state.pending.len() >= MOST_PENDING && !state.pending.contains_key(&name)) {
+        if !state.asks(server) || (state.pending.len() >= MOST_PENDING && !state.pending.contains_key(&name)) {
             return;
         }
+        let group = (server.to_string(), reason);
         let waits = state.pending.entry(name).or_default();
-        for group in groups {
-            if !waits.contains(&group) {
-                waits.push(group);
-            }
-        }
+        waits.retain(|waits| *waits != group);
+        waits.push(group);
     }
 
     /// The navigation of `tab_id` failed with `error`. When it failed on the lookup of a name
     /// that waits for the answer, this says true, and it is started again through `tab` on an
     /// allow; at once when the allow came in before the failure.
-    pub(crate) fn note_failed(&self, tab_id: TabId, error: &str, tab: mpsc::WeakSender<TabCommand>) -> bool {
+    pub(crate) fn note_failed(&self, tab_id: TabId, error: &str, tab: FailedTab) -> bool {
         let Some(name) = waited_on(error) else {
             return false;
         };
-        let mut state = self.state.lock();
-        if state.every_name && !state.allowed.contains_key(&name) {
-            state.allow(name.clone());
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        // The error does not say which question the lookup waits for: the newest one noted.
+        let waits = state.pending.get(&name).and_then(|waits| waits.last()).cloned();
+        if let Some(group) = state.every_name.clone() {
+            if !state.allowed.contains_key(&name) {
+                state.allow(name.clone(), group);
+            }
         }
         // Before `pending`: a lookup that noted itself after the allow, with the next question
-        // out by then, waits there for an answer that is not its own. Not with a question out
-        // about the name itself, or its answer on the way: that allow was for an earlier outage.
-        let asked = state.open.iter().any(|open| open.name() == name)
-            || state.applying.iter().any(|applying| applying.names.contains(&name));
-        if !asked
-            && state
-                .allowed
-                .get_mut(&name)
-                .is_some_and(|started| started.insert(tab_id))
-        {
-            drop(state);
-            retry_tab(tab);
-            return true;
+        // out by then, waits there for an answer that is not its own. Not with the same question
+        // out about the name itself, or its answer on the way: that allow was for an earlier
+        // outage. A lookup that waits for another question is started once too many here, as its
+        // error looks the same; it waits for its own answer after that.
+        if let Some(allowed) = state.allowed.get_mut(&name) {
+            let group = &allowed.group;
+            let asked = state
+                .open
+                .iter()
+                .any(|open| open.group() == *group && open.name() == name)
+                || state
+                    .applying
+                    .iter()
+                    .any(|applying| applying.group == *group && applying.names.contains(&name));
+            if !asked && allowed.started.insert(tab_id) {
+                drop(guard);
+                retry_tab(tab);
+                return true;
+            }
         }
-        if !state.pending.contains_key(&name) {
+        let Some(group) = waits else {
             return false;
-        }
-        state.failed.insert(tab_id, Failed { name, tab });
+        };
+        state.failed.insert(tab_id, Failed { name, group, tab });
         true
     }
 
@@ -330,8 +357,15 @@ impl DnsFallbackPrompt {
 }
 
 impl State {
+    /// Whether `server` has a question out, or an answer to one on its way.
+    fn asks(&self, server: &str) -> bool {
+        self.open.iter().any(|open| open.question.server == server)
+            || self.applying.iter().any(|applying| applying.group.0 == server)
+    }
+
     /// Drops the questions the resolver no longer waits for: the server answered again, or the
-    /// resolver was replaced. A group with none left no longer holds its names back.
+    /// resolver was replaced. A group with none left no longer holds its names back, nor does
+    /// one the resolver had still to ask about.
     fn drop_unwanted(&mut self, events: &EventChannel) {
         let first = self.open.first().map(|open| open.token);
         let (open, gone): (Vec<Open>, Vec<Open>) = std::mem::take(&mut self.open)
@@ -348,16 +382,21 @@ impl State {
             {
                 self.settle(&group, None, false);
             }
+            if !self.asks(&group.0) {
+                for reason in [DnsFallbackReason::Unreachable, DnsFallbackReason::CertificateRejected] {
+                    self.settle(&(group.0.clone(), reason), None, false);
+                }
+            }
         }
         if self.open.first().map(|open| open.token) != first {
             self.tell(events);
         }
     }
 
-    /// `group` no longer holds back its names, or only the name `only`. A name nothing holds
-    /// back any more lets its failed navigations go; returned to start again with `allow`,
-    /// and the name kept in `allowed`. A name with a question of its own out, or the
-    /// answer to it on its way, waits for that.
+    /// `group` no longer holds back its names, or only the name `only`. The failed navigations
+    /// that waited for it on such a name are let go; returned to start again with `allow`, and
+    /// the name kept in `allowed`. A name with a question of its own out, or the answer to it on
+    /// its way, waits for that.
     fn settle(&mut self, group: &Group, only: Option<&str>, allow: bool) -> Vec<Failed> {
         let mut freed = HashSet::new();
         let mut asked: Vec<String> = self
@@ -372,17 +411,16 @@ impl State {
             if only.is_some_and(|only| only != name) || asked.contains(name) {
                 return true;
             }
-            waits.retain(|waits| waits != group);
-            if waits.is_empty() {
+            if waits.contains(group) {
                 freed.insert(name.clone());
-                return false;
             }
-            true
+            waits.retain(|waits| waits != group);
+            !waits.is_empty()
         });
         let tabs: Vec<TabId> = self
             .failed
             .iter()
-            .filter(|(_, failed)| freed.contains(&failed.name))
+            .filter(|(_, failed)| failed.group == *group && freed.contains(&failed.name))
             .map(|(tab, _)| *tab)
             .collect();
         let failed: Vec<Failed> = tabs.iter().filter_map(|tab| self.failed.remove(tab)).collect();
@@ -393,17 +431,18 @@ impl State {
             self.allowed.clear();
         }
         for name in freed {
-            self.allow(name);
+            self.allow(name, group.clone());
         }
         failed
     }
 
     /// Full, the old names go: a name just allowed is never refused.
-    fn allow(&mut self, name: String) {
+    fn allow(&mut self, name: String, group: Group) {
         if self.allowed.len() >= MOST_PENDING && !self.allowed.contains_key(&name) {
             self.allowed.clear();
         }
-        self.allowed.insert(name, HashSet::new());
+        let started = HashSet::new();
+        self.allowed.insert(name, Allowed { group, started });
     }
 
     /// Tells the embedder about the first question out.
@@ -416,16 +455,17 @@ impl State {
 
 /// Tells a tab to start its failed navigation again; from a task when there is a runtime, as
 /// the tab may be the caller.
-fn retry_tab(tab: mpsc::WeakSender<TabCommand>) {
-    let Some(tab) = tab.upgrade() else { return };
+fn retry_tab(tab: FailedTab) {
+    let message = TabMessage::RetryAfterDnsFallback(tab.nav_id);
+    let Some(tab) = tab.tx.upgrade() else { return };
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) => {
             runtime.spawn(async move {
-                let _ = tab.send(TabCommand::RetryAfterDnsFallback).await;
+                let _ = tab.send(message).await;
             });
         }
         Err(_) => {
-            if tab.try_send(TabCommand::RetryAfterDnsFallback).is_err() {
+            if tab.try_send(message).is_err() {
                 log::warn!("dns: a tab whose navigation waited for the fallback could not be told");
             }
         }
@@ -445,7 +485,7 @@ fn name_of(host: &str) -> Option<String> {
 /// (`socket.rs`), and the error reaches the tab only as text.
 // TODO(GOS-996): read the name from a DNS failure kind on sonar's error, not from the text.
 pub(crate) fn waited_on(error: &str) -> Option<String> {
-    let reason = format!(" did not resolve: {}", ResolveError::FallbackPending);
+    let reason = format!(" did not resolve: {FALLBACK_PENDING}");
     let at = error.find(&reason)?;
     let (before, name) = error[..at].rsplit_once(' ')?;
     if !(before.ends_with("host") || before.ends_with("proxy")) {
@@ -543,32 +583,77 @@ mod tests {
         assert!(prompt.ask(question(host), Resolver::default().reply(), events).is_ok());
     }
 
+    /// Asks about `host` for a resolver of `server`.
+    fn ask_for(prompt: &DnsFallbackPrompt, host: &str, server: &str, events: &EventChannel) -> Resolver {
+        let (resolver, mut question) = (Resolver::default(), question(host));
+        question.server = server.to_string();
+        assert!(prompt.ask(question, resolver.reply(), events).is_ok());
+        resolver
+    }
+
+    /// A lookup of `host` waits for the question of `dns.test`.
+    fn note(prompt: &DnsFallbackPrompt, host: &str) {
+        note_for(prompt, host, "dns.test");
+    }
+
+    fn note_for(prompt: &DnsFallbackPrompt, host: &str, server: &str) {
+        prompt.note_pending(host, server, DnsFallbackReason::Unreachable);
+    }
+
     /// Answers the question out, as an embedder that saw its event does.
     fn answer_out(prompt: &DnsFallbackPrompt, answer: DnsFallbackAnswer, events: &EventChannel) {
         let token = prompt.question(events).expect("a question is out").token;
         prompt.answer(token, answer, events);
     }
 
-    fn tab() -> (TabId, mpsc::Sender<TabCommand>, mpsc::Receiver<TabCommand>) {
+    /// A tab's own end of its channel, with the navigation that fails in it.
+    struct Tab {
+        nav_id: NavigationId,
+        tx: mpsc::Sender<TabMessage>,
+    }
+
+    impl Tab {
+        fn downgrade(&self) -> FailedTab {
+            FailedTab {
+                nav_id: self.nav_id,
+                tx: self.tx.downgrade(),
+            }
+        }
+    }
+
+    fn tab() -> (TabId, Tab, mpsc::Receiver<TabMessage>) {
         let (tx, rx) = mpsc::channel(4);
-        (TabId::new(), tx, rx)
+        let nav_id = NavigationId::new();
+        (TabId::new(), Tab { nav_id, tx }, rx)
     }
 
     /// The error a navigation to `host` gets when its lookup waits for the answer.
     fn waiting(host: &str) -> String {
-        format!(
-            "connection failed: host {host} did not resolve: {}",
-            ResolveError::FallbackPending
-        )
+        format!("connection failed: host {host} did not resolve: {}", FALLBACK_PENDING)
     }
 
     /// Whether the tab was told to start its failed navigation again. The command is sent from
     /// a task: give it a turn.
-    async fn retried(rx: &mut mpsc::Receiver<TabCommand>) -> bool {
+    async fn retried(rx: &mut mpsc::Receiver<TabMessage>) -> bool {
         tokio::task::yield_now().await;
         tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
             .await
-            .is_ok_and(|command| matches!(command, Some(TabCommand::RetryAfterDnsFallback)))
+            .is_ok_and(|message| matches!(message, Some(TabMessage::RetryAfterDnsFallback(_))))
+    }
+
+    /// The tab is told which navigation to start again when the allow came in before it failed.
+    #[tokio::test]
+    async fn the_tab_is_told_which_navigation_failed() {
+        let (prompt, events, _rx) = enabled();
+        ask(&prompt, "a.test", &events);
+        answer_out(&prompt, DnsFallbackAnswer::UntilRecovered, &events);
+        let (tab_id, tx, mut rx) = tab();
+        assert!(prompt.note_failed(tab_id, &waiting("a.test"), tx.downgrade()));
+        let told = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            matches!(told, Ok(Some(TabMessage::RetryAfterDnsFallback(nav_id))) if nav_id == tx.nav_id),
+            "{told:?}"
+        );
     }
 
     /// Without a prompt the question is not taken, and the embedder hears nothing.
@@ -622,8 +707,8 @@ mod tests {
             let prompt = DnsFallbackPrompt::default();
             prompt.set_enabled(true);
             ask(&prompt, "a.test", &events);
-            prompt.note_pending("a.test");
-            prompt.note_pending("b.test");
+            note(&prompt, "a.test");
+            note(&prompt, "b.test");
             let (a, a_tx, mut a_rx) = tab();
             let (b, b_tx, mut b_rx) = tab();
             let (other, other_tx, mut other_rx) = tab();
@@ -660,8 +745,8 @@ mod tests {
             prompt.set_enabled(true);
             ask(&prompt, "proxy.test", &events);
             ask(&prompt, "asked.test", &events);
-            prompt.note_pending("page.test");
-            prompt.note_pending("asked.test");
+            note(&prompt, "page.test");
+            note(&prompt, "asked.test");
             let (page, page_tx, mut page_rx) = tab();
             let (asked, asked_tx, mut asked_rx) = tab();
             let (late, late_tx, mut late_rx) = tab();
@@ -709,7 +794,7 @@ mod tests {
         };
         assert!(prompt.ask(question("page.test"), Box::new(meanwhile), &events).is_ok());
         ask(&prompt, "proxy.test", &events);
-        prompt.note_pending("page.test");
+        note(&prompt, "page.test");
         let (page, tx, mut rx) = tab();
         assert!(prompt.note_failed(page, &waiting("page.test"), tx.downgrade()));
         answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
@@ -781,16 +866,13 @@ mod tests {
     async fn the_name_comes_from_the_error() {
         let (prompt, events, _rx) = enabled();
         ask(&prompt, "a.test", &events);
-        prompt.note_pending("www.a.test");
-        prompt.note_pending("proxy.test");
+        note(&prompt, "www.a.test");
+        note(&prompt, "proxy.test");
         let (tab_id, tx, _rx) = tab();
         assert!(!prompt.note_failed(tab_id, "connection refused by www.a.test", tx.downgrade()));
         assert!(!prompt.note_failed(tab_id, "host www.a.test did not resolve: not found", tx.downgrade()));
         assert!(prompt.note_failed(tab_id, &waiting("www.a.test"), tx.downgrade()));
-        let proxy = format!(
-            "the proxy proxy.test:1080 did not resolve: {}",
-            ResolveError::FallbackPending
-        );
+        let proxy = format!("the proxy proxy.test:1080 did not resolve: {}", FALLBACK_PENDING);
         assert!(prompt.note_failed(tab_id, &proxy, tx.downgrade()));
     }
 
@@ -798,7 +880,11 @@ mod tests {
     /// policy (http); `socket.rs` tests its own.
     #[tokio::test]
     async fn the_error_the_engine_writes_names_the_host() {
-        let dns: Arc<dyn gosub_dns::Resolver> = crate::net::fake_dns::FakeDns::failing(ResolveError::FallbackPending);
+        let dns: Arc<dyn gosub_dns::Resolver> =
+            crate::net::fake_dns::FakeDns::failing(gosub_dns::ResolveError::FallbackPending {
+                server: "dns.test".to_string(),
+                reason: DnsFallbackReason::Unreachable,
+            });
         let policy = crate::net::ssrf::ReachPolicy::new(dns, crate::net::ssrf::AddressSpace::Loopback);
         let http = gosub_sonar::DnsResolver::resolve(&policy, "Page.Test")
             .await
@@ -811,7 +897,7 @@ mod tests {
     async fn a_tab_that_navigated_again_is_not_started_again() {
         let (prompt, events, _rx) = enabled();
         ask(&prompt, "a.test", &events);
-        prompt.note_pending("a.test");
+        note(&prompt, "a.test");
         let (a, a_tx, mut a_rx) = tab();
         assert!(prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
         prompt.forget(a);
@@ -827,7 +913,7 @@ mod tests {
         let (prompt, events, mut rx) = enabled();
         let (old, next) = (Resolver::default(), Resolver::default());
         assert!(prompt.ask(question("a.test"), old.reply(), &events).is_ok());
-        prompt.note_pending("a.test");
+        note(&prompt, "a.test");
         let (a, a_tx, mut a_rx) = tab();
         assert!(prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
         old.gone.store(true, Ordering::SeqCst);
@@ -968,7 +1054,7 @@ mod tests {
             let (prompt, events, _rx) = enabled();
             ask(&prompt, "a.test", &events);
             answer_out(&prompt, answer, &events);
-            prompt.note_pending("a.test");
+            note(&prompt, "a.test");
             let (a, a_tx, mut a_rx) = tab();
             assert!(
                 prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()),
@@ -986,7 +1072,7 @@ mod tests {
         let (prompt, events, _rx) = enabled();
         ask(&prompt, "a.test", &events);
         answer_out(&prompt, DnsFallbackAnswer::UntilRecovered, &events);
-        prompt.note_pending("b.test");
+        note(&prompt, "b.test");
         let (b, b_tx, mut b_rx) = tab();
         assert!(prompt.note_failed(b, &waiting("b.test"), b_tx.downgrade()));
         assert!(retried(&mut b_rx).await);
@@ -1025,7 +1111,7 @@ mod tests {
     async fn a_failure_while_the_answer_is_taken_waits_for_it() {
         struct Taking {
             prompt: std::sync::Weak<DnsFallbackPrompt>,
-            tab: (TabId, mpsc::WeakSender<TabCommand>),
+            tab: (TabId, FailedTab),
             queued: Arc<AtomicBool>,
         }
         impl Reply for Taking {
@@ -1034,7 +1120,7 @@ mod tests {
             }
             fn answer(self: Box<Self>, _: DnsFallbackAnswer) {
                 let prompt = self.prompt.upgrade().unwrap();
-                prompt.note_pending("a.test");
+                note(&prompt, "a.test");
                 assert!(prompt.note_failed(self.tab.0, &waiting("a.test"), self.tab.1.clone()));
                 let queued = prompt.state.lock().failed.contains_key(&self.tab.0);
                 self.queued.store(queued, Ordering::SeqCst);
@@ -1096,10 +1182,8 @@ mod tests {
     async fn a_no_for_one_server_keeps_what_waits_for_another() {
         let (prompt, events, _rx) = enabled();
         ask(&prompt, "a.test", &events);
-        let mut elsewhere = question("c.test");
-        elsewhere.server = "other.test".to_string();
-        assert!(prompt.ask(elsewhere, Resolver::default().reply(), &events).is_ok());
-        prompt.note_pending("c.test");
+        ask_for(&prompt, "c.test", "other.test", &events);
+        note_for(&prompt, "c.test", "other.test");
         let (c, c_tx, mut c_rx) = tab();
         assert!(prompt.note_failed(c, &waiting("c.test"), c_tx.downgrade()));
         answer_out(&prompt, DnsFallbackAnswer::Deny, &events);
@@ -1115,8 +1199,8 @@ mod tests {
     async fn a_failure_that_comes_in_after_the_allow_starts_again_at_once() {
         let (prompt, events, _rx) = enabled();
         ask(&prompt, "a.test", &events);
-        prompt.note_pending("a.test");
-        prompt.note_pending("b.test");
+        note(&prompt, "a.test");
+        note(&prompt, "b.test");
         answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
         // The resolver asks about the next name that waited.
         ask(&prompt, "b.test", &events);
@@ -1139,11 +1223,11 @@ mod tests {
     #[tokio::test]
     async fn pending_names_are_bounded() {
         let (prompt, events, _rx) = enabled();
-        prompt.note_pending("early.test");
+        note(&prompt, "early.test");
         assert!(prompt.state.lock().pending.is_empty());
         ask(&prompt, "a.test", &events);
         for n in 0..MOST_PENDING + 10 {
-            prompt.note_pending(&format!("n{n}.test"));
+            note(&prompt, &format!("n{n}.test"));
         }
         assert_eq!(prompt.state.lock().pending.len(), MOST_PENDING);
     }
@@ -1158,7 +1242,7 @@ mod tests {
             ask(&prompt, "a.test", &events);
             answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
             ask(&prompt, "b.test", &events);
-            prompt.note_pending("a.test");
+            note(&prompt, "a.test");
             let (a, a_tx, mut a_rx) = tab();
             assert!(prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
             assert!(retried(&mut a_rx).await, "{next:?}: a.test was not started again");
@@ -1168,7 +1252,7 @@ mod tests {
             // The next outage asks about it again: it waits for that answer, also in a tab that
             // was not started again before.
             ask(&prompt, "a.test", &events);
-            prompt.note_pending("a.test");
+            note(&prompt, "a.test");
             let (other, other_tx, mut other_rx) = tab();
             assert!(prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
             assert!(prompt.note_failed(other, &waiting("a.test"), other_tx.downgrade()));
@@ -1179,6 +1263,168 @@ mod tests {
             for rx in [&mut a_rx, &mut other_rx] {
                 assert!(retried(rx).await, "{next:?}: not started after the answer");
             }
+        }
+    }
+
+    /// A navigation follows the answer to the question of the resolver that failed its lookup,
+    /// whatever the answer to another resolver's, before it or after it.
+    #[tokio::test]
+    async fn a_navigation_follows_the_answer_to_its_own_question() {
+        use DnsFallbackAnswer::{Deny, ThisName, UntilRecovered};
+        for allow in [ThisName, UntilRecovered] {
+            for own_first in [true, false] {
+                for own_allowed in [true, false] {
+                    let what = format!("{allow:?}, own first {own_first}, own allowed {own_allowed}");
+                    let (prompt, events, _rx) = enabled();
+                    let (own, other) = (("new.test", "new-dns.test"), ("old.test", "old-dns.test"));
+                    for (host, server) in if own_first { [own, other] } else { [other, own] } {
+                        ask_for(&prompt, host, server, &events);
+                    }
+                    note_for(&prompt, own.0, own.1);
+                    let (a, a_tx, mut a_rx) = tab();
+                    assert!(prompt.note_failed(a, &waiting(own.0), a_tx.downgrade()), "{what}");
+                    for _ in 0..2 {
+                        let host = prompt.question(&events).unwrap().host;
+                        let allowed = (host == own.0) == own_allowed;
+                        answer_out(&prompt, if allowed { allow } else { Deny }, &events);
+                        assert_eq!(retried(&mut a_rx).await, own_allowed && host == own.0, "{what}: {host}");
+                    }
+                    assert_eq!(prompt.waiting_tabs(), 0, "{what}");
+                    assert!(prompt.state.lock().pending.is_empty(), "{what}");
+                }
+            }
+        }
+    }
+
+    /// Two resolvers ask about the same name: each tab follows the answer to the question its
+    /// own lookup waits for.
+    #[tokio::test]
+    async fn two_questions_on_one_name_are_told_apart() {
+        for old_allowed in [true, false] {
+            let (prompt, events, _rx) = enabled();
+            let (old, old_tx, mut old_rx) = tab();
+            let (new, new_tx, mut new_rx) = tab();
+            for (tab_id, tx, server) in [(old, &old_tx, "old-dns.test"), (new, &new_tx, "new-dns.test")] {
+                ask_for(&prompt, "a.test", server, &events);
+                note_for(&prompt, "a.test", server);
+                assert!(prompt.note_failed(tab_id, &waiting("a.test"), tx.downgrade()));
+            }
+            let answers = [DnsFallbackAnswer::ThisName, DnsFallbackAnswer::Deny];
+            let [first, second] = if old_allowed { answers } else { [answers[1], answers[0]] };
+            answer_out(&prompt, first, &events);
+            assert_eq!(retried(&mut old_rx).await, old_allowed);
+            assert!(!retried(&mut new_rx).await, "started by the other question's answer");
+            answer_out(&prompt, second, &events);
+            assert!(!retried(&mut old_rx).await, "started by the other question's answer");
+            assert_eq!(retried(&mut new_rx).await, !old_allowed);
+        }
+    }
+
+    /// A failure that comes in after the allow of its own question is started again at once,
+    /// also when another resolver asks by then and a lookup of the same name waits for that
+    /// question. A navigation of that lookup is started once too, and then follows its own
+    /// answer.
+    #[tokio::test]
+    async fn a_late_failure_is_not_held_by_another_question() {
+        use DnsFallbackAnswer::{Deny, ThisName, UntilRecovered};
+        for (allow, next) in [(ThisName, Deny), (UntilRecovered, Deny), (ThisName, UntilRecovered)] {
+            // The other question is about the same name, or another one.
+            for asked in ["a.test", "b.test"] {
+                for (noted, other_noted) in [(true, true), (true, false), (false, true)] {
+                    let what = format!("{allow:?} {next:?} {asked}, noted {noted}, other noted {other_noted}");
+                    let (prompt, events, _rx) = enabled();
+                    ask_for(&prompt, "a.test", "old-dns.test", &events);
+                    ask_for(&prompt, asked, "new-dns.test", &events);
+                    if noted {
+                        note_for(&prompt, "a.test", "old-dns.test");
+                    }
+                    answer_out(&prompt, allow, &events);
+                    if other_noted {
+                        note_for(&prompt, "a.test", "new-dns.test");
+                    }
+                    let (old, old_tx, mut old_rx) = tab();
+                    assert!(
+                        prompt.note_failed(old, &waiting("a.test"), old_tx.downgrade()),
+                        "{what}"
+                    );
+                    assert!(retried(&mut old_rx).await, "{what}");
+
+                    let (new, new_tx, mut new_rx) = tab();
+                    for started in [true, false] {
+                        note_for(&prompt, "a.test", "new-dns.test");
+                        assert!(
+                            prompt.note_failed(new, &waiting("a.test"), new_tx.downgrade()),
+                            "{what}"
+                        );
+                        assert_eq!(retried(&mut new_rx).await, started, "{what}");
+                    }
+                    assert_eq!(prompt.waiting_tabs(), 1, "{what}");
+                    answer_out(&prompt, next, &events);
+                    assert_eq!(retried(&mut new_rx).await, next != Deny, "{what}");
+                    assert!(!retried(&mut old_rx).await, "{what}");
+                    assert_eq!(prompt.waiting_tabs(), 0, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The same for a name nobody was asked about, after an allow for every name.
+    #[tokio::test]
+    async fn an_allow_for_every_name_holds_with_another_question_noted() {
+        let (prompt, events, _rx) = enabled();
+        ask_for(&prompt, "a.test", "old-dns.test", &events);
+        ask_for(&prompt, "b.test", "new-dns.test", &events);
+        answer_out(&prompt, DnsFallbackAnswer::UntilRecovered, &events);
+        note_for(&prompt, "c.test", "new-dns.test");
+        let (c, c_tx, mut c_rx) = tab();
+        assert!(prompt.note_failed(c, &waiting("c.test"), c_tx.downgrade()));
+        assert!(retried(&mut c_rx).await);
+    }
+
+    /// A question taken back lets go of the navigations that wait for it and no others: an
+    /// allow of the question left starts only its own again.
+    #[tokio::test]
+    async fn a_question_taken_back_leaves_what_waits_for_another() {
+        for own_gone in [true, false] {
+            let (prompt, events, _rx) = enabled();
+            let own = ask_for(&prompt, "a.test", "new-dns.test", &events);
+            let other = ask_for(&prompt, "a.test", "old-dns.test", &events);
+            note_for(&prompt, "a.test", "new-dns.test");
+            let (a, a_tx, mut a_rx) = tab();
+            assert!(prompt.note_failed(a, &waiting("a.test"), a_tx.downgrade()));
+            let gone = if own_gone { own } else { other };
+            gone.gone.store(true, Ordering::SeqCst);
+            answer_out(&prompt, DnsFallbackAnswer::UntilRecovered, &events);
+            assert_eq!(retried(&mut a_rx).await, !own_gone, "own gone {own_gone}");
+            assert_eq!(prompt.waiting_tabs(), 0);
+        }
+    }
+
+    /// A name that waits for the other reason of its server than the question out is about: the
+    /// resolver asks about it next, and that answer counts. With the question taken back
+    /// instead, nothing waits any more.
+    #[tokio::test]
+    async fn a_name_waits_for_the_question_with_its_own_reason() {
+        for taken_back in [false, true] {
+            let (prompt, events, _rx) = enabled();
+            let first = ask_for(&prompt, "a.test", "dns.test", &events);
+            prompt.note_pending("b.test", "dns.test", DnsFallbackReason::CertificateRejected);
+            let (b, b_tx, mut b_rx) = tab();
+            assert!(prompt.note_failed(b, &waiting("b.test"), b_tx.downgrade()));
+            if taken_back {
+                first.gone.store(true, Ordering::SeqCst);
+                assert!(prompt.question(&events).is_none());
+                assert_eq!(prompt.waiting_tabs(), 0);
+                assert!(prompt.state.lock().pending.is_empty());
+                continue;
+            }
+            answer_out(&prompt, DnsFallbackAnswer::Deny, &events);
+            let mut next = question("b.test");
+            next.reason = DnsFallbackReason::CertificateRejected;
+            assert!(prompt.ask(next, Resolver::default().reply(), &events).is_ok());
+            assert!(!retried(&mut b_rx).await);
+            answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+            assert!(retried(&mut b_rx).await);
         }
     }
 }

@@ -8,9 +8,14 @@ pub use gosub_sonar::net::fetcher_context::FetcherContext;
 /// present falls back to [`FetcherConfig::default`] (the gosub-sonar defaults, including the user
 /// agent).
 pub fn fetcher_config_from(cfg: &gosub_config::Config) -> FetcherConfig {
+    zone_settings(cfg).fetcher_config()
+}
+
+/// The settings for a zone's fetchers in this process.
+pub(crate) fn zone_settings(cfg: &gosub_config::Config) -> FetcherSettings {
     // Runs on each zone's first fetch; the DNS settings are not needed here, and parsing a
     // large override table every time would be wasted work.
-    FetcherSettings::with_dns(cfg, gosub_dns::DnsConfig::default()).fetcher_config()
+    FetcherSettings::with_dns(cfg, gosub_dns::DnsConfig::default())
 }
 
 /// The `dns.*` settings, with the system files they need read from `files`.
@@ -28,6 +33,30 @@ pub(crate) fn dns_config_from(cfg: &gosub_config::Config, files: &gosub_dns::Sys
         },
         files,
     )
+}
+
+/// Kept free in the message that carries the DNS configuration, for the other settings in it.
+#[cfg(feature = "process-isolation")]
+const OTHER_SETTINGS_LEN: u64 = 1024 * 1024;
+
+/// Shortens the hosts file in `dns` until the network process can be sent it, at its start and
+/// on a later change. Only for what is sent: a resolver in this process takes the whole file.
+/// The override table is bounded where it is read.
+#[cfg(feature = "process-isolation")]
+pub(crate) fn fit_message(mut dns: gosub_dns::DnsConfig) -> gosub_dns::DnsConfig {
+    let max = u64::from(gosub_ipc::MAX_FRAME_LEN) - OTHER_SETTINGS_LEN;
+    match gosub_ipc::frame_len(&dns) {
+        Ok(len) if len > max => {
+            // Logged here: the network process has no log of its own.
+            if dns.shorten_hosts((len - max) as usize) {
+                if let Some(warning) = dns.warnings().last() {
+                    log::warn!("network process: {warning}");
+                }
+            }
+        }
+        _ => {}
+    }
+    dns
 }
 
 /// What the `net.*` and `dns.*` settings set on a fetcher, as read from the settings store.
@@ -48,7 +77,8 @@ pub struct FetcherSettings {
     /// What the resolver is built from ([`gosub_dns::build`]), errors included: the network
     /// process has to fail closed on the same settings the broker does.
     pub dns: gosub_dns::DnsConfig,
-    /// The proxy variables as the broker read them: the network process cannot see its own.
+    /// The proxy variables and the system's proxy as the broker read them: the network process
+    /// cannot see its own.
     pub proxy: crate::net::proxy_vars::ProxyVars,
 }
 
@@ -60,8 +90,8 @@ impl FetcherSettings {
         Self::with_dns(cfg, dns_config_from(cfg, &gosub_dns::SystemFiles::default()))
     }
 
-    /// The `net.*` settings from `cfg` and the proxy from the environment, with `dns` read
-    /// already.
+    /// The `net.*` settings from `cfg` and the proxy from the environment or the system, with
+    /// `dns` read already.
     pub(crate) fn with_dns(cfg: &gosub_config::Config, dns: gosub_dns::DnsConfig) -> Self {
         use std::time::Duration;
 
@@ -84,7 +114,7 @@ impl FetcherSettings {
             read_idle_timeout: Duration::from_secs(cfg.get_uint("net.timeout.read_idle_secs") as u64),
             total_body_timeout: (body_secs > 0).then(|| Duration::from_secs(body_secs as u64)),
             dns,
-            proxy: crate::net::proxy_vars::ProxyVars::from_env(),
+            proxy: crate::net::proxy_vars::ProxyVars::in_use(),
         }
     }
 
@@ -585,6 +615,101 @@ mod settings_tests {
         assert_eq!(errors, ["dns.mode: 'doq' is not a mode this engine has"]);
     }
 
+    /// The DNS configuration read from `table` and, in `mode`, from `hosts`.
+    #[cfg(feature = "process-isolation")]
+    fn dns_from(mode: &str, table: &str, hosts: &[u8]) -> gosub_dns::DnsConfig {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = gosub_dns::SystemFiles {
+            resolv_conf: tmp.path().join("resolv.conf"),
+            hosts: tmp.path().join("hosts"),
+        };
+        std::fs::write(&files.hosts, hosts).unwrap();
+        let cfg = default_config();
+        for (key, value) in [
+            ("dns.mode", Setting::String(mode.into())),
+            ("dns.local.table", Setting::Map(vec![table.into()])),
+            ("dns.remote.nameservers", Setting::Map(vec!["192.0.2.1".into()])),
+            (
+                "dns.remote.doh.url",
+                Setting::String("https://192.0.2.1/dns-query".into()),
+            ),
+        ] {
+            cfg.set_transient(key, value).unwrap();
+        }
+        let dns = dns_config_from(&cfg, &files);
+        assert!(dns.errors().is_empty(), "{:?}", dns.errors());
+        dns
+    }
+
+    /// Whether the network process can be sent `dns`, at its start and later.
+    #[cfg(feature = "process-isolation")]
+    fn fits(dns: &gosub_dns::DnsConfig) -> bool {
+        use crate::net::process::protocol::ToNet;
+        let settings = FetcherSettings::with_dns(&default_config(), dns.clone());
+        let (mut broker, _child) = gosub_ipc::local_pair();
+        broker.send(&ToNet::Configure(Box::new(settings))).is_ok()
+            && broker.send(&ToNet::Dns(Box::new(dns.clone()))).is_ok()
+    }
+
+    /// A full override table and a full hosts file are over the message limit together: the
+    /// hosts file is cut for the network process, at a line, and the table is not. A resolver in
+    /// this process gets both whole.
+    #[cfg(feature = "process-isolation")]
+    #[test]
+    fn a_hosts_file_is_cut_to_fit_the_message_next_to_the_table() {
+        // 83 bytes a name, just under what the table takes.
+        let table: Vec<String> = (0..100_000)
+            .map(|i| format!("{i:06}.{}test=", "a.".repeat(36)))
+            .collect();
+        let table = table.join(",");
+        let alone = dns_from("system", &table, b"");
+        assert!(alone.warnings().is_empty(), "{:?}", alone.warnings());
+        // Not UTF-8 either: the cut is at a line whatever is in it.
+        let line = b"192.0.2.9 h\xe9.test \xc3\xa9.test\n";
+        let hosts = line.repeat(8 * 1024 * 1024 / line.len());
+        for mode in ["nameservers", "doh"] {
+            let whole = dns_from(mode, &table, &hosts);
+            assert!(whole.warnings().is_empty(), "{mode}: {:?}", whole.warnings());
+            assert!(!fits(&whole), "{mode}");
+            let dns = fit_message(whole);
+            assert!(fits(&dns), "{mode}");
+            assert_eq!(dns.overrides, alone.overrides, "{mode}");
+            let [warning] = dns.warnings() else {
+                panic!("{mode}: {:?}", dns.warnings());
+            };
+            assert_eq!(warning.setting, "dns.remote.use_hosts_file");
+            let kept: usize = warning
+                .problem
+                .split_once("its first ")
+                .and_then(|(_, rest)| rest.split_once(' '))
+                .unwrap()
+                .0
+                .parse()
+                .unwrap();
+            assert_eq!(kept % line.len(), 0, "{mode}: cut inside a line");
+            // No more than needed: what is left free is less than a line.
+            let max = u64::from(gosub_ipc::MAX_FRAME_LEN) - OTHER_SETTINGS_LEN;
+            assert!(
+                gosub_ipc::frame_len(&dns).unwrap() > max - line.len() as u64,
+                "{mode}: {kept}"
+            );
+        }
+    }
+
+    /// A block list of a normal size and a full hosts file both go whole.
+    #[cfg(feature = "process-isolation")]
+    #[test]
+    fn a_normal_block_list_leaves_the_hosts_file_whole() {
+        let table: Vec<String> = (0..100_000)
+            .map(|i| format!("ads{i:06}.tracker.example.com="))
+            .collect();
+        let hosts = b"192.0.2.9 h.test\n".repeat(8 * 1024 * 1024 / 17);
+        let dns = fit_message(dns_from("nameservers", &table.join(","), &hosts));
+        assert!(dns.warnings().is_empty(), "{:?}", dns.warnings());
+        assert!(gosub_ipc::frame_len(&dns).unwrap() > hosts.len() as u64);
+        assert!(fits(&dns));
+    }
+
     /// Remembers which keys were asked for.
     #[derive(Default)]
     struct Recording(std::sync::Arc<parking_lot::Mutex<Vec<String>>>);
@@ -604,7 +729,7 @@ mod settings_tests {
         }
     }
 
-    /// A zone's fetchers are built from `fetcher_config_from`, so it must not read (and parse)
+    /// A zone's fetchers are built from `zone_settings`, so it must not read (and parse)
     /// the override table each time.
     #[test]
     fn the_zone_fetcher_config_reads_no_dns_settings() {

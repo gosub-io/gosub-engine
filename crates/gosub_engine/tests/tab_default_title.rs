@@ -40,6 +40,7 @@ async fn an_untitled_tab_takes_the_default_title_setting() {
     tab.send(TabCommand::LoadHtml {
         html: "<p>no title".to_string(),
         base_url: "https://example.test/page".to_string(),
+        failed_nav_id: None,
     })
     .await
     .unwrap();

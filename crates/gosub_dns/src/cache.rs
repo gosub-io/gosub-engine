@@ -287,8 +287,8 @@ fn now() -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::name;
-    use crate::{lookup, Source};
+    use crate::testing::{name, pending};
+    use crate::{lookup, FallbackReason, Source};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -504,7 +504,7 @@ mod tests {
             ResolveError::Blocked,
             ResolveError::InvalidName,
             // Not kept: it would hide the answer once the user gave it.
-            ResolveError::FallbackPending,
+            pending(FallbackReason::Unreachable),
         ] {
             let upstream = Upstream::failing(error.clone());
             let cache = cache(&upstream, 1000, Some(3600));

@@ -85,12 +85,12 @@ async fn ask_fails_at_once_and_asks_once_per_outage() {
                 false,
             );
             let first = lookup(&dns, "a.test", Purpose::Page).await;
-            assert_eq!(first, Err(ResolveError::FallbackPending), "doh {doh}, {what}");
+            assert_eq!(first, Err(pending(FallbackReason::Unreachable)), "doh {doh}, {what}");
             let started = Instant::now();
             for host in ["a.test", "b.test"] {
                 assert_eq!(
                     lookup(&dns, host, Purpose::Page).await,
-                    Err(ResolveError::FallbackPending),
+                    Err(pending(FallbackReason::Unreachable)),
                     "doh {doh}, {what}, {host}"
                 );
             }
@@ -128,7 +128,7 @@ async fn until_recovered_lets_every_name_go_to_the_system_resolver() {
     );
     assert_eq!(
         lookup(&dns, "a.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     asker.answer(FallbackAnswer::UntilRecovered);
     for host in ["a.test", "b.test"] {
@@ -157,7 +157,7 @@ async fn this_name_lets_that_name_through_and_another_asks_again() {
     );
     assert_eq!(
         lookup(&dns, "a.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     asker.answer(FallbackAnswer::ThisName);
     assert_eq!(
@@ -166,11 +166,11 @@ async fn this_name_lets_that_name_through_and_another_asks_again() {
     );
     assert_eq!(
         lookup(&dns, "b.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     assert_eq!(
         lookup(&dns, "c.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     let hosts: Vec<String> = asker.asked().into_iter().map(|q| q.host).collect();
     assert_eq!(hosts, ["a.test", "b.test"]);
@@ -188,14 +188,14 @@ async fn deny_fails_the_rest_of_the_outage_without_asking_again() {
     let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], true);
     let (dns, fallback, asker) = asking(
-        &remote(port, &ca, true, LOOPBACK, Fallback::Off),
+        &refusing(remote(port, &ca, true, LOOPBACK, Fallback::Off)),
         true,
         PROBE_EVERY,
         false,
     );
     assert_eq!(
         lookup(&dns, "a.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     asker.answer(FallbackAnswer::Deny);
     for host in ["a.test", "b.test"] {
@@ -237,7 +237,7 @@ async fn an_answer_from_the_server_forgets_the_consent() {
     // Left open: dropped when the server answers.
     assert_eq!(
         lookup(&dns, "a.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     recover(&server, &dns, probe_every).await;
     assert!(!asker.wanted(), "the open question was not dropped");
@@ -247,7 +247,7 @@ async fn an_answer_from_the_server_forgets_the_consent() {
     server.set(Behaviour::Silent);
     assert_eq!(
         lookup(&dns, "b.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     assert_eq!(asker.asked().len(), 2);
     asker.answers.lock().remove(0);
@@ -261,7 +261,7 @@ async fn an_answer_from_the_server_forgets_the_consent() {
     server.set(Behaviour::Silent);
     assert_eq!(
         lookup(&dns, "c.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending),
+        Err(pending(FallbackReason::Unreachable)),
         "the allow outlived the outage"
     );
     assert_eq!(asker.asked().len(), 3);
@@ -285,7 +285,7 @@ async fn a_rejected_certificate_asks_with_ask() {
         );
         assert_eq!(
             lookup(&dns, "a.test", Purpose::Page).await,
-            Err(ResolveError::FallbackPending),
+            Err(pending(FallbackReason::CertificateRejected)),
             "doh {doh}"
         );
         let reasons: Vec<FallbackReason> = asker.asked().into_iter().map(|q| q.reason).collect();
@@ -307,7 +307,10 @@ async fn an_allowed_fallback_answer_is_not_kept() {
     let server = serve(true, &["dns.test"], Behaviour::Answer).await;
     let (stranger, _) = certificates(&["dns.test"], true);
     let (_closed, closed_port) = closed_port().unwrap();
-    for (port, what) in [(server.port, "rejected"), (closed_port, "closed")] {
+    for (port, what, reason) in [
+        (server.port, "rejected", FallbackReason::CertificateRejected),
+        (closed_port, "closed", FallbackReason::Unreachable),
+    ] {
         for allow in [FallbackAnswer::UntilRecovered, FallbackAnswer::ThisName] {
             let (dns, fallback, asker) = asking(
                 &remote(port, &stranger, true, LOOPBACK, Fallback::Off),
@@ -318,7 +321,7 @@ async fn an_allowed_fallback_answer_is_not_kept() {
             let cache = Cache::new(Arc::new(dns), CacheRules::default());
             assert_eq!(
                 lookup(&cache, "a.test", Purpose::Page).await,
-                Err(ResolveError::FallbackPending),
+                Err(pending(reason)),
                 "{what}, {allow:?}"
             );
             asker.answer(allow);
@@ -362,7 +365,11 @@ async fn an_error_answer_asks_nothing() {
 async fn ask_without_an_asker_fails_like_off() {
     let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], true);
-    let (dns, fallback) = secure(&remote(port, &ca, true, LOOPBACK, Fallback::Ask), true, PROBE_EVERY);
+    let (dns, fallback) = secure(
+        &refusing(remote(port, &ca, true, LOOPBACK, Fallback::Ask)),
+        true,
+        PROBE_EVERY,
+    );
     for _ in 0..2 {
         let failed = lookup(&dns, "a.test", Purpose::Page).await;
         assert!(matches!(failed, Err(ResolveError::Upstream(_))), "{failed:?}");
@@ -423,7 +430,11 @@ async fn a_server_that_never_finishes_the_handshake_is_an_outage_within_the_time
         );
         let started = Instant::now();
         let failed = lookup(&dns, "a.test", Purpose::Page).await;
-        assert_eq!(failed, Err(ResolveError::FallbackPending), "accepting {accepting}");
+        assert_eq!(
+            failed,
+            Err(pending(FallbackReason::Unreachable)),
+            "accepting {accepting}"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "accepting {accepting}: {:?}",
@@ -449,7 +460,7 @@ async fn a_dropped_resolver_no_longer_wants_its_answer() {
     );
     assert_eq!(
         lookup(&dns, "a.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     assert!(asker.wanted());
     drop(dns);
@@ -458,6 +469,39 @@ async fn a_dropped_resolver_no_longer_wants_its_answer() {
     assert_eq!(Arc::strong_count(&asker), 1);
     asker.answer(FallbackAnswer::UntilRecovered);
     assert!(fallback.asked().is_empty());
+}
+
+/// A resolver that goes with its question out says so once. One with nothing out, as the
+/// server answered or the user did, says nothing more.
+#[tokio::test]
+async fn a_dropped_resolver_takes_its_open_question_back() {
+    let withdrawn = |asker: &Asker| asker.withdrawn.load(std::sync::atomic::Ordering::Relaxed);
+    let (_closed, port) = closed_port().unwrap();
+    let (ca, _) = certificates(&["dns.test"], true);
+    let remote_closed = remote(port, &ca, true, LOOPBACK, Fallback::Off);
+    for (answers, want) in [(0, 1), (1, 1), (2, 0)] {
+        let (dns, _fallback, asker) = asking(&remote_closed, true, PROBE_EVERY, false);
+        for host in ["a.test", "b.test"] {
+            let waits = lookup(&dns, host, Purpose::Page).await;
+            assert_eq!(waits, Err(pending(FallbackReason::Unreachable)), "{host}");
+        }
+        for _ in 0..answers {
+            asker.answer(FallbackAnswer::ThisName);
+        }
+        assert_eq!(withdrawn(&asker), 0, "{answers} answered");
+        drop(dns);
+        assert_eq!(withdrawn(&asker), want, "{answers} answered");
+    }
+
+    let server = serve(false, &["dns.test"], Behaviour::Silent).await;
+    let probe_every = Duration::from_millis(600);
+    let remote_back = remote(server.port, &server.ca, false, LOOPBACK, Fallback::Off);
+    let (dns, _fallback, asker) = asking(&remote_back, false, probe_every, false);
+    let _ = lookup(&dns, "a.test", Purpose::Page).await;
+    recover(&server, &dns, probe_every).await;
+    assert_eq!(withdrawn(&asker), 1);
+    drop(dns);
+    assert_eq!(withdrawn(&asker), 1, "taken back twice");
 }
 
 /// The answer is taken before `answer` returns: a lookup made right after it goes to the
@@ -475,7 +519,7 @@ async fn an_answer_is_taken_at_once() {
     );
     assert_eq!(
         lookup(&dns, "a.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     asker.answer(FallbackAnswer::ThisName);
     assert_eq!(
@@ -492,14 +536,14 @@ async fn a_reply_dropped_unanswered_is_a_no() {
     let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], false);
     let (dns, fallback, asker) = asking(
-        &remote(port, &ca, false, LOOPBACK, Fallback::Off),
+        &refusing(remote(port, &ca, false, LOOPBACK, Fallback::Off)),
         false,
         PROBE_EVERY,
         false,
     );
     assert_eq!(
         lookup(&dns, "a.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     asker.answers.lock().clear();
     let failed = lookup(&dns, "b.test", Purpose::Page).await;
@@ -552,7 +596,7 @@ async fn an_answer_given_at_once_is_the_lookups_answer() {
         let (_closed, port) = closed_port().unwrap();
         let (ca, _) = certificates(&["dns.test"], false);
         let (dns, fallback, asker) = asking(
-            &remote(port, &ca, false, LOOPBACK, Fallback::Off),
+            &refusing(remote(port, &ca, false, LOOPBACK, Fallback::Off)),
             false,
             PROBE_EVERY,
             false,
@@ -604,19 +648,19 @@ async fn deny_after_this_name_keeps_the_allowed_name() {
     let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], false);
     let (dns, _fallback, asker) = asking(
-        &remote(port, &ca, false, LOOPBACK, Fallback::Off),
+        &refusing(remote(port, &ca, false, LOOPBACK, Fallback::Off)),
         false,
         PROBE_EVERY,
         false,
     );
     assert_eq!(
         lookup(&dns, "a.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     asker.answer(FallbackAnswer::ThisName);
     assert_eq!(
         lookup(&dns, "b.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     asker.answer(FallbackAnswer::Deny);
     assert_eq!(
@@ -636,20 +680,20 @@ async fn a_name_past_the_waiting_ones_fails_at_once() {
     let (_closed, port) = closed_port().unwrap();
     let (ca, _) = certificates(&["dns.test"], false);
     let (dns, _fallback, asker) = asking(
-        &remote(port, &ca, false, LOOPBACK, Fallback::Off),
+        &refusing(remote(port, &ca, false, LOOPBACK, Fallback::Off)),
         false,
         PROBE_EVERY,
         false,
     );
     assert_eq!(
         lookup(&dns, "a.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     for n in 0..MOST_WAITING {
         let host = format!("n{n}.test");
         assert_eq!(
             lookup(&dns, &host, Purpose::Page).await,
-            Err(ResolveError::FallbackPending),
+            Err(pending(FallbackReason::Unreachable)),
             "{host}"
         );
     }
@@ -657,7 +701,7 @@ async fn a_name_past_the_waiting_ones_fails_at_once() {
     assert!(matches!(failed, Err(ResolveError::Upstream(_))), "{failed:?}");
     assert_eq!(
         lookup(&dns, "n0.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     assert_eq!(asker.asked().len(), 1);
 }
@@ -679,7 +723,7 @@ async fn an_allow_while_unreachable_does_not_cover_a_rejected_certificate() {
     );
     assert_eq!(
         lookup(&dns, "a.test", Purpose::Page).await,
-        Err(ResolveError::FallbackPending)
+        Err(pending(FallbackReason::Unreachable))
     );
     asker.answer(FallbackAnswer::UntilRecovered);
     let _server = serve_on(closed.listen(16).unwrap(), false, &["dns.test"], Behaviour::Answer);
@@ -687,11 +731,11 @@ async fn an_allow_while_unreachable_does_not_cover_a_rejected_certificate() {
     // server again.
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut got = lookup(&dns, "b.test", Purpose::Page).await;
-    while got != Err(ResolveError::FallbackPending) && Instant::now() < deadline {
+    while got != Err(pending(FallbackReason::CertificateRejected)) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
         got = lookup(&dns, "b.test", Purpose::Page).await;
     }
-    assert_eq!(got, Err(ResolveError::FallbackPending));
+    assert_eq!(got, Err(pending(FallbackReason::CertificateRejected)));
     let reasons: Vec<FallbackReason> = asker.asked().into_iter().map(|q| q.reason).collect();
     assert_eq!(
         reasons,

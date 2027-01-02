@@ -4,12 +4,13 @@ use crate::engine::types::IoChannel;
 use crate::engine::EngineContext;
 use crate::net::dns_chains::DnsChains;
 use crate::net::dns_config::{asker, engine_dns_config, prompted_proxies, DnsReload, OneQueued};
-use crate::net::fetcher::{fetcher_config_from, reach_config, EngineNetContext, Fetcher};
+use crate::net::fetcher::{reach_config, zone_settings, EngineNetContext, Fetcher};
 #[cfg(feature = "process-isolation")]
 use crate::net::protocols::identities::ClientIdentity;
 use crate::net::protocols::known_hosts::RequestPins;
 use crate::net::proxy_vars::ProxyVars;
 use crate::net::req_ref_tracker::{RequestRefTracker, RequestReference, REF_REGISTRY};
+use crate::net::resettable_fetcher::ResettableFetcher;
 use crate::net::ssrf::{AddressSpace, ProxyNames};
 use crate::net::tab_identity::{TabIdentity, TabIdentityRegistry};
 use crate::net::types::{FetchHandle, FetchRequest, FetchResult, NetError};
@@ -135,16 +136,17 @@ pub struct ZoneEntry {
 pub struct ZoneFetchers {
     /// Navigations, and subresources of documents on this machine: reaches
     /// anything.
-    loopback: Arc<Fetcher>,
+    loopback: ResettableFetcher,
     /// Subresources of documents from the local network: not loopback.
-    local: Arc<Fetcher>,
+    local: ResettableFetcher,
     /// Subresources of public documents: neither loopback nor the local network.
-    public: Arc<Fetcher>,
+    public: ResettableFetcher,
 }
 
 impl ZoneFetchers {
     /// Drop every pooled connection: they were opened to addresses the old DNS configuration
-    /// gave. Requests in flight finish on theirs.
+    /// gave. Requests in flight finish on theirs. A fetcher that could not do it does it before
+    /// its next request.
     fn reset_connections(&self) {
         for fetcher in [&self.loopback, &self.local, &self.public] {
             if let Err(e) = fetcher.reset_connections() {
@@ -156,9 +158,9 @@ impl ZoneFetchers {
     /// The fetcher for requests that may reach `reach` and nothing more private.
     pub fn for_reach(&self, reach: AddressSpace) -> Arc<Fetcher> {
         match reach {
-            AddressSpace::Loopback => self.loopback.clone(),
-            AddressSpace::Local => self.local.clone(),
-            AddressSpace::Public => self.public.clone(),
+            AddressSpace::Loopback => self.loopback.get(),
+            AddressSpace::Local => self.local.get(),
+            AddressSpace::Public => self.public.get(),
         }
     }
 }
@@ -238,7 +240,7 @@ impl IoRouter {
     }
 
     /// A router resolving through `dns`, built from `dns_config`; the network process is
-    /// handed the same configuration.
+    /// handed the same configuration, its hosts file cut where it does not fit the message.
     fn build(
         engine_ctx: Arc<EngineContext>,
         dns: gosub_dns::Chains,
@@ -246,7 +248,8 @@ impl IoRouter {
         system_files: gosub_dns::SystemFiles,
     ) -> Self {
         let prompt = Arc::clone(&engine_ctx.dns_fallback);
-        let note: crate::net::dns_chains::NotePending = Arc::new(move |host: &str| prompt.note_pending(host));
+        let note: crate::net::dns_chains::NotePending =
+            Arc::new(move |host, server, reason| prompt.note_pending(host, server, reason));
         let dns = DnsChains::new(dns, note);
         let local_ctx = EngineNetContext {
             resource_tx: engine_ctx.resource_tx.clone(),
@@ -391,14 +394,14 @@ impl IoRouter {
 
         let zone_shutdown = CancellationToken::new();
 
-        // The unit tests use no proxy: see `FetcherSettings::fetcher_config`.
-        if let Some(why) = ProxyVars::from_env().unusable().filter(|_| cfg!(not(test))) {
-            return Err(EngineError::NetworkError(why));
-        }
-
         // Read the settings store now rather than at engine start, so `net.*` overrides made
         // after `start()` apply to every zone that fetches from then on.
-        let cfg = fetcher_config_from(&self.engine_ctx.config_store);
+        let settings = zone_settings(&self.engine_ctx.config_store);
+        // The unit tests use no proxy: see `FetcherSettings::fetcher_config`.
+        if let Some(why) = settings.proxy.unusable().filter(|_| cfg!(not(test))) {
+            return Err(EngineError::NetworkError(why));
+        }
+        let cfg = settings.fetcher_config();
         let dns = self.zone_resolver(zone_id);
         let fetcher = |reach: AddressSpace| {
             let context = Arc::new(EngineNetContext {
@@ -412,7 +415,7 @@ impl IoRouter {
                 dns: Arc::clone(&dns),
             });
             Fetcher::new(reach_config(&cfg, reach, &dns), context)
-                .map(Arc::new)
+                .map(ResettableFetcher::new)
                 .map_err(|e| EngineError::NetworkError(e.to_string()))
         };
         let fetchers = ZoneFetchers {
@@ -424,9 +427,9 @@ impl IoRouter {
         // `run` opens each queue as it is called, so a request submitted before the loops'
         // first turn waits for them rather than being refused.
         let loops = (
-            fetchers.loopback.clone().run(zone_shutdown.clone()),
-            fetchers.local.clone().run(zone_shutdown.clone()),
-            fetchers.public.clone().run(zone_shutdown.clone()),
+            fetchers.loopback.get().run(zone_shutdown.clone()),
+            fetchers.local.get().run(zone_shutdown.clone()),
+            fetchers.public.get().run(zone_shutdown.clone()),
         );
         let title = format!("I/O Fetcher Zone {}", zone_id);
         let join_handle = spawn_named(&title, async move {
@@ -1426,8 +1429,12 @@ fn spawn_io_thread_with(
                             tab_id,
                             nav_id,
                             initiator,
+                            reach,
                         }) => {
                             router.tab_identities().start_navigation(tab_id, nav_id, initiator);
+                            if let Some(reach) = reach {
+                                router.tab_identities().keep_reach(tab_id, nav_id, reach);
+                            }
                         }
                         Some(IoCommand::CommitDocument { tab_id, nav_id }) => {
                             router.tab_identities().commit_navigation(tab_id, nav_id);
@@ -1497,7 +1504,8 @@ fn spawn_io_thread_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::events::{EngineEvent, TabCommand};
+    use crate::engine::events::EngineEvent;
+    use crate::engine::types::{NavigationId, TabMessage};
     use crate::net::dns_config::{engine_dns_config_with, proxy_in_use};
     use gosub_dns::test_server::closed_port;
     use std::time::Duration;
@@ -2178,6 +2186,162 @@ mod tests {
         io.shutdown().await;
     }
 
+    /// The trust store of a test run by [`with_own_trust_store`]. Without it no HTTP client can
+    /// be built, so a fetcher cannot drop its connections.
+    #[cfg(target_os = "linux")]
+    struct TrustStore {
+        file: std::path::PathBuf,
+        pem: String,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl TrustStore {
+        /// At the path [`with_own_trust_store`] gives, filled. Not read from `SSL_CERT_FILE`:
+        /// cargo can set that to the system's.
+        fn from_env() -> TrustStore {
+            use base64::Engine as _;
+            let (ca, _) = gosub_dns::test_server::certificates(&["a.test"], false);
+            let ca = base64::engine::general_purpose::STANDARD.encode(ca);
+            let store = TrustStore {
+                file: std::env::var_os("GOSUB_TEST_TRUST_STORE")
+                    .expect("run through with_own_trust_store")
+                    .into(),
+                pem: format!("-----BEGIN CERTIFICATE-----\n{ca}\n-----END CERTIFICATE-----\n"),
+            };
+            store.put_back();
+            store
+        }
+
+        fn take_away(&self) {
+            std::fs::remove_file(&self.file).unwrap();
+        }
+
+        fn put_back(&self) {
+            std::fs::write(&self.file, &self.pem).unwrap();
+        }
+    }
+
+    /// Runs the ignored test `name` in a process of its own, as the variable that names the
+    /// trust store holds for a whole process.
+    #[cfg(target_os = "linux")]
+    fn with_own_trust_store(name: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ca.pem");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("net::io_runtime::tests::{name}"), "--ignored"])
+            .env("SSL_CERT_FILE", &file)
+            .env("GOSUB_TEST_TRUST_STORE", &file)
+            .env_remove("SSL_CERT_DIR")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    /// Connections that could not be dropped when a name moved are dropped before a later
+    /// request, without another settings change.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_connection_reset_is_tried_again_before_the_next_request() {
+        with_own_trust_store("requests_after_a_failed_connection_reset");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "run by a_failed_connection_reset_is_tried_again_before_the_next_request"]
+    async fn requests_after_a_failed_connection_reset() {
+        let Some((port, first)) = first_and_second() else {
+            return;
+        };
+        let connections = || first.load(std::sync::atomic::Ordering::SeqCst);
+        let store = TrustStore::from_env();
+        let ctx = test_engine_ctx();
+        let move_to = |address: &str| {
+            ctx.config_store
+                .set_transient("dns.local.table", table(&format!("a.test={address}")))
+                .unwrap();
+        };
+        move_to("127.0.0.1");
+        let io = spawn_io_thread(ctx.clone());
+        let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
+
+        // The reset fails, and so does the second try.
+        store.take_away();
+        move_to("::1");
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
+        store.put_back();
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("second"));
+
+        // Two changes while it fails: the last one counts.
+        store.take_away();
+        move_to("");
+        move_to("127.0.0.1");
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("second"));
+        store.put_back();
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
+        assert_eq!(
+            connections(),
+            2,
+            "connections were dropped again after a reset that worked"
+        );
+
+        // A change whose own reset works leaves nothing to try again.
+        store.take_away();
+        move_to("::1");
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
+        store.put_back();
+        move_to("127.0.0.1");
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
+        assert_eq!(connections(), 3);
+        io.shutdown().await;
+    }
+
+    /// Each fetcher keeps its own failed reset: one that worked at the next try leaves the
+    /// others to be reset.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_connection_reset_is_kept_per_fetcher() {
+        with_own_trust_store("two_zones_after_a_failed_connection_reset");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "run by a_failed_connection_reset_is_kept_per_fetcher"]
+    async fn two_zones_after_a_failed_connection_reset() {
+        let Some((port, _)) = first_and_second() else {
+            return;
+        };
+        let store = TrustStore::from_env();
+        let ctx = test_engine_ctx();
+        let settings = &ctx.config_store;
+        settings
+            .set_transient("dns.local.table", table("a.test=127.0.0.1"))
+            .unwrap();
+        let io = spawn_io_thread(ctx.clone());
+        let (one, other, url) = (ZoneId::new(), ZoneId::new(), format!("http://a.test:{port}/"));
+        assert_eq!(get(&io, one, &url).await.as_deref(), Ok("first"));
+        assert_eq!(get(&io, other, &url).await.as_deref(), Ok("first"));
+
+        store.take_away();
+        settings.set_transient("dns.local.table", table("a.test=::1")).unwrap();
+        assert_eq!(get(&io, one, &url).await.as_deref(), Ok("first"));
+        store.put_back();
+        assert_eq!(get(&io, one, &url).await.as_deref(), Ok("second"));
+
+        store.take_away();
+        assert_eq!(get(&io, one, &url).await.as_deref(), Ok("second"));
+        assert_eq!(get(&io, other, &url).await.as_deref(), Ok("first"));
+        store.put_back();
+        assert_eq!(get(&io, other, &url).await.as_deref(), Ok("second"));
+        io.shutdown().await;
+    }
+
     /// A name blocked in `dns.local.table` while the engine runs no longer loads, also with a
     /// connection to it in the pool.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2198,6 +2362,29 @@ mod tests {
             .unwrap();
         let got = get(&io, zone, &url).await;
         assert!(got.is_err(), "a blocked name still loaded: {got:?}");
+        io.shutdown().await;
+    }
+
+    /// Storage attached while the engine runs brings another `dns.local.table`: the next request
+    /// resolves by it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dns_settings_from_storage_attached_later_are_followed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        keep_alive_server(listener, "stored");
+        let ctx = test_engine_ctx();
+        ctx.config_store
+            .set_transient("dns.local.table", table("a.test="))
+            .unwrap();
+        let io = spawn_io_thread(ctx.clone());
+        let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
+        let got = get(&io, zone, &url).await;
+        assert!(got.is_err(), "a blocked name loaded: {got:?}");
+
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        gosub_config::StorageAdapter::set(&storage, "dns.local.table", table("a.test=127.0.0.1")).unwrap();
+        ctx.config_store.set_storage(Box::new(storage));
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("stored"));
         io.shutdown().await;
     }
 
@@ -2439,9 +2626,11 @@ mod tests {
         // started again.
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         for (url, error) in schemes.iter().zip(&errors) {
-            let noted = ctx
-                .dns_fallback
-                .note_failed(crate::tab::TabId::new(), error, tx.downgrade());
+            let tab = crate::net::dns_fallback::FailedTab {
+                nav_id: NavigationId::new(),
+                tx: tx.downgrade(),
+            };
+            let noted = ctx.dns_fallback.note_failed(crate::tab::TabId::new(), error, tab);
             assert!(noted, "{url}: {error}");
         }
 
@@ -2453,7 +2642,7 @@ mod tests {
         for url in &schemes {
             let told = timeout(Duration::from_secs(2), rx.recv()).await;
             assert!(
-                matches!(told, Ok(Some(TabCommand::RetryAfterDnsFallback))),
+                matches!(told, Ok(Some(TabMessage::RetryAfterDnsFallback(_)))),
                 "{url} was not started again"
             );
         }
@@ -2534,7 +2723,11 @@ mod tests {
             let system = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
             let chains = gosub_dns::build_asking_with(&config, Some(asker(&ctx)), None, system);
             let failed = gosub_dns::lookup(&*chains.cached, "page.test", gosub_dns::Purpose::Page).await;
-            assert_eq!(failed, Err(gosub_dns::ResolveError::FallbackPending));
+            let pending = gosub_dns::ResolveError::FallbackPending {
+                server: "dns.test".into(),
+                reason: gosub_dns::FallbackReason::Unreachable,
+            };
+            assert_eq!(failed, Err(pending));
             let told: Vec<bool> = std::iter::from_fn(|| events.try_recv().ok())
                 .filter_map(|event| match event {
                     EngineEvent::DnsFallbackAsked(question) => Some(question.proxy),

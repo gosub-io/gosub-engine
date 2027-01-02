@@ -4,8 +4,8 @@ use crate::config::tests::Settings;
 use crate::hickory::Hickory;
 use crate::secure::{ProxyUse, Secure};
 use crate::test_server::{certificates, closed_port, serve_doh};
-use crate::testing::{ips, response_to, Fake};
-use crate::{AskFallback, Chains, DnsConfig, FallbackQuestion, FallbackReply};
+use crate::testing::{ips, pending, response_to, Fake};
+use crate::{AskFallback, Chains, DnsConfig, FallbackQuestion, FallbackReason, FallbackReply};
 use hickory_resolver::proto::op::Message;
 use hickory_resolver::proto::rr::rdata::A;
 use hickory_resolver::proto::rr::{RData, Record, RecordType};
@@ -643,7 +643,7 @@ async fn a_proxy_found_before_is_used_on_when_its_name_gets_no_answer() {
     for (error, kept) in [
         (ResolveError::Timeout, true),
         (ResolveError::Upstream("unreachable".into()), true),
-        (ResolveError::FallbackPending, true),
+        (pending(FallbackReason::Unreachable), true),
         (ResolveError::NotFound, false),
         (ResolveError::NoAddresses, false),
         (ResolveError::Blocked, false),
@@ -733,7 +733,7 @@ async fn a_connection_keeps_the_proxys_addresses_too() {
     let here = SocketAddr::from(([127, 0, 0, 1], 53));
     for (error, kept) in [
         (ResolveError::Timeout, true),
-        (ResolveError::FallbackPending, true),
+        (pending(FallbackReason::Unreachable), true),
         (ResolveError::NotFound, false),
     ] {
         let proxy = proxy("proxy.test", server, Behaviour::Connect);
@@ -931,7 +931,7 @@ impl Resolver for Waits {
         let waits = name.as_str() == "waits.test";
         Box::pin(async move {
             Err(if waits {
-                ResolveError::FallbackPending
+                pending(FallbackReason::Unreachable)
             } else {
                 ResolveError::Timeout
             })
@@ -953,7 +953,7 @@ async fn a_proxys_name_that_waits_for_the_user_is_not_a_failure() {
     for servers in [[gone, waits], [waits, gone]] {
         assert_eq!(
             route.proxies_resolve(&servers).await,
-            Err(ResolveError::FallbackPending)
+            Err(pending(FallbackReason::Unreachable))
         );
     }
     assert!(matches!(
@@ -1098,7 +1098,7 @@ async fn ask_is_about_the_proxys_name_only() {
             let chains = build_asking_with(&config, ask, covering(&proxy), system.clone());
 
             let first = lookup(&*chains.cached, "page.test", Purpose::Page).await;
-            assert_eq!(first.map(|a| ips(&a)), Err(ResolveError::FallbackPending));
+            assert_eq!(first.map(|a| ips(&a)), Err(pending(FallbackReason::Unreachable)));
             let mut questions = std::mem::take(&mut *later.0.lock());
             assert_eq!(questions.len(), 1);
             let (host, reply) = questions.remove(0);
@@ -1123,6 +1123,35 @@ async fn ask_is_about_the_proxys_name_only() {
     }
 }
 
+/// The question about a proxy's name is taken back too once the chains are gone.
+#[tokio::test]
+async fn dropped_chains_take_the_question_about_the_proxys_name_back() {
+    #[derive(Default)]
+    struct Counting(Later, std::sync::atomic::AtomicUsize);
+    impl AskFallback for Counting {
+        fn ask(&self, question: FallbackQuestion, reply: FallbackReply) {
+            self.0.ask(question, reply);
+        }
+
+        fn withdrawn(&self) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let (_closed, closed) = closed_port().unwrap();
+    let (server, ca, _asked) = secure_server(true).await;
+    let proxy = proxy("proxy.test", server, Behaviour::Connect);
+    let mut config = secure_config(true, "127.0.0.1", "ask", closed, ca);
+    config.prompt = true;
+    let asker = Arc::new(Counting::default());
+    let chains = build_asking_with(&config, Some(asker.clone()), covering(&proxy), Fake::new(ANSWER));
+    let page = lookup(&*chains.cached, "page.test", Purpose::Page).await;
+    assert_eq!(page.map(|a| ips(&a)), Err(pending(FallbackReason::Unreachable)));
+    assert_eq!(asker.0 .0.lock().len(), 1);
+    drop(chains);
+    assert_eq!(asker.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!asker.0 .0.lock()[0].1.wanted());
+}
+
 /// The same with an address of the DNS server the proxy does not cover, which gives no answer:
 /// that the proxy's name waits for the user is found out while connecting. The user is asked
 /// about that name only, whatever they say, also when the lookup of it takes longer than the
@@ -1137,16 +1166,16 @@ async fn ask_is_about_the_proxys_name_next_to_a_direct_address_too() {
     // Its certificate is not from the CA the settings trust.
     let (untrusted, _, _) = secure_server(true).await;
     let mut cases = tokio::task::JoinSet::new();
-    for (doh, direct) in [
-        (true, closed),
-        (true, silent.0),
-        (true, untrusted.port()),
-        (false, closed),
-        (false, silent.0),
+    for (doh, direct, reason) in [
+        (true, closed, FallbackReason::Unreachable),
+        (true, silent.0, FallbackReason::Unreachable),
+        (true, untrusted.port(), FallbackReason::CertificateRejected),
+        (false, closed, FallbackReason::Unreachable),
+        (false, silent.0, FallbackReason::Unreachable),
     ] {
         for answer in [UntilRecovered, ThisName, Deny] {
             for at_once in [false, true] {
-                cases.spawn(asked_next_to(doh, direct, answer, at_once));
+                cases.spawn(asked_next_to(doh, direct, reason, answer, at_once));
             }
         }
     }
@@ -1155,8 +1184,9 @@ async fn ask_is_about_the_proxys_name_next_to_a_direct_address_too() {
     }
 }
 
-/// One case of the test above: `direct` is the port of the address that is asked directly.
-async fn asked_next_to(doh: bool, direct: u16, answer: crate::FallbackAnswer, at_once: bool) {
+/// One case of the test above: `direct` is the port of the address that is asked directly, and
+/// `reason` why it cannot be used.
+async fn asked_next_to(doh: bool, direct: u16, reason: FallbackReason, answer: crate::FallbackAnswer, at_once: bool) {
     let what = format!("doh: {doh}, {direct}, {answer:?}, at once: {at_once}");
     let (server, ca, asked) = secure_server(doh).await;
     let proxy = proxy("proxy.test", server, Behaviour::Connect);
@@ -1173,7 +1203,7 @@ async fn asked_next_to(doh: bool, direct: u16, answer: crate::FallbackAnswer, at
 
     let mut page = lookup(&*chains.cached, "page.test", Purpose::Page).await;
     if !at_once {
-        assert_eq!(page.map(|a| ips(&a)), Err(ResolveError::FallbackPending), "{what}");
+        assert_eq!(page.map(|a| ips(&a)), Err(pending(reason)), "{what}");
         let mut questions = std::mem::take(&mut *later.0.lock());
         assert_eq!(questions.len(), 1, "{what}");
         let (host, reply) = questions.remove(0);
@@ -1185,7 +1215,7 @@ async fn asked_next_to(doh: bool, direct: u16, answer: crate::FallbackAnswer, at
         // Nor does the next page ask.
         for page in [page, lookup(&*chains.cached, "next.test", Purpose::Page).await] {
             assert!(
-                !matches!(page, Ok(_) | Err(ResolveError::FallbackPending)),
+                !matches!(page, Ok(_) | Err(ResolveError::FallbackPending { .. })),
                 "{what}: {page:?}"
             );
         }

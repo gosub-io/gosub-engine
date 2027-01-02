@@ -106,7 +106,8 @@ pub struct ClosedPort {
 /// nothing else is given it. The client binds before it connects: a port a connect picked for
 /// itself can be picked again by another connect, which then reaches itself. A socket bound
 /// and not listening would hold the port too, but macOS drops a connection to that instead of
-/// refusing it, and the connect waits for its timeout.
+/// refusing it, and the connect waits for its timeout. Windows tries a refused connection again
+/// for about 2 s before the connect fails: a shorter timeout runs out first.
 pub fn closed_port() -> std::io::Result<(ClosedPort, u16)> {
     use socket2::{Domain, Socket, Type};
     let loopback = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));

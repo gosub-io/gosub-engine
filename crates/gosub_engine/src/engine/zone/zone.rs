@@ -4,7 +4,7 @@ use crate::engine::engine::EngineContext;
 use crate::engine::events::EngineEvent;
 use crate::engine::storage::{StorageService, Subscription};
 use crate::engine::tab::TabId;
-use crate::engine::types::{EventChannel, IoChannel, TabChannel};
+use crate::engine::types::{EventChannel, IoChannel, TabChannel, TabMessage};
 use crate::events::TabCommand;
 use crate::html::RenderConfiguration;
 use crate::net::req_ref_tracker::RequestReferenceMap;
@@ -466,7 +466,7 @@ impl<C: RenderConfiguration> Zone<C> {
         Some(async move {
             // A send error means the worker already exited; awaiting the join handle is
             // still correct in that case.
-            let _ = info.cmd_tx.send(TabCommand::CloseTab).await;
+            let _ = info.cmd_tx.send(TabMessage::Command(TabCommand::CloseTab)).await;
 
             match tokio::time::timeout(std::time::Duration::from_secs(secs), info.join_handle).await {
                 Ok(Ok(())) => {}
@@ -488,7 +488,7 @@ impl<C: RenderConfiguration> Zone<C> {
         let waits = tabs.into_iter().map(|(tab_id, info)| async move {
             // A send error means the worker already exited; awaiting the join handle is
             // still correct in that case.
-            let _ = info.cmd_tx.send(TabCommand::CloseTab).await;
+            let _ = info.cmd_tx.send(TabMessage::Command(TabCommand::CloseTab)).await;
             match tokio::time::timeout(std::time::Duration::from_secs(secs), info.join_handle).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => log::warn!("Tab {tab_id} worker join error: {e}"),

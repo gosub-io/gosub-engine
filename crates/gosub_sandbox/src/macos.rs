@@ -76,6 +76,18 @@ pub fn lock_down_decoder() {
     enforce("decoder", RENDERER_PROFILE);
 }
 
+/// Open the connection to mDNSResponder that `getaddrinfo` makes on its first
+/// lookup and keeps for the later ones. Under [`NET_PROFILE`] it cannot be made:
+/// the socket's path goes through the `/var` link, which may not be read.
+/// mDNSResponder answers `localhost` itself, so no DNS query goes out. An address
+/// would not do: it is parsed without a connection.
+#[cfg(feature = "multi-process")]
+pub fn preload_resolver() {
+    use std::net::ToSocketAddrs;
+    #[allow(clippy::disallowed_methods)] // only for the connection, the answer unused
+    let _ = ("localhost", 0).to_socket_addrs();
+}
+
 /// Cap the net component: like the renderer, but the network stays open.
 #[cfg(feature = "multi-process")]
 pub fn lock_down_net() {

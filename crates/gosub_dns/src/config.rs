@@ -10,8 +10,8 @@ use std::time::Duration;
 /// Read by the broker, never by the network process: its sandbox may not be able to.
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// The hosts file goes to the network process in the same message as the override table,
-/// capped at 16 MiB. Blocklist hosts files run to a few MiB. A full hosts file next to a
-/// table of very long names can still go over.
+/// capped at 16 MiB. Blocklist hosts files run to a few MiB. Next to a large table it may
+/// have to be shorter ([`DnsConfig::shorten_hosts`]).
 const MAX_HOSTS_LEN: usize = 8 * 1024 * 1024;
 
 /// How names are looked up, and what is wrong with the settings it was read from. Plain
@@ -143,13 +143,44 @@ pub struct SettingError {
     pub problem: String,
 }
 
+/// A longer problem is cut in the middle: it quotes a value, which can be of any length.
+const MAX_PROBLEM_LEN: usize = 512;
+
 impl SettingError {
-    pub(crate) fn new(setting: &str, problem: String) -> SettingError {
+    pub(crate) fn new(setting: &str, mut problem: String) -> SettingError {
+        if problem.len() > MAX_PROBLEM_LEN {
+            let head = problem.floor_char_boundary(MAX_PROBLEM_LEN / 2);
+            let tail = problem.ceil_char_boundary(problem.len() - MAX_PROBLEM_LEN / 2);
+            problem.replace_range(head..tail, "...");
+        }
         SettingError {
             setting: setting.to_string(),
             problem,
         }
     }
+}
+
+/// Problems of one setting listed one by one. They go to the network process with the
+/// configuration, and a setting can have one for each of its entries.
+pub(crate) const MAX_LISTED: usize = 1000;
+
+/// Keeps the first [`MAX_LISTED`] of the problems with `setting`, and counts the rest in one
+/// more.
+pub(crate) fn list_first(problems: &mut Vec<SettingError>, setting: &str) {
+    let count = problems.iter().filter(|p| p.setting == setting).count();
+    // The last one takes no more room than a line that counts it.
+    if count <= MAX_LISTED + 1 {
+        return;
+    }
+    let mut listed = 0;
+    problems.retain(|p| {
+        listed += usize::from(p.setting == setting);
+        p.setting != setting || listed <= MAX_LISTED
+    });
+    problems.push(SettingError::new(
+        setting,
+        format!("{} more like these are not listed", count - MAX_LISTED),
+    ));
 }
 
 impl std::fmt::Display for SettingError {
@@ -315,6 +346,7 @@ impl DnsConfig {
         if self.read_bool(get, "dns.remote.use_hosts_file") == Some(true) {
             remote.hosts = self.read_hosts_file(files, read);
         }
+        list_first(&mut self.errors, "dns.remote.bootstrap");
         remote
     }
 
@@ -381,6 +413,8 @@ impl DnsConfig {
                 format!("{resolv_conf} names {entry}, a scoped address that cannot be used, so it is skipped"),
             ));
         }
+        list_first(&mut self.errors, "dns.remote.nameservers");
+        list_first(&mut self.warnings, "dns.remote.nameservers");
         nameservers
     }
 
@@ -395,12 +429,8 @@ impl DnsConfig {
         match read(&files.hosts) {
             Ok(mut contents) => {
                 if contents.len() > MAX_HOSTS_LEN {
-                    // Up to the last whole line that fits.
-                    let end = contents[..MAX_HOSTS_LEN]
-                        .iter()
-                        .rposition(|&b| b == b'\n')
-                        .map_or(0, |i| i + 1);
-                    contents.truncate(end);
+                    cut_at_line(&mut contents, MAX_HOSTS_LEN);
+                    let end = contents.len();
                     self.warnings.push(SettingError::new(
                         "dns.remote.use_hosts_file",
                         format!("{hosts} is over 8 MiB; only its first {end} bytes are used"),
@@ -418,10 +448,31 @@ impl DnsConfig {
         }
     }
 
+    /// Takes at least `by` bytes off the end of the hosts file, in whole lines, with a warning:
+    /// for a configuration too large to send. A hosts file shorter than that stays whole, as
+    /// cutting it does not help. Whether it was cut; the warning is then the last one.
+    pub fn shorten_hosts(&mut self, by: usize) -> bool {
+        let Some(hosts) = &mut self.remote.hosts else {
+            return false;
+        };
+        let Some(max) = hosts.len().checked_sub(by) else {
+            return false;
+        };
+        cut_at_line(hosts, max);
+        let end = hosts.len();
+        // In place of the warning that it was over the limit, which gives another length.
+        self.warnings.retain(|w| w.setting != "dns.remote.use_hosts_file");
+        self.warnings.push(SettingError::new(
+            "dns.remote.use_hosts_file",
+            format!("the hosts file does not fit next to the other DNS settings; only its first {end} bytes are used"),
+        ));
+        true
+    }
+
     /// Trust `der`, a certificate, instead of the platform's trust store when checking the
-    /// DoH or DoT server. For tests, whose servers have certificates of their own: on Windows
-    /// and macOS the platform verifier still asks the system about an extra root, and rejects
-    /// one made by the test.
+    /// DoH or DoT server. For tests, whose servers have certificates of their own. The platform
+    /// verifier is not used, on any system, so these tests do not cover it. It could be given
+    /// such a root next to the system's: macOS would accept it, Windows is unchecked.
     #[cfg(any(test, feature = "testing"))]
     pub fn trust_only(&mut self, der: Vec<u8>) {
         self.remote.test_roots.push(der);
@@ -591,6 +642,12 @@ fn read_at_most(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
         .take(limit as u64)
         .read_to_end(&mut contents)?;
     Ok(contents)
+}
+
+/// Cuts `contents` after the last whole line in its first `max` bytes.
+fn cut_at_line(contents: &mut Vec<u8>, max: usize) {
+    let end = contents[..max].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    contents.truncate(end);
 }
 
 /// The hosts file, where hickory and the system look for it.
@@ -877,6 +934,71 @@ pub(crate) mod tests {
             .config_with(&[(hosts.as_str(), exact.as_str())], &Mutex::default());
         assert_eq!(config.remote.hosts.as_deref().map(<[u8]>::len), Some(MAX_HOSTS_LEN));
         assert!(config.warnings().is_empty());
+    }
+
+    /// A hosts file too short to make up for what is over stays whole.
+    #[test]
+    fn a_hosts_file_is_not_cut_when_that_does_not_help() {
+        let hosts = hosts_path();
+        let settings = Settings::new(&[("dns.mode", "nameservers"), ("dns.remote.nameservers", "192.0.2.1")]);
+        for (contents, by, kept) in [
+            ("192.0.2.9 h.test\n", 18, "192.0.2.9 h.test\n"),
+            ("", 1, ""),
+            ("192.0.2.9 h.test\n", 17, ""),
+            ("192.0.2.9 h.test\n192.0.2.9 i.test\n", 1, "192.0.2.9 h.test\n"),
+        ] {
+            let mut config = settings.config_with(&[(hosts.as_str(), contents)], &Mutex::default());
+            assert_eq!(config.shorten_hosts(by), contents != kept);
+            assert_eq!(config.remote.hosts.as_deref(), Some(kept.as_bytes()));
+            assert_eq!(
+                config.warnings().is_empty(),
+                contents == kept,
+                "{:?}",
+                config.warnings()
+            );
+        }
+    }
+
+    /// A list with a problem in each entry does not grow the configuration without end, and
+    /// does not hide what is wrong with other settings.
+    #[test]
+    fn many_problems_are_counted() {
+        let bad: &'static str = Box::leak("x,".repeat(MAX_LISTED + 5).into_boxed_str());
+        for (mode, setting) in [
+            ("nameservers", "dns.remote.nameservers"),
+            ("doh", "dns.remote.bootstrap"),
+            ("dot", "dns.remote.bootstrap"),
+        ] {
+            let config = Settings::new(&[
+                ("dns.mode", mode),
+                ("dns.remote.timeout", "0"),
+                ("dns.remote.use_hosts_file", "false"),
+                (setting, bad),
+            ])
+            .config_with(&[], &Mutex::default());
+            let errors = errors(&config);
+            let listed = errors.iter().filter(|e| e.starts_with(setting)).count();
+            assert_eq!(listed, MAX_LISTED + 1, "{mode}");
+            assert!(errors.contains(&format!("{setting}: 5 more like these are not listed")));
+            let other = |problem: &str| errors.iter().any(|e| e.starts_with(problem));
+            assert!(other("dns.remote.timeout: '0' is not"), "{mode}");
+            assert!(mode != "doh" || other("dns.remote.doh.url: empty"));
+            assert!(mode != "dot" || other("dns.remote.dot.server: empty"));
+        }
+
+        // The warning about the hosts file is still there after those of resolv.conf.
+        let scoped = "nameserver fe80::1%eth0\n".repeat(MAX_LISTED + 5);
+        let config = Settings::new(&[("dns.mode", "nameservers")]).config_with(
+            &[(RESOLV_CONF, &format!("nameserver 192.0.2.1\n{scoped}"))],
+            &Mutex::default(),
+        );
+        assert!(config.errors().is_empty(), "{:?}", config.errors());
+        assert_eq!(config.warnings().len(), MAX_LISTED + 2);
+        assert_eq!(
+            config.warnings()[MAX_LISTED].to_string(),
+            "dns.remote.nameservers: 5 more like these are not listed"
+        );
+        assert_eq!(config.warnings()[MAX_LISTED + 1].setting, "dns.remote.use_hosts_file");
     }
 
     /// Files are read up to the limit only.

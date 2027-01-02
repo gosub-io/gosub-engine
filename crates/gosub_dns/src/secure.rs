@@ -18,12 +18,13 @@ mod verifier;
 
 use crate::config::{Fallback, Remote, Server};
 use crate::hickory::{ask, client, from_hosts, hosts, query_name, spawned, Client, Failure, OnReply};
+use crate::hosts::Hosts;
 use crate::proxy::Route;
 use crate::{lookup, Answer, Name, Purpose, ResolveError, Resolver, Resolving, Source, System};
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::FutureExt;
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
-use hickory_resolver::{Hosts, TlsConfig};
+use hickory_resolver::TlsConfig;
 use parking_lot::Mutex;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::CertificateDer;
@@ -116,6 +117,22 @@ struct Inner {
     /// Outages logged.
     #[cfg(test)]
     logged: AtomicUsize,
+}
+
+/// A replaced resolver goes once its last lookup ends: no one waits for the answer to its
+/// question then.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let withdrawn = {
+            let mut consent = self.consent.lock();
+            let out = consent.asking.is_some();
+            consent.forget();
+            out
+        };
+        if let Some(question) = self.ask.as_ref().filter(|_| withdrawn) {
+            question.ask.withdrawn();
+        }
+    }
 }
 
 /// Takes a try off the list when the lookup that started it ends: also when it panics, or
@@ -298,7 +315,7 @@ impl Inner {
     ) -> Result<Answer, ResolveError> {
         let query_name = query_name(name.as_str())?;
         // The hosts file answers whether the server can be reached or not.
-        if let Some(answer) = from_hosts(self.hosts.as_deref(), &query_name) {
+        if let Some(answer) = from_hosts(self.hosts.as_deref(), name.as_str()) {
             return Ok(answer);
         }
         let known = {
@@ -401,7 +418,7 @@ impl Inner {
         if let Some(route) = self.route.as_ref().filter(|_| !failure.answered) {
             match route.found_since(&client.servers, sent).await {
                 // The user is asked about the proxy's name, and not about this one as well.
-                Err(ResolveError::FallbackPending) => return Err(ResolveError::FallbackPending.into()),
+                Err(e @ ResolveError::FallbackPending { .. }) => return Err(e.into()),
                 // `sent` stays: a reply to another name since the first try shows the server is
                 // there.
                 Ok(true) => {
@@ -648,6 +665,10 @@ impl Inner {
         let Some(question) = &self.ask else {
             return Err(error);
         };
+        let pending = || ResolveError::FallbackPending {
+            server: question.server.clone(),
+            reason,
+        };
         let reply = {
             let mut consent = self.consent.lock();
             // Checked under the consent's lock: a reply forgets the consent after it is heard,
@@ -664,10 +685,10 @@ impl Inner {
             } else if consent.asking.is_none() {
                 Some(consent.asked(&self.consent, question, host, reason))
             } else if consent.waiting.iter().any(|(n, r)| *n == host && *r == reason) {
-                return Err(ResolveError::FallbackPending);
+                return Err(pending());
             } else if consent.waiting.len() < MOST_WAITING {
                 consent.waiting.push((host, reason));
-                return Err(ResolveError::FallbackPending);
+                return Err(pending());
             } else {
                 return Err(error);
             }
@@ -681,7 +702,7 @@ impl Inner {
                 return Err(error);
             }
             if !consent.allows(&host, reason) {
-                return Err(ResolveError::FallbackPending);
+                return Err(pending());
             }
         }
         self.ask_system(name, purpose).await

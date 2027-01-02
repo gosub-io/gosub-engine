@@ -111,6 +111,8 @@ required-features = ["process-isolation", "testing"]
 testing_logger = "0.1.1"
 # Builds small Brotli bombs for the web-font size-cap tests.
 brotli = "9"
+# The machine's own name, which tests/dns_fallback.rs and tests/process_isolation.rs look up.
+gethostname = "1.1"
 # Turns `testing` on for the tests and the isolation harness they run.
 gosub_engine = { path = ".", default-features = false, features = ["testing"] }
 

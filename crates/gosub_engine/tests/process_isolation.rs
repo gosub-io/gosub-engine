@@ -447,6 +447,26 @@ fn the_network_process_starts_without_a_dns_query() {
     expect_ok(&["quiet-start"]);
 }
 
+/// In `system` mode the sandboxed network process resolves a name that exists, this machine's own,
+/// on its first lookup: what the system's resolver opens or loads then is there already.
+#[test]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn the_network_process_resolves_an_existing_name() {
+    // The name macOS answers for over mDNS; its host name can be one the network gave it.
+    #[cfg(target_os = "macos")]
+    let name = {
+        let out = Command::new("scutil")
+            .args(["--get", "LocalHostName"])
+            .output()
+            .expect("run scutil");
+        assert!(out.status.success(), "this Mac has no local host name: {out:?}");
+        format!("{}.local", String::from_utf8_lossy(&out.stdout).trim())
+    };
+    #[cfg(target_os = "windows")]
+    let name = gethostname::gethostname().into_string().expect("a host name in UTF-8");
+    expect_ok(&["resolve-existing", &name]);
+}
+
 /// http and gopher go through the SOCKS proxy the environment names, which the network process
 /// cannot see itself, and the proxy gets the host's name to resolve, unless the user blocked it.
 #[cfg(feature = "gopher")]
@@ -485,6 +505,26 @@ fn a_proxy_given_by_a_local_name_carries_subresources_in_process() {
 fn the_network_process_goes_through_the_http_proxy() {
     expect_ok(&["engine-proxy", "http"]);
     expect_ok(&["engine-proxy", "http-user"]);
+}
+
+/// The http proxy in the system's settings, which the sandbox keeps the network process from
+/// reading on macOS. A name for it that leads to this machine carries subresources too, an
+/// address in its exceptions goes direct, and a proxy variable goes before it.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_network_process_goes_through_the_system_s_proxy() {
+    expect_ok(&["engine-proxy", "system"]);
+    expect_ok(&["engine-proxy", "system-set-aside"]);
+    expect_ok(&["engine-proxy", "unusable-system"]);
+}
+
+/// The same in process.
+#[cfg(feature = "gopher")]
+#[test]
+fn the_engine_goes_through_the_system_s_proxy() {
+    expect_ok(&["engine-proxy", "system-in-process"]);
+    expect_ok(&["engine-proxy", "system-set-aside-in-process"]);
+    expect_ok(&["engine-proxy", "unusable-system-in-process"]);
 }
 
 /// A proxy variable that names no usable proxy fails what the proxy would have carried,
@@ -538,6 +578,47 @@ fn the_network_process_follows_a_name_moved_in_the_dns_settings() {
 #[test]
 fn the_network_process_stops_loading_a_name_blocked_in_the_dns_settings() {
     expect_ok(&["dns-live", "blocked"]);
+}
+
+/// An override table and a hosts file of more text than fits in one message do not keep the
+/// network process from starting, or from taking a change to them.
+#[test]
+fn the_network_process_starts_with_an_override_table_over_the_message_limit() {
+    expect_ok(&["dns-live", "large"]);
+}
+
+/// A fetcher of the network process that could not drop its connections when the DNS settings
+/// changed does it before a later request. Its sandbox lets it read only the system's trust
+/// store, so the one taken away is a symlink to that.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_process_tries_a_failed_connection_reset_again() {
+    let Some(bundle) = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+    ]
+    .into_iter()
+    .find(|path| std::path::Path::new(path).exists()) else {
+        eprintln!("skipped: no CA bundle in the places looked at");
+        return;
+    };
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let link = dir.path().join("ca.pem");
+    std::os::unix::fs::symlink(bundle, &link).expect("link the CA bundle");
+    let out = Command::new(harness())
+        .args(["dns-live", "reset-fails"])
+        .arg(&link)
+        .env("SSL_CERT_FILE", &link)
+        .env_remove("SSL_CERT_DIR")
+        .output()
+        .expect("spawn isolation-harness");
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A `dns.*` change made through the settings store reaches the running network process: an

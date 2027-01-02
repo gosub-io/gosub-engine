@@ -178,11 +178,13 @@ pub(crate) enum IoCommand {
     /// A network navigation is starting, by `initiator`'s link or form, or the
     /// user's own when `None`. Sent before its request, through the same queue,
     /// so its hops are judged against who started it (see
-    /// `TabIdentity::cookie_context`).
+    /// `TabIdentity::cookie_context`). `reach` is set for one that starts a failed
+    /// navigation again: how far that one might reach.
     StartNavigation {
         tab_id: TabId,
         nav_id: crate::engine::types::NavigationId,
         initiator: Option<url::Url>,
+        reach: Option<crate::net::ssrf::AddressSpace>,
     },
     /// The tab now shows `url`: requests it makes from here on belong to that
     /// document. Sent through the same queue as the tab's fetches, so a request
@@ -279,16 +281,16 @@ pub enum TabCommand {
     LoadHtml {
         html: String,
         base_url: String,
+        /// For the shell's error page: the `nav_id` of the [`NavigationEvent::Failed`] it is
+        /// for. The page is not shown if that navigation was started again since, as it is
+        /// when the user allows the DNS fallback. `None` for any other HTML, which is always
+        /// shown: an error page sent without the id cancels the load that was started again.
+        failed_nav_id: Option<NavigationId>,
     },
     /// Reload current URL (with or without cache)
     Reload {
         ignore_cache: bool,
     },
-    /// Sent by the engine, not the embedder: start the navigation that failed waiting for the
-    /// answer on the DNS fallback again, as it was started, now that the user allowed it.
-    /// Nothing if the tab navigated since.
-    #[doc(hidden)]
-    RetryAfterDnsFallback,
     /// The developer tools' "Disable cache": while set, every request the tab makes skips the
     /// HTTP cache, as [`Self::Reload`] with `ignore_cache` does for the page alone. Nothing is
     /// read from the cache and nothing is revalidated; responses are still stored, as in other

@@ -567,14 +567,17 @@ pub enum FromNet {
         question: gosub_dns::FallbackQuestion,
     },
     /// The question with this id is no longer waited for: the server answered again, or its
-    /// resolver was replaced. Sent before the next question.
+    /// resolver was replaced and the last lookup on it ended.
     DnsFallbackWithdrawn {
         id: u64,
     },
-    /// A lookup of `host` failed waiting for that answer. Sent before the reply of the
-    /// request it failed, so the broker knows why the request failed when the reply comes.
+    /// A lookup of `host` failed waiting for the answer to the question with `server` and
+    /// `reason`. Sent before the reply of the request it failed, so the broker knows why the
+    /// request failed when the reply comes.
     DnsFallbackPending {
         host: String,
+        server: String,
+        reason: gosub_dns::FallbackReason,
     },
 }
 

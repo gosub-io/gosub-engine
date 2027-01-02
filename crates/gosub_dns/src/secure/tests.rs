@@ -4,7 +4,7 @@ mod outage;
 use super::*;
 use crate::cache::{Cache, CacheRules};
 use crate::test_server::{certificates, closed_port, issue, serve_doh, server_config};
-use crate::testing::{ips, padded, response_to, Fake};
+use crate::testing::{ips, padded, pending, response_to, Fake};
 use hickory_resolver::proto::op::{Message, ResponseCode};
 use hickory_resolver::proto::rr::rdata::{A, AAAA};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};
@@ -207,6 +207,15 @@ fn remote(port: u16, ca: &[u8], doh: bool, bootstrap: &[IpAddr], fallback: Fallb
         }),
         test_roots: vec![ca.to_vec()],
         ..Remote::default()
+    }
+}
+
+/// `remote` at a [`closed_port`], in a test that tells the refusal from a timeout: Windows
+/// reports a refusal only after about 2 s.
+fn refusing(remote: Remote) -> Remote {
+    Remote {
+        timeout: Duration::from_secs(5),
+        ..remote
     }
 }
 

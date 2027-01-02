@@ -55,7 +55,7 @@ mod seatbelt_enforcement {
                  nothing about the profile — the control is broken, not the sandbox"
             ),
             NOT_DENIED => panic!("{name}: the operation SUCCEEDED under the profile — not enforcing"),
-            WRONG_ERROR => panic!("{name}: denied, but not with EPERM — something else refused it"),
+            WRONG_ERROR => panic!("{name}: denied, but not with the sandbox's error — something else refused it"),
             WRONG_VALUE => panic!("{name}: the cap was applied but did not take the expected value"),
             other => panic!("{name}: unexpected exit {other}"),
         }
@@ -146,6 +146,36 @@ mod seatbelt_enforcement {
     #[test]
     fn service_filesystem_is_path_scoped() {
         check("seatbelt-service-scope");
+    }
+
+    /// The net profile lets UDP in for a nameserver's answer, and only UDP.
+    #[test]
+    fn net_component_cannot_listen_on_tcp() {
+        check("seatbelt-net-listen");
+    }
+
+    /// The net profile has no file rule: no open, no stat, no directory listing.
+    #[test]
+    fn net_component_cannot_read_files() {
+        check("seatbelt-net-file");
+    }
+
+    /// Neither starting a program nor turning into one.
+    #[test]
+    fn net_component_cannot_execute_programs() {
+        check("seatbelt-net-exec");
+    }
+
+    #[test]
+    fn net_component_cannot_fork() {
+        check("seatbelt-net-fork");
+    }
+
+    /// The net profile names trustd, which checks certificates; every other Mach
+    /// service stays out of reach.
+    #[test]
+    fn net_component_cannot_look_up_other_mach_services() {
+        check("seatbelt-net-mach-lookup");
     }
 
     /// The rlimits are a mechanism wholly separate from Seatbelt, and were
@@ -288,6 +318,7 @@ mod probe_inventory {
         "tgkill-other-process",
         "net-socket-af-unix",
         "net-socket-inet",
+        "net-access",
         "net-namespaces",
         "net-clone-newuser",
         "net-thread",
@@ -327,6 +358,11 @@ mod probe_inventory {
         "seatbelt-sysctl",
         "seatbelt-mach-lookup",
         "seatbelt-service-scope",
+        "seatbelt-net-listen",
+        "seatbelt-net-file",
+        "seatbelt-net-exec",
+        "seatbelt-net-fork",
+        "seatbelt-net-mach-lookup",
         "rlimits",
         "ptrace-deny-accepted",
     ];
@@ -518,6 +554,15 @@ mod sandbox_enforcement {
         assert!(st.success(), "expected AF_UNIX refused with an errno, got {st:?}");
         let st = probe("net-socket-inet");
         assert!(st.success(), "expected AF_INET/AF_INET6 to work, got {st:?}");
+    }
+
+    /// `access`, `faccessat` and `faccessat2` fail with `EACCES` in the net role,
+    /// also for a path that exists (an errno, not a kill, because
+    /// `nss-myhostname` calls `access`).
+    #[test]
+    fn net_role_access_is_refused_with_an_errno() {
+        let st = probe("net-access");
+        assert!(st.success(), "expected access refused with EACCES, got {st:?}");
     }
 
     /// The net role's `ioctl` reaches the socket requests it makes and nothing

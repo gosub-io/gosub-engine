@@ -6,7 +6,7 @@ use crate::engine::events::{ConsoleMessage, CursorShape, EngineEvent, Navigation
 use crate::engine::events::{DownloadOfferId, PendingDownload, SourceBody};
 use crate::engine::internal_pages::{InternalPages, TabView};
 use crate::engine::resource_pipeline::ResourcePipelines;
-use crate::engine::types::{NavigationId, RequestId};
+use crate::engine::types::{NavigationId, RequestId, TabMessage};
 use crate::engine::viewport_meta::PageScale;
 use crate::engine::visual_viewport::VisualViewport;
 use crate::engine::{BrowsingContext, UaPolicy};
@@ -15,6 +15,7 @@ use crate::fork_server::protocol::InputEvent;
 use crate::html::RenderConfiguration;
 use crate::net::req_ref_tracker::{RequestReference, REF_REGISTRY};
 use crate::net::security::SECURITY;
+use crate::net::ssrf::AddressSpace;
 use crate::net::types::{
     FetchHandle, FetchRequest, FetchResult, FetchResultMeta, Initiator, NetError, Priority, RequestBody, ResourceKind,
     SubresourceOf,
@@ -39,6 +40,7 @@ use gosub_render_pipeline::render::backend::{
 use gosub_render_pipeline::render::Viewport;
 use gosub_sonar::CacheMode;
 use http::{HeaderMap, Method};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::select;
 use tokio::sync::{mpsc, oneshot};
@@ -285,11 +287,15 @@ struct NavStart {
 }
 
 /// A navigation that failed waiting for the user's answer on the DNS fallback, as it was
-/// started: an allow starts it again ([`TabCommand::RetryAfterDnsFallback`]).
+/// started: an allow starts it again ([`TabMessage::RetryAfterDnsFallback`]).
 struct DnsRetry {
+    nav_id: NavigationId,
     url: Url,
     history: HistoryIntent,
     start: NavStart,
+    /// How far it might reach. Kept, as by the time it starts again the tab can show the
+    /// shell's page for the failure, not the page that started it.
+    reach: AddressSpace,
 }
 
 /// What the tab keeps while a navigation waits for the user's answer on the DNS fallback.
@@ -297,22 +303,13 @@ struct DnsWait {
     /// This tab's own command channel, weak so it does not keep the tab open: the engine
     /// tells the tab through it to start a navigation that failed waiting for the DNS
     /// fallback answer again.
-    self_tx: mpsc::WeakSender<TabCommand>,
+    self_tx: mpsc::WeakSender<TabMessage>,
     /// The navigation that failed waiting for that answer, if the last one did.
     retry: Option<DnsRetry>,
-    /// The address of that failure, until the shell's page for it comes in.
-    page_due: Option<Url>,
-    /// The address of a failure whose navigation started again before the shell's page for it
-    /// came in. That page is dropped when it does: it would cancel the navigation.
-    page_late: Option<Url>,
-}
-
-impl DnsWait {
-    fn clear(&mut self) {
-        self.retry = None;
-        self.page_due = None;
-        self.page_late = None;
-    }
+    /// The failed navigations that were started again. The shell's page for one is dropped
+    /// whenever it comes in: it would replace what the tab loads or shows since. One per
+    /// allow, so never cleared.
+    started_again: HashSet<NavigationId>,
 }
 
 /// What a navigation does to the tab's session history once it commits.
@@ -391,7 +388,7 @@ pub struct TabWorker<C: RenderConfiguration> {
     sink: Arc<TabSink>,
 
     /// Receiver for incoming tab commands
-    cmd_rx: mpsc::Receiver<TabCommand>,
+    cmd_rx: mpsc::Receiver<TabMessage>,
     dns_wait: DnsWait,
 
     /// Browsing context running for this tab
@@ -578,14 +575,14 @@ enum PendingScroll {
 
 impl<C: RenderConfiguration> TabWorker<C> {
     /// Creates a new tab. Does NOT spawn the tab worker
-    pub fn new(
+    pub(crate) fn new(
         tab_id: TabId,
         zone_id: ZoneId,
         services: EffectiveTabServices,
         zone_context: Arc<ZoneContext<C>>,
         sink: Arc<TabSink>,
-        cmd_rx: mpsc::Receiver<TabCommand>,
-        self_tx: mpsc::WeakSender<TabCommand>,
+        cmd_rx: mpsc::Receiver<TabMessage>,
+        self_tx: mpsc::WeakSender<TabMessage>,
     ) -> Self {
         let config_store = zone_context.config_store.clone();
         #[allow(unused_mut)] // mut only used on the isolation-capable platform below
@@ -668,8 +665,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             dns_wait: DnsWait {
                 self_tx,
                 retry: None,
-                page_due: None,
-                page_late: None,
+                started_again: HashSet::new(),
             },
             context,
             state: TabState::Idle,
@@ -906,11 +902,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     }
                 }
 
-                // Handle incoming tab commands from the UA
+                // Handle incoming tab commands from the UA, and the engine's retries
                 msg = self.cmd_rx.recv() => {
-                    let Some(cmd) = msg else { break; };
-                    if self.handle_tab_command(cmd).is_break() {
-                        break;
+                    match msg {
+                        Some(TabMessage::Command(cmd)) => {
+                            if self.handle_tab_command(cmd).is_break() {
+                                break;
+                            }
+                        }
+                        Some(TabMessage::RetryAfterDnsFallback(nav_id)) => self.retry_after_dns_fallback(nav_id),
+                        None => break,
                     }
                     // If the command (e.g. hover change) requested an immediate render,
                     // call tick_draw now instead of waiting up to 1/fps seconds for the tick.
@@ -1384,11 +1385,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 }
                 self.state = TabState::Failed(error.to_string());
                 self.runtime.dirty = true;
-                // A navigation started again failed too: the shell's page for this failure is
-                // shown, late page or not.
-                if self.active_nav.as_ref().is_some_and(|a| a.nav_id == nav_id) {
-                    self.dns_wait.page_late = None;
-                }
 
                 let url = self
                     .active_nav
@@ -1403,14 +1399,22 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     let waits = self.zone_context.engine_context.dns_fallback.note_failed(
                         self.tab_id,
                         &error.to_string(),
-                        self.dns_wait.self_tx.clone(),
+                        crate::net::dns_fallback::FailedTab {
+                            nav_id,
+                            tx: self.dns_wait.self_tx.clone(),
+                        },
                     );
                     if waits {
-                        self.dns_wait.page_due = Some(url.clone());
                         self.dns_wait.retry = Some(DnsRetry {
+                            nav_id,
                             url: nav.url.clone(),
                             history: nav.history,
                             start: nav.start.clone(),
+                            reach: self
+                                .zone_context
+                                .tab_identities
+                                .get(self.tab_id)
+                                .map_or(AddressSpace::Public, |id| id.protocol_navigation_reach(nav_id)),
                         });
                     }
                 }
@@ -2000,8 +2004,12 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.navigate_to(&url, CacheMode::Default, HistoryIntent::Push);
                 ControlFlow::Continue
             }
-            TabCommand::LoadHtml { html, base_url } => {
-                self.load_html(html, base_url);
+            TabCommand::LoadHtml {
+                html,
+                base_url,
+                failed_nav_id,
+            } => {
+                self.load_html(html, base_url, failed_nav_id);
                 ControlFlow::Continue
             }
             TabCommand::Reload { ignore_cache } => {
@@ -2024,35 +2032,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     CacheMode::NoCache
                 };
                 self.navigate_to(url.as_str(), cache_mode, HistoryIntent::Reload);
-                ControlFlow::Continue
-            }
-            TabCommand::RetryAfterDnsFallback => {
-                if let Some(retry) = self.dns_wait.retry.take() {
-                    // The shell's page for the failure took an entry of its own at the address:
-                    // the navigation takes its place rather than adding another.
-                    let shown_at = |url: &Url| {
-                        self.current_url.as_ref() == Some(url)
-                            && self.history.current_entry().is_some_and(|e| e.url == *url)
-                    };
-                    let history = match retry.history {
-                        HistoryIntent::Push if shown_at(&retry.url) => HistoryIntent::Replace,
-                        history => history,
-                    };
-                    let page_due = self.dns_wait.page_due.take();
-                    // Fetched again whatever its fragment: the document shown is not the one it
-                    // asked for.
-                    self.navigate_request_with(
-                        retry.url,
-                        Method::GET,
-                        None,
-                        history,
-                        retry.start.initiator.as_ref(),
-                        retry.start.referrer_policy,
-                        retry.start.cache_mode,
-                        false,
-                    );
-                    self.dns_wait.page_late = page_due;
-                }
                 ControlFlow::Continue
             }
             TabCommand::SetCacheDisabled { disabled } => {
@@ -3426,11 +3405,12 @@ impl<C: RenderConfiguration> TabWorker<C> {
         referrer_policy: Option<gosub_sonar::ReferrerPolicy>,
         cache_mode: CacheMode,
     ) {
-        self.navigate_request_with(url, method, body, history, initiator, referrer_policy, cache_mode, true);
+        self.navigate_request_with(url, method, body, history, initiator, referrer_policy, cache_mode, None);
     }
 
-    /// `navigate_request`; without `in_document` the URL is fetched even when only its
-    /// fragment differs from the document shown.
+    /// `navigate_request`. `kept_reach` is set when this starts a failed navigation again: how
+    /// far that one might reach. The URL is then fetched even when only its fragment differs
+    /// from the document shown.
     #[allow(clippy::too_many_arguments)]
     fn navigate_request_with(
         &mut self,
@@ -3441,7 +3421,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         initiator: Option<&Url>,
         referrer_policy: Option<gosub_sonar::ReferrerPolicy>,
         cache_mode: CacheMode,
-        in_document: bool,
+        kept_reach: Option<AddressSpace>,
     ) {
         let url = match self.parse_url(url.into()) {
             Ok(u) => u,
@@ -3451,7 +3431,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         // A navigation asked for at a command comes after those still waiting: they are made
         // first, so what follows reads the URL and history they leave. One to a fragment of
         // this document waits behind them instead.
-        let waits_too = in_document
+        let waits_too = kept_reach.is_none()
             && matches!(history, HistoryIntent::Push | HistoryIntent::Replace)
             && url.fragment().is_some()
             && self.is_same_document(&url);
@@ -3480,7 +3460,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         // to a URL with a fragment, as HTML's "navigate to a fragment" says: the document's
         // own URL without one loads it again. A traversal between two entries of the same
         // document never refetches.
-        let same_document = in_document
+        let same_document = kept_reach.is_none()
             && match history {
                 HistoryIntent::Reload => false,
                 HistoryIntent::Push | HistoryIntent::Replace => url.fragment().is_some() && self.is_same_document(&url),
@@ -3637,7 +3617,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         // itself is already attributed. Cookies are attached I/O-side from here on -
         // see `net::tab_identity`. Its own hops are judged against who started it.
         self.announce_top_level(&url);
-        self.announce_navigation(nav_id, initiator);
+        self.announce_navigation(nav_id, initiator, kept_reach);
 
         let mut fetch_headers = HeaderMap::new();
         if let Some(langs) = &self.services.accept_language {
@@ -3878,15 +3858,15 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// `TabCommand::LoadHtml`: caller-supplied HTML as a fresh navigation to `base_url`.
     /// HTML at the address of the failed load the tab shows is the shell's page for that
     /// failure: the tab's security state stays the failure's, as nothing came over the network.
-    fn load_html(&mut self, html: String, base_url: String) {
+    /// The page for a navigation that was started again since is not shown.
+    fn load_html(&mut self, html: String, base_url: String, failed_nav_id: Option<NavigationId>) {
         let url = match self.parse_url(base_url) {
             Ok(u) => u,
             Err(_) => return,
         };
-        self.dns_wait.page_due = None;
-        if self.dns_wait.page_late.take().is_some_and(|late| late == url) {
+        if failed_nav_id.is_some_and(|id| self.dns_wait.started_again.contains(&id)) {
             log::debug!(
-                "tab {:?}: the page for a failure that is loading again is not shown",
+                "tab {:?}: the page for a navigation that was started again is not shown",
                 self.tab_id
             );
             return;
@@ -3898,17 +3878,40 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
     }
 
-    /// A navigation starts: one that failed waiting for the DNS fallback answer is not started
-    /// again when the user allows it.
-    fn drop_dns_retry(&mut self) {
-        self.zone_context.engine_context.dns_fallback.forget(self.tab_id);
-        self.dns_wait.retry = None;
+    /// Starts `nav_id`, which failed waiting for the DNS fallback answer, again now that the user
+    /// allowed it. A newer navigation that failed since is left alone: it waits for its own answer.
+    fn retry_after_dns_fallback(&mut self, nav_id: NavigationId) {
+        let Some(retry) = self.dns_wait.retry.take_if(|retry| retry.nav_id == nav_id) else {
+            return;
+        };
+        // The shell's page for the failure took an entry of its own at the address: the
+        // navigation takes its place rather than adding another.
+        let shown_at = |url: &Url| {
+            self.current_url.as_ref() == Some(url) && self.history.current_entry().is_some_and(|e| e.url == *url)
+        };
+        let history = match retry.history {
+            HistoryIntent::Push if shown_at(&retry.url) => HistoryIntent::Replace,
+            history => history,
+        };
+        self.dns_wait.started_again.insert(nav_id);
+        // Fetched again whatever its fragment: the document shown is not the one it asked for.
+        self.navigate_request_with(
+            retry.url,
+            Method::GET,
+            None,
+            history,
+            retry.start.initiator.as_ref(),
+            retry.start.referrer_policy,
+            retry.start.cache_mode,
+            Some(retry.reach),
+        );
     }
 
-    /// [`Self::drop_dns_retry`], and the shell's page for the failure is no longer waited for.
+    /// A navigation that failed waiting for the DNS fallback answer is not started again when the
+    /// user allows it.
     fn clear_dns_wait(&mut self) {
         self.zone_context.engine_context.dns_fallback.forget(self.tab_id);
-        self.dns_wait.clear();
+        self.dns_wait.retry = None;
     }
 
     /// A fresh navigation to locally supplied HTML (LoadHtml, or a rendered download offer).
@@ -3916,12 +3919,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// shell's page for the failure: it stands in for the entry instead of adding one.
     fn begin_local_load(&mut self, source: HtmlSource, url: Url) {
         self.make_waiting_navigations();
-        self.dns_wait.page_due = None;
-        self.dns_wait.page_late = None;
         // The shell's page for the failure keeps it: the allow still starts the failed
         // navigation again.
         if !self.sink.security.shows_failure_at(&url) {
-            self.drop_dns_retry();
+            self.clear_dns_wait();
         }
         let intent = if self.is_error && self.history.current_entry().is_some_and(|e| e.url == url) {
             HistoryIntent::StandIn
@@ -3983,17 +3984,21 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
     /// Tell the I/O side who started network navigation `nav_id` (`None`: the
     /// user), in the same queue as its request, like
-    /// [`announce_top_level`](Self::announce_top_level).
-    fn announce_navigation(&self, nav_id: NavigationId, initiator: Option<&Url>) {
+    /// [`announce_top_level`](Self::announce_top_level). `reach` is that of the failed
+    /// navigation it starts again, if it does.
+    fn announce_navigation(&self, nav_id: NavigationId, initiator: Option<&Url>, reach: Option<AddressSpace>) {
         let announced = self.zone_context.io_tx.send(IoCommand::StartNavigation {
             tab_id: self.tab_id,
             nav_id,
             initiator: initiator.cloned(),
+            reach,
         });
         if announced.is_err() {
-            self.zone_context
-                .tab_identities
-                .start_navigation(self.tab_id, nav_id, initiator.cloned());
+            let identities = &self.zone_context.tab_identities;
+            identities.start_navigation(self.tab_id, nav_id, initiator.cloned());
+            if let Some(reach) = reach {
+                identities.keep_reach(self.tab_id, nav_id, reach);
+            }
         }
     }
 

@@ -12,7 +12,7 @@ use gosub_engine::cookies::DefaultCookieJar;
 use gosub_engine::events::{DnsFallbackAnswer, DnsFallbackReason, EngineEvent, NavigationEvent, TabCommand};
 use gosub_engine::tab::TabId;
 use gosub_engine::zone::ZoneServices;
-use gosub_engine::{EngineConfig, GosubEngine};
+use gosub_engine::{EngineConfig, GosubEngine, NavigationId};
 use gosub_render_pipeline::render::backends::null::NullBackend;
 use gosub_render_pipeline::render::DefaultCompositor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -105,20 +105,20 @@ fn answer(engine: &GosubEngine, answer: DnsFallbackAnswer) {
     engine.answer_dns_fallback(token, answer);
 }
 
-/// A server on `ip` that answers every request with `reply` (status line, headers, blank line
+/// A server on `addr` that answers every request with `reply` (status line, headers, blank line
 /// and body). Gives its port.
-async fn serve(ip: std::net::IpAddr, reply: String) -> u16 {
-    serve_recording(ip, Duration::ZERO, move |_| reply.clone()).await.0
+async fn serve(addr: std::net::SocketAddr, reply: String) -> u16 {
+    serve_recording(addr, Duration::ZERO, move |_| reply.clone()).await.0
 }
 
-/// A server on `ip` that answers each request with what `reply` makes of its request line and
+/// A server on `addr` that answers each request with what `reply` makes of its request line and
 /// headers, `delay` after it came in. Gives its port, and the requests it got.
 async fn serve_recording(
-    ip: std::net::IpAddr,
+    addr: std::net::SocketAddr,
     delay: Duration,
     reply: impl Fn(&str) -> String + Send + Sync + 'static,
 ) -> (u16, Arc<parking_lot::Mutex<Vec<String>>>) {
-    let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let reply = Arc::new(reply);
@@ -167,12 +167,45 @@ fn load_html(title: &str, base_url: &str) -> TabCommand {
     TabCommand::LoadHtml {
         html: format!("<title>{title}</title>"),
         base_url: base_url.to_string(),
+        failed_nav_id: None,
     }
 }
 
 /// The shell's page for a failure at `base_url`.
 fn failure_page(base_url: &str) -> TabCommand {
     load_html("Could not load", base_url)
+}
+
+/// `page`, sent as the shell's page for the failed navigation `nav_id`.
+fn for_failure(mut page: TabCommand, nav_id: Option<NavigationId>) -> TabCommand {
+    if let TabCommand::LoadHtml { failed_nav_id, .. } = &mut page {
+        *failed_nav_id = nav_id;
+    }
+    page
+}
+
+/// Waits for `tab` to fail, waiting for the answer if `waits`, and gives the id of the
+/// navigation that did.
+async fn failed_navigation(events: &mut Receiver<EngineEvent>, tab: TabId, waits: bool) -> Option<NavigationId> {
+    let seen = std::cell::Cell::new(None);
+    wait_for(events, "the navigation to fail", |event| match event {
+        EngineEvent::Navigation {
+            tab_id,
+            event: NavigationEvent::Failed { nav_id, error, .. },
+        } if *tab_id == tab => {
+            assert_eq!(
+                format!("{error:?}").contains("waits for your answer"),
+                waits,
+                "{error:?}"
+            );
+            seen.set(*nav_id);
+            true
+        }
+        _ => false,
+    })
+    .await;
+    assert!(seen.get().is_some(), "a failure without an id");
+    seen.get()
 }
 
 /// Focuses the first link on the tab's page and follows it once it has the focus.
@@ -531,7 +564,7 @@ async fn an_answer_at_once_starts_the_navigation_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_navigation_redirected_to_a_waiting_name_is_started_again() {
     let port = serve(
-        std::net::Ipv4Addr::LOCALHOST.into(),
+        (std::net::Ipv4Addr::LOCALHOST, 0).into(),
         "HTTP/1.1 302 Found\r\nLocation: http://r.test/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
     )
     .await;
@@ -554,25 +587,31 @@ async fn a_navigation_redirected_to_a_waiting_name_is_started_again() {
     t.stop().await;
 }
 
-/// The machine's own name, and an address the system's resolver gives for it. `None` where it
-/// has none.
-async fn own_name() -> Option<(String, std::net::IpAddr)> {
-    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
-    let name = name.trim().to_string();
-    let answer = gosub_dns::lookup(&gosub_dns::System, &name, gosub_dns::Purpose::Page).await;
-    let ip = answer.ok()?.addrs.first()?.ip();
-    Some((name, ip))
+/// The machine's own name, and an address the system's resolver gives for it that a server can
+/// listen on. `None` where it has none.
+async fn own_name() -> Option<(String, std::net::SocketAddr)> {
+    let name = gethostname::gethostname().into_string().ok()?;
+    let answer = gosub_dns::lookup(&gosub_dns::System, &name, gosub_dns::Purpose::Page)
+        .await
+        .ok()?;
+    // A machine named `localhost`: no resolver is asked for that name, so nothing would wait.
+    if answer.source != gosub_dns::Source::System {
+        return None;
+    }
+    let listens = |addr: &std::net::SocketAddr| std::net::TcpListener::bind(addr).is_ok();
+    let addr = answer.addrs.into_iter().find(listens)?;
+    Some((name, addr))
 }
 
 /// A restored history whose load failed waiting is loaded again in place once allowed: the
 /// entry it was on, no new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_restore_is_loaded_again_in_place() {
-    let Some((name, ip)) = own_name().await else {
-        eprintln!("skipped: the system's resolver knows no name for this machine");
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
         return;
     };
-    let port = serve(ip, html("<title>T</title>")).await;
+    let port = serve(addr, html("<title>T</title>")).await;
     let mut t = asking().await;
     let tab = t.zone.tab_builder().create().await.expect("tab");
 
@@ -608,11 +647,11 @@ async fn a_failed_restore_is_loaded_again_in_place() {
 /// of its own, it takes that entry's place instead of adding a second one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_followed_link_is_started_again_without_a_second_entry() {
-    let Some((name, ip)) = own_name().await else {
-        eprintln!("skipped: the system's resolver knows no name for this machine");
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
         return;
     };
-    let port = serve(ip, html("<title>T</title>")).await;
+    let port = serve(addr, html("<title>T</title>")).await;
     let target = format!("http://{name}:{port}/");
     for error_page in [false, true] {
         let mut t = asking().await;
@@ -834,11 +873,11 @@ async fn a_failed_form_submission_is_not_sent_again() {
 /// that address, is fetched when started again, not taken for a move within that page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_address_with_a_fragment_is_fetched_again() {
-    let Some((name, ip)) = own_name().await else {
-        eprintln!("skipped: the system's resolver knows no name for this machine");
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
         return;
     };
-    let (port, seen) = serve_recording(ip, Duration::ZERO, |_| html("<title>T</title>")).await;
+    let (port, seen) = serve_recording(addr, Duration::ZERO, |_| html("<title>T</title>")).await;
     let mut t = asking().await;
     let tab = t.zone.tab_builder().create().await.expect("tab");
 
@@ -862,16 +901,16 @@ async fn a_failed_address_with_a_fragment_is_fetched_again() {
 /// from, not that of the shell's page for the failure shown since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_followed_link_keeps_its_referrer_policy() {
-    let Some((name, ip)) = own_name().await else {
-        eprintln!("skipped: the system's resolver knows no name for this machine");
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
         return;
     };
-    let (target_port, seen) = serve_recording(ip, Duration::ZERO, |_| html("<title>T</title>")).await;
+    let (target_port, seen) = serve_recording(addr, Duration::ZERO, |_| html("<title>T</title>")).await;
     let target = format!("http://{name}:{target_port}/");
     let link = html(&format!(
         "<meta name=referrer content=unsafe-url><title>P</title><a href='{target}'>go</a>"
     ));
-    let (page_port, _) = serve_recording(std::net::Ipv4Addr::LOCALHOST.into(), Duration::ZERO, move |_| {
+    let (page_port, _) = serve_recording((std::net::Ipv4Addr::LOCALHOST, 0).into(), Duration::ZERO, move |_| {
         link.clone()
     })
     .await;
@@ -903,72 +942,347 @@ async fn a_followed_link_keeps_its_referrer_policy() {
     t.stop().await;
 }
 
-/// The shell's page for the failure comes in after the allow started the navigation again
-/// (the allow came first, or the shell was slow): it is dropped, and the tab ends on the page
-/// it started again for. HTML for another address in that time still replaces the navigation.
+/// Who starts a navigation, for the test below.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Starter {
+    /// A link on a page served from this machine.
+    LocalPage,
+    /// A link on a page the engine has no address for, which makes it public.
+    PublicPage,
+    User,
+}
+
+/// A gemini server on loopback that answers every request with `reply`. Gives its port.
+#[cfg(feature = "gemini")]
+async fn serve_gemini(reply: String) -> u16 {
+    let (_, config) = gosub_dns::test_server::certificates(&["127.0.0.1"], false);
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, reply) = (acceptor.clone(), reply.clone());
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let _ = stream.read(&mut [0u8; 2048]).await;
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+/// A page over `scheme` on loopback with a link to `name` at `port`. Gives its address.
+async fn serve_link(scheme: &str, name: &str, port: u16) -> String {
+    let localhost = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+    let page = match scheme {
+        "gopher" => serve(localhost, format!("1go\t/\t{name}\t{port}\r\n.\r\n")).await,
+        #[cfg(feature = "gemini")]
+        "gemini" => serve_gemini(format!("20 text/gemini\r\n=> gemini://{name}:{port}/ go\n")).await,
+        _ => serve(localhost, html(&format!("<a href='{scheme}://{name}:{port}/'>go</a>"))).await,
+    };
+    format!("{scheme}://127.0.0.1:{page}/")
+}
+
+/// Whether a navigation to a server on this machine, failed waiting and started again, gets
+/// to it. With `error_page` the shell shows its page for the failure before the allow.
+async fn reached_when_started_again(
+    (name, addr): (&str, std::net::SocketAddr),
+    scheme: &str,
+    starter: Starter,
+    error_page: bool,
+) -> bool {
+    let (port, seen) = serve_recording(addr, Duration::ZERO, |_| html("<title>T</title>")).await;
+    let target = format!("{scheme}://{name}:{port}/");
+    let case = format!("{scheme}, {starter:?}, error page {error_page}");
+
+    let mut t = asking().await;
+    let shown = match starter {
+        Starter::LocalPage => serve_link(scheme, name, port).await,
+        _ => "data:text/html,<title>P</title>".to_string(),
+    };
+    let tab = drawn(&mut t.zone, &mut t.events, &shown).await;
+    if starter == Starter::PublicPage {
+        let page = TabCommand::LoadHtml {
+            html: format!("<title>P</title><a href='{target}'>go</a>"),
+            base_url: format!("{scheme}://public.test/"),
+            failed_nav_id: None,
+        };
+        tab.send(page).await.unwrap();
+        told_until(&mut t.events, finished(tab.tab_id)).await;
+    }
+    match starter {
+        Starter::User => tab.navigate(target).await.unwrap(),
+        _ => follow_first_link(&tab, &mut t.events).await,
+    }
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
+    assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{case}: {got:?}");
+    let address = got.iter().find_map(|told| match told {
+        Told::Started(_, url) => Some(url.clone()),
+        _ => None,
+    });
+    if error_page {
+        tab.send(failure_page(&address.expect("a start"))).await.unwrap();
+        told_until(&mut t.events, finished(tab.tab_id)).await;
+    }
+    assert!(seen.lock().is_empty(), "{case}: reached before the allow");
+
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    let over = |told: &[Told]| finished(tab.tab_id)(told) || failed(tab.tab_id)(told);
+    let got = told_until(&mut t.events, over).await;
+    assert!(over(&got), "{case}: {got:?}");
+    t.stop().await;
+    let reached = !seen.lock().is_empty();
+    reached
+}
+
+/// A navigation over one of the engine's own protocols reaches, started again, what it could
+/// the first time: this machine from a page on it or for the user, and not from a public
+/// page, with or without the shell's page for the failure in between. An http one reaches it
+/// from anywhere. A finger page has no links, so none starts from a local one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_shells_page_for_the_failure_does_not_stop_the_navigation_started_again() {
-    let Some((name, ip)) = own_name().await else {
-        eprintln!("skipped: the system's resolver knows no name for this machine");
+async fn a_navigation_started_again_reaches_what_it_could_the_first_time() {
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
+        return;
+    };
+    let schemes = [
+        "http",
+        #[cfg(feature = "gopher")]
+        "gopher",
+        #[cfg(feature = "gemini")]
+        "gemini",
+        #[cfg(feature = "finger")]
+        "finger",
+    ];
+    let mut wrong = Vec::new();
+    for scheme in schemes {
+        for starter in [Starter::LocalPage, Starter::PublicPage, Starter::User] {
+            if scheme == "finger" && starter == Starter::LocalPage {
+                continue;
+            }
+            for error_page in [false, true] {
+                let reached = reached_when_started_again((&name, addr), scheme, starter, error_page).await;
+                println!("{scheme}, {starter:?}, error page {error_page}: reached {reached}");
+                if reached != (scheme == "http" || starter != Starter::PublicPage) {
+                    wrong.push((scheme, starter, error_page, reached));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// HTML that comes in while the navigation started again still loads: the shell's page for the
+/// failure is dropped, and the tab ends on the page it started again for. Any other HTML
+/// replaces the navigation, also at its address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_shells_page_for_the_failure_is_dropped_while_it_loads_again() {
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
         return;
     };
     // Slow, so the navigation started again is still loading when the HTML comes in.
-    let (port, seen) = serve_recording(ip, Duration::from_millis(1500), |_| html("<title>T</title>")).await;
+    let (port, seen) = serve_recording(addr, Duration::from_millis(1500), |_| html("<title>T</title>")).await;
     let target = format!("http://{name}:{port}/");
-    for other in [false, true] {
+    let elsewhere = "http://127.0.0.1:9/other";
+    let mut wrong = Vec::new();
+    for (case, address, want) in [
+        ("the failure's", target.as_str(), "T"),
+        ("no id", target.as_str(), "Shown"),
+        ("another navigation's", target.as_str(), "Shown"),
+        ("no id, elsewhere", elsewhere, "Shown"),
+    ] {
         seen.lock().clear();
         let mut t = asking().await;
         let tab = t.zone.tab_builder().create().await.expect("tab");
 
         tab.navigate(target.clone()).await.unwrap();
-        let got = told_until(&mut t.events, failed(tab.tab_id)).await;
-        assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
+        let first = failed_navigation(&mut t.events, tab.tab_id, true).await;
         answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
         let started = |told: &[Told]| told.iter().any(|t| matches!(t, Told::Started(..)));
         told_until(&mut t.events, started).await;
 
-        let shown = if other {
-            load_html("Other", "http://127.0.0.1:9/other")
-        } else {
-            failure_page(&target)
+        let id = match case {
+            "the failure's" => first,
+            "another navigation's" => Some(NavigationId::new()),
+            _ => None,
         };
-        tab.send(shown).await.unwrap();
-        let mut got = told_until(&mut t.events, finished(tab.tab_id)).await;
-        got.extend(told_within(&mut t.events, Duration::from_secs(2)).await);
-        let want = if other { "Other" } else { "T" };
-        assert_eq!(tab.title(), want, "other {other}: {got:?}");
-        if !other {
-            // The page asked for, and maybe its icon.
-            assert!(!seen.lock().is_empty());
+        tab.send(for_failure(load_html("Shown", address), id)).await.unwrap();
+        told_until(&mut t.events, finished(tab.tab_id)).await;
+        told_within(&mut t.events, Duration::from_secs(2)).await;
+        println!("{case}: {}", tab.title());
+        if tab.title() != want {
+            wrong.push((case, tab.title()));
+        }
+        if want == "T" {
+            assert!(!page_requests(&seen).is_empty());
             assert_eq!(tab.url(), Some(url::Url::parse(&target).unwrap()));
         }
 
         t.stop().await;
     }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// A shell that shows no page for the failure that waited, and one when the navigation started
-/// again fails too: that page is shown.
+/// HTML that comes in once the navigation started again has committed, or after the user went
+/// on to another page: the shell's page for the failure is still dropped, and any other HTML at
+/// its address is shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_shells_page_for_a_second_failure_is_shown() {
+async fn only_the_shells_page_for_the_failure_is_dropped_once_it_loaded() {
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
+        return;
+    };
+    let port = serve(addr, html("<title>T</title>")).await;
+    let target = format!("http://{name}:{port}/");
+    let mut wrong = Vec::new();
+    for (case, moved_on, want) in [
+        ("the failure's", false, "T"),
+        ("the failure's", true, "Next"),
+        ("no id", false, "Shown"),
+        ("another navigation's", false, "Shown"),
+    ] {
+        let mut t = asking().await;
+        let tab = t.zone.tab_builder().create().await.expect("tab");
+
+        tab.navigate(target.clone()).await.unwrap();
+        let first = failed_navigation(&mut t.events, tab.tab_id, true).await;
+        answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+        told_until(&mut t.events, finished(tab.tab_id)).await;
+        assert_eq!(tab.title(), "T");
+        if moved_on {
+            tab.navigate("data:text/html,<title>Next</title>").await.unwrap();
+            told_until(&mut t.events, finished(tab.tab_id)).await;
+            assert_eq!(tab.title(), "Next");
+        }
+
+        let id = match case {
+            "the failure's" => first,
+            "another navigation's" => Some(NavigationId::new()),
+            _ => None,
+        };
+        tab.send(for_failure(load_html("Shown", &target), id)).await.unwrap();
+        if want == "Shown" {
+            told_until(&mut t.events, finished(tab.tab_id)).await;
+        } else {
+            told_within(&mut t.events, Duration::from_secs(1)).await;
+        }
+        println!("{case}, moved on {moved_on}: {}", tab.title());
+        if tab.title() != want {
+            wrong.push((case, moved_on, tab.title()));
+        }
+
+        t.stop().await;
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The shell's page for the failure comes in before the allow: it is shown, and the allow still
+/// starts the navigation again. Sent once more after that, it is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shells_page_for_the_failure_is_shown_until_the_allow() {
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
+        return;
+    };
+    let port = serve(addr, html("<title>T</title>")).await;
+    let target = format!("http://{name}:{port}/");
     let mut t = asking().await;
     let tab = t.zone.tab_builder().create().await.expect("tab");
 
-    tab.navigate("http://a.test/").await.unwrap();
-    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
-    assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
-    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
-    // a.test is not a name the system resolver knows either.
-    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
-    assert!(got.contains(&Told::Failed(tab.tab_id, false)), "{got:?}");
-
-    let shown = failure_page("http://a.test/");
-    tab.send(shown).await.unwrap();
-    let got = collect(&mut t.events, Duration::from_secs(3), finished(tab.tab_id)).await;
-    assert!(got.contains(&Told::Finished(tab.tab_id)), "{got:?}");
+    tab.navigate(target.clone()).await.unwrap();
+    let first = failed_navigation(&mut t.events, tab.tab_id, true).await;
+    let page = for_failure(failure_page(&target), first);
+    tab.send(page.clone()).await.unwrap();
+    told_until(&mut t.events, finished(tab.tab_id)).await;
     assert_eq!(tab.title(), "Could not load");
 
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    told_until(&mut t.events, finished(tab.tab_id)).await;
+    assert_eq!(tab.title(), "T");
+
+    tab.send(page).await.unwrap();
+    assert_eq!(told_within(&mut t.events, Duration::from_secs(1)).await, []);
+    assert_eq!(tab.title(), "T");
+
     t.stop().await;
+}
+
+/// The user stops the navigation started again: the shell's page for the first failure is
+/// still dropped, and the tab stays as it was. HTML without an id is shown, and that page does
+/// not replace it either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shells_page_for_the_failure_is_dropped_after_a_stop() {
+    let Some((name, addr)) = own_name().await else {
+        eprintln!("skipped: the system's resolver gives no address of this machine for its name");
+        return;
+    };
+    // Slow, so the navigation started again is still loading when it is stopped.
+    let (port, _) = serve_recording(addr, Duration::from_secs(5), |_| html("<title>T</title>")).await;
+    let target = format!("http://{name}:{port}/");
+    let mut t = asking().await;
+    let tab = t.zone.tab_builder().create().await.expect("tab");
+
+    tab.navigate(target.clone()).await.unwrap();
+    let first = failed_navigation(&mut t.events, tab.tab_id, true).await;
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    let started = |told: &[Told]| told.iter().any(|t| matches!(t, Told::Started(..)));
+    told_until(&mut t.events, started).await;
+    tab.send(TabCommand::CancelNavigation).await.unwrap();
+    failed_navigation(&mut t.events, tab.tab_id, false).await;
+
+    tab.send(for_failure(failure_page(&target), first)).await.unwrap();
+    assert_eq!(told_within(&mut t.events, Duration::from_secs(1)).await, []);
+
+    tab.send(load_html("Shown", &target)).await.unwrap();
+    told_until(&mut t.events, finished(tab.tab_id)).await;
+    assert_eq!(tab.title(), "Shown");
+
+    tab.send(for_failure(failure_page(&target), first)).await.unwrap();
+    assert_eq!(told_within(&mut t.events, Duration::from_secs(1)).await, []);
+    assert_eq!(tab.title(), "Shown");
+
+    t.stop().await;
+}
+
+/// The navigation started again fails too: the shell's page for that failure is shown, and the
+/// one for the first failure is not, whichever comes in first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shells_page_for_a_second_failure_is_shown() {
+    for first_comes_last in [false, true] {
+        let mut t = asking().await;
+        let tab = t.zone.tab_builder().create().await.expect("tab");
+
+        tab.navigate("http://a.test/").await.unwrap();
+        let first = failed_navigation(&mut t.events, tab.tab_id, true).await;
+        answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+        // a.test is not a name the system resolver knows either.
+        let second = failed_navigation(&mut t.events, tab.tab_id, false).await;
+        assert_ne!(first, second);
+
+        let mut pages = vec![("First", first), ("Second", second)];
+        if first_comes_last {
+            pages.reverse();
+        }
+        for (title, id) in pages {
+            tab.send(for_failure(load_html(title, "http://a.test/"), id))
+                .await
+                .unwrap();
+        }
+        let mut got = told_until(&mut t.events, finished(tab.tab_id)).await;
+        got.extend(told_within(&mut t.events, Duration::from_secs(1)).await);
+        let shown = got.iter().filter(|told| **told == Told::Finished(tab.tab_id)).count();
+        assert_eq!(shown, 1, "first last {first_comes_last}: {got:?}");
+        assert_eq!(tab.title(), "Second", "first last {first_comes_last}: {got:?}");
+
+        t.stop().await;
+    }
 }
 
 /// A history restored over a navigation that failed waiting: the allow does not start the old

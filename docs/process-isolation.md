@@ -80,7 +80,9 @@ engine then falls back in-process and says so.
   same reason. `ioctl` reaches only the socket requests the stack makes
   (`FIONREAD`, `FIONBIO`, `FIOCLEX`); anything else fails with `ENOTTY`, so a
   terminal answers only to those numbers (`FIONREAD` is its `TIOCINQ`, a byte
-  count) and `TCGETS`, `TIOCSTI` and the rest are refused. A network process
+  count) and `TCGETS`, `TIOCSTI` and the rest are refused. `access` and its
+  `at` forms fail with `EACCES` for every path: `nss-myhostname`, loaded when it
+  is the last service on the `hosts` line, calls it. A network process
   that dies is respawned on the next request, at most once every 5 s; what
   was in flight fails, and until it is back requests fail rather than fall
   back to fetching in the broker. With the vault, the new process gets a new

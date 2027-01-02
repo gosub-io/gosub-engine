@@ -1,5 +1,5 @@
+use crate::engine::types::TabMessage;
 use crate::engine::DEFAULT_CHANNEL_CAPACITY;
-use crate::events::TabCommand;
 use crate::html::RenderConfiguration;
 use crate::tab::services::EffectiveTabServices;
 use crate::tab::sink::TabSink;
@@ -19,7 +19,7 @@ pub fn create_tab<C: RenderConfiguration>(
     services: EffectiveTabServices,
     zone_context: Arc<ZoneContext<C>>,
 ) -> anyhow::Result<(TabHandle, TabWorker<C>)> {
-    let (cmd_tx, cmd_rx) = mpsc::channel::<TabCommand>(DEFAULT_CHANNEL_CAPACITY);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<TabMessage>(DEFAULT_CHANNEL_CAPACITY);
     let tab_id = TabId::new();
     let sink = Arc::new(TabSink::new());
 

@@ -43,7 +43,7 @@ A tab is a browsing context. `zone.tab_builder() … .create().await` spawns a *
 ``` rust
 pub struct TabHandle {
     pub tab_id: TabId,
-    pub(crate) cmd_tx: TabChannel,   // mpsc of TabCommand into the worker
+    pub(crate) cmd_tx: TabChannel,   // mpsc into the worker: TabCommand, and the engine's own messages
     pub(crate) sink: Arc<TabSink>,   // tab outputs, read via url()/title()/...
 }
 ```

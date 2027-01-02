@@ -38,6 +38,7 @@ async fn an_in_process_page_reports_a_new_title() {
         tab.send(TabCommand::LoadHtml {
             html: html.to_string(),
             base_url: "https://example.test/page".to_string(),
+            failed_nav_id: None,
         })
         .await
         .unwrap();
