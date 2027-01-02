@@ -301,7 +301,7 @@ impl EventTarget {
         #[this] object: R::Object<'s>,
         event: R::Object<'s>,
     ) -> JsResult<bool> {
-        dispatch::<R>(s, object, event, "EventTarget.dispatchEvent")
+        dispatch_from_script::<R>(s, object, event, "EventTarget.dispatchEvent")
     }
 }
 
@@ -320,7 +320,8 @@ pub struct EventData<R: Runtime> {
     dispatching: Cell<bool>,
     /// Fired by the engine for what the user did, not by a script.
     pub(crate) trusted: Cell<bool>,
-    /// A disabled control was in the path of this click of the user's. Such a click is not
+    /// A disabled control was in the path of this click of the user's, and nothing in the control
+    /// has an activation behavior (a link does). Such a click is not
     /// dispatched on the control (HTML 4.10.19.5), nor on what is around it, as browsers agreed
     /// on (whatwg/html#2368); what is in the control still gets it.
     stopped: Cell<bool>,
@@ -1171,7 +1172,9 @@ fn path<'s, R: Runtime>(
             let disabled = |step: &Step| step.node.is_some_and(|node| disabled_control(doc, node));
             if let Some(at) = steps.iter().position(disabled) {
                 steps.truncate(at);
-                data.stopped.set(true);
+                // a link in a disabled button is still followed
+                let activates = |step: &Step| step.node.is_some_and(|node| activation::activates(doc, node));
+                data.stopped.set(!steps.iter().any(activates));
             }
         }
         let clear = clears_targets(doc, &steps);
@@ -1206,6 +1209,20 @@ fn path<'s, R: Runtime>(
         });
     }
     Ok((path, clear))
+}
+
+/// [`dispatch`] for a script's `dispatchEvent`, which makes the event untrusted (DOM 2.7), one of
+/// the user's that the script kept too.
+fn dispatch_from_script<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    target: R::Object<'s>,
+    event: R::Object<'s>,
+    label: &str,
+) -> JsResult<bool> {
+    if let Some(data) = s.unwrap::<Event>(event).filter(|data| !data.dispatching.get()) {
+        data.trusted.set(false);
+    }
+    dispatch::<R>(s, target, event, label)
 }
 
 /// `dispatchEvent(event)` on `target`: DOM 2.9's "dispatch", after the checks. False when
@@ -1769,6 +1786,6 @@ fn window_dispatch<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> 
         return Err(s.throw_error(ErrorKind::TypeError, &message));
     };
     let global = s.global();
-    let result = dispatch::<R>(s, global, event, label)?;
+    let result = dispatch_from_script::<R>(s, global, event, label)?;
     Ok(s.boolean(result))
 }

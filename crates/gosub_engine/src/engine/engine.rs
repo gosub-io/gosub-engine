@@ -11077,6 +11077,49 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A script sent after a fragment navigation reads the new hash, also when the navigation waits
+    /// for a script before it.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_script_sent_after_a_waiting_fragment_navigation_sees_its_hash() {
+        use crate::engine::script::test_gate;
+        use crate::events::TabCommand;
+
+        const GATE: &str = "a-script-after-a-waiting-fragment-navigation";
+        let _open = test_gate::OpenOnDrop(GATE);
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(&tab, &mut events, "<html><body><p id=x>page</p></body></html>").await;
+        let held = format!("console.log('gate:{GATE}'); location.hash");
+        tab.send(TabCommand::ExecuteScript { source: held })
+            .await
+            .expect("send script");
+        tab.navigate("https://example.test/#x").await.expect("navigate");
+        tab.send(TabCommand::ExecuteScript {
+            source: "location.hash".to_owned(),
+        })
+        .await
+        .expect("send script");
+        // time for the second script to be posted, while the first is held
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        test_gate::open(GATE);
+
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while seen.len() < 2 {
+                match events.recv().await {
+                    Ok(EngineEvent::ScriptResult { result, .. }) => seen.push(result.to_string()),
+                    Ok(_) => {}
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("both scripts");
+        assert_eq!(seen, ["\"\"", "\"#x\""]);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// The errors come when the page is replaced: nobody waits for the script, which is held
     /// until they are in, or for the one behind it.
     #[cfg(feature = "js")]
