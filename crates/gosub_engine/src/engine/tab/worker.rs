@@ -490,8 +490,8 @@ pub struct TabWorker<C: RenderConfiguration> {
     pending_scroll: Option<PendingScroll>,
     /// Fragment navigations made while posts to the document half on its thread were
     /// unanswered, oldest first: each is made once the answers to those posts are acted on, in
-    /// the order the commands came. A command that navigates or moves in history makes them
-    /// at once; a scroll the user makes at the tab makes them at once without their scroll.
+    /// the order the commands came. A script, or a command that navigates or moves in history,
+    /// makes them at once; a scroll the user makes at the tab makes them at once without their scroll.
     waiting_navigations: std::collections::VecDeque<WaitingNavigation>,
     /// While waiting navigations are made without their scroll: the offset the user scrolled
     /// from, which the entry they leave keeps.
@@ -2376,6 +2376,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::ExecuteScript { source } => {
+                self.make_waiting_navigations();
                 self.execute_script(source);
                 ControlFlow::Continue
             }
