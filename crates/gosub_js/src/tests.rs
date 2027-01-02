@@ -217,6 +217,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn to_string(&mut self, _: Handle) -> JsResult<String> {
         unused!()
     }
+    fn thrown_text(&mut self, _: Handle) -> String {
+        unused!()
+    }
     fn to_dom_string(&mut self, _: Handle) -> JsResult<DomString> {
         unused!()
     }

@@ -522,6 +522,11 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         Ok(string.to_rust_string_lossy(&self.0))
     }
 
+    fn thrown_text(&mut self, value: Local<'s, v8::Value>) -> String {
+        let message = v8::Exception::create_message(&self.0, value);
+        message_text(&self.0, message).0
+    }
+
     fn to_dom_string(&mut self, value: Local<'s, v8::Value>) -> JsResult<DomString> {
         self.settle();
         let string = value.to_string(&self.0);

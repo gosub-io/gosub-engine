@@ -4489,6 +4489,61 @@ pub(crate) mod tests {
             }
         }
 
+        /// Printing a muted rejection runs none of the page's code: it would get the reason as `this`.
+        #[test]
+        fn a_muted_rejection_is_printed_without_the_page() {
+            let mut doc = parse(PAGE);
+            let (mut host, lines) = reporting(&mut doc);
+            let other = ScriptOrigin {
+                url: "https://other.test/lib.js".to_owned(),
+                muted_errors: true,
+                ..origin()
+            };
+            host.execute_with(
+                "const take = function () { seen.push('took ' + typeof this); return 'x'; }; \
+                 for (const proto of [Error.prototype, TypeError.prototype, Object.prototype]) { \
+                   Object.defineProperty(proto, 'toString', { get: take, configurable: true }); \
+                   Object.defineProperty(proto, 'name', { get: take, configurable: true }); \
+                   Object.defineProperty(proto, 'message', { get: take, configurable: true }); \
+                   Object.defineProperty(proto, 'constructor', { get: take, configurable: true }); \
+                   Object.defineProperty(proto, Symbol.toStringTag, { get: take, configurable: true }); \
+                   Object.defineProperty(proto, Symbol.toPrimitive, { get: take, configurable: true }); } \
+                 Error.prepareStackTrace = take",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            // an error's `name` is the page's getter by now, so it is left out
+            for (reason, shown) in [
+                ("new Error('theirs')", "theirs"),
+                ("new TypeError('theirs')", "theirs"),
+                ("{ secret: 1 }", "[object Object]"),
+                ("new (class Theirs extends Error {})('theirs')", "theirs"),
+                (
+                    "new Proxy({}, { get: take, getPrototypeOf: take, has: take, getOwnPropertyDescriptor: take })",
+                    "[object Object]",
+                ),
+                ("Symbol('theirs')", "Symbol(theirs)"),
+                ("'text'", "text"),
+                ("undefined", "undefined"),
+            ] {
+                lines.lock().clear();
+                host.execute_with("seen.length = 0", &origin(), to_change(&mut doc))
+                    .unwrap();
+                host.execute_with(&format!("Promise.reject({reason})"), &other, to_change(&mut doc))
+                    .unwrap();
+                host.microtask_checkpoint_with(to_change(&mut doc)).unwrap();
+                assert_eq!(seen(&mut host, &mut doc), text(""), "{reason}");
+                let lines = lines.lock();
+                assert_eq!(lines.len(), 1, "{reason}");
+                let printed = format!("{:?}", lines[0]);
+                assert!(
+                    printed.contains(&format!("\"Uncaught (in promise) {shown}\"")),
+                    "{reason}: {printed}"
+                );
+            }
+        }
+
         /// As a script of the parser's, one a script inserted is muted as its fetch says.
         #[test]
         fn an_inserted_script_from_another_origin_is_muted() {
