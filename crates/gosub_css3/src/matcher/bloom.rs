@@ -102,10 +102,14 @@ fn probes(hash: u32) -> [u32; 2] {
 
 /// FxHash-style rotate-xor-multiply over the bytes, finished with a mix so that the low and
 /// middle bits the two probes read do not move together.
+///
+/// ASCII case is folded. The matcher compares a type selector case-insensitively against an
+/// HTML element, and a class or an id in quirks mode, so a key hashed exactly would rule out an
+/// ancestor that matches. Folding can only put two names on one key, never split one in two.
 fn hash_key(kind: u8, name: &str) -> u32 {
     let mut hash = GOLDEN ^ u32::from(kind);
     for byte in name.as_bytes() {
-        hash = (hash.rotate_left(5) ^ u32::from(*byte)).wrapping_mul(GOLDEN);
+        hash = (hash.rotate_left(5) ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(GOLDEN);
     }
     hash ^= hash >> 15;
     hash = hash.wrapping_mul(0x2545_F491);
@@ -234,15 +238,14 @@ pub(crate) fn ancestor_keys(complex: &[CssSelectorPart]) -> Box<[u32]> {
 fn compound_keys(compound: &[CssSelectorPart], keys: &mut Vec<u32>) {
     for part in compound {
         match part {
-            // Compared exactly by the matcher (`v == name`, `has_class`, `t == name`), so
-            // hashed exactly here.
+            // The element side hashes the same names, and `hash_key` folds case for both.
             CssSelectorPart::Id(name) => keys.push(hash_key(KIND_ID, name)),
             CssSelectorPart::Class(name) => keys.push(hash_key(KIND_CLASS, name)),
             CssSelectorPart::Type(name) => keys.push(hash_key(KIND_TAG, name)),
             // Every attribute matcher first asks the element for the attribute and fails when
             // it has none, so the name alone is a requirement. Lowercased on both sides, as the
-            // selector index lowercases it: the matcher's own lookup is case-sensitive, and
-            // folding case can only put two names in one bucket, never split one in two.
+            // selector index lowercases it: folding case can only put two names in one bucket,
+            // never split one in two.
             CssSelectorPart::Attribute(selector) => {
                 keys.push(hash_key(KIND_ATTR, selector.name.cow_to_lowercase().as_ref()));
             }
@@ -420,5 +423,15 @@ mod tests {
         assert!(!filter.may_match(&[hash_key(KIND_ID, "main"), hash_key(KIND_CLASS, "sidebar")]));
         // No conditions at all: always run.
         assert!(filter.may_match(&[]));
+    }
+
+    /// A type matches an HTML element whatever its case, and a class or an id does in quirks
+    /// mode, so the filter cannot tell the cases apart.
+    #[test]
+    fn a_key_folds_ascii_case() {
+        let filter = filter_of(&[(KIND_TAG, "div"), (KIND_CLASS, "foo"), (KIND_ID, "Bar")]);
+        assert!(filter.may_match(&[hash_key(KIND_TAG, "DIV")]));
+        assert!(filter.may_match(&[hash_key(KIND_CLASS, "Foo")]));
+        assert!(filter.may_match(&[hash_key(KIND_ID, "bar")]));
     }
 }

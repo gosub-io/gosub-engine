@@ -68,7 +68,7 @@ impl Css3<'_> {
 
         let t = self.consume_any()?;
         match t.token_type {
-            TokenType::Hash(value) => {
+            TokenType::Hash(value) | TokenType::IdHash(value) => {
                 let node = Node::new(NodeType::Hash { value }, t.location);
                 Ok(Some(node))
             }
@@ -127,8 +127,7 @@ impl Css3<'_> {
                 Ok(Some(node))
             }
             TokenType::UnicodeRange(value) => {
-                // Stored as a string node (e.g. for the `unicode-range` @font-face descriptor).
-                let node = Node::new(NodeType::String { value }, t.location);
+                let node = Node::new(NodeType::UnicodeRange { value }, t.location);
                 Ok(Some(node))
             }
             TokenType::Ident(value) => {

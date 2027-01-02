@@ -389,6 +389,24 @@ pub enum TabCommand {
     /// release builds.
     #[cfg(test)]
     CrashForTest,
+    /// Test-only: panic a call into the document, where the document is, naming the thread.
+    #[cfg(test)]
+    CrashDocumentForTest,
+    /// Test-only: end the document's thread outside a call into the document, as a script that
+    /// panics there does.
+    #[cfg(test)]
+    EndDocumentThreadForTest,
+    /// Test-only: note the thread the document half runs on under `document`, and the tab's
+    /// script thread under `script` (`script::test_gate::thread_of`).
+    #[cfg(test)]
+    NoteThreadsForTest {
+        document: &'static str,
+        script: &'static str,
+    },
+    /// Test-only: hold the document's thread at this gate (`script::test_gate`) until the test
+    /// opens it; with a call whose answer the tab waits for when the document half is there.
+    #[cfg(test)]
+    HoldDocumentThreadForTest(&'static str),
     CloseTab,
 
     // ****************************************
@@ -542,8 +560,8 @@ pub enum TabCommand {
     /// [`EngineEvent::JavaScriptError`]. Scripts of a tab run one after the other, in the
     /// global scope of its current document.
     ///
-    /// Fails with a `JavaScriptError` when the build has no `js` feature, when JavaScript
-    /// is disabled, and for a page that lives in a renderer process.
+    /// Fails with a `JavaScriptError` when the build has no `js` feature or JavaScript is
+    /// disabled. A page in a renderer process runs it there.
     ExecuteScript {
         source: String,
     },
@@ -1011,8 +1029,8 @@ pub enum EngineEvent {
         tab_id: TabId,
         url: Option<String>,
     },
-    /// The cursor shape for what is under the pointer changed (emitted on change only, from
-    /// mouse-move handling; resets to `Default` on navigation).
+    /// The cursor shape for what is under the pointer changed (emitted on change only, after
+    /// pointer moves, presses and releases; resets to `Default` on navigation).
     CursorChanged {
         tab_id: TabId,
         cursor: CursorShape,

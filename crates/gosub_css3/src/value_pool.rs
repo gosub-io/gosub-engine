@@ -114,6 +114,7 @@ enum NodeValue<'a> {
     /// A value with nothing on the heap, so it is built as is.
     Plain(CssValue),
     String(&'a str),
+    QuotedString(&'a str),
     Delim(&'a str),
     Unit(f64, &'a str),
 }
@@ -123,7 +124,9 @@ impl<'a> NodeValue<'a> {
     /// than this can see: functions, `calc()` and `url()`.
     fn of(node: &'a Node) -> Option<Self> {
         Some(match &node.node_type {
-            NodeType::Ident { value } | NodeType::String { value } => NodeValue::String(value),
+            NodeType::Ident { value } => NodeValue::String(value),
+            NodeType::String { value } => NodeValue::QuotedString(value),
+            NodeType::UnicodeRange { value } => NodeValue::String(value),
             NodeType::Number { value, kind } => NodeValue::Plain(CssValue::number(*value, *kind)),
             NodeType::Percentage { value } => NodeValue::Plain(CssValue::Percentage(*value)),
             // Folded to lowercase by `ValuePool::find` first.
@@ -139,6 +142,7 @@ impl<'a> NodeValue<'a> {
         match self {
             NodeValue::Plain(value) => hash_value(value, state),
             NodeValue::String(text) => hash_text(Tag::String, text, state),
+            NodeValue::QuotedString(text) => hash_text(Tag::QuotedString, text, state),
             NodeValue::Delim(text) => hash_text(Tag::Delim, text, state),
             NodeValue::Unit(number, unit) => hash_unit(*number, unit, state),
         }
@@ -147,7 +151,9 @@ impl<'a> NodeValue<'a> {
     fn is(&self, pooled: &CssValue) -> bool {
         match (self, pooled) {
             (NodeValue::Plain(value), pooled) => exactly_equal(value, pooled),
-            (NodeValue::String(a), CssValue::String(b)) | (NodeValue::Delim(a), CssValue::Delim(b)) => *a == b,
+            (NodeValue::String(a), CssValue::String(b))
+            | (NodeValue::QuotedString(a), CssValue::QuotedString(b))
+            | (NodeValue::Delim(a), CssValue::Delim(b)) => *a == b,
             (NodeValue::Unit(a, au), CssValue::Unit(b, bu)) => a.to_bits() == b.to_bits() && *au == bu,
             _ => false,
         }
@@ -203,6 +209,7 @@ enum Tag {
     Number,
     Percentage,
     String,
+    QuotedString,
     Delim,
     Unit,
     Function,
@@ -220,6 +227,7 @@ fn tag(value: &CssValue) -> Tag {
         CssValue::Number(..) => Tag::Number,
         CssValue::Percentage(_) => Tag::Percentage,
         CssValue::String(_) => Tag::String,
+        CssValue::QuotedString(_) => Tag::QuotedString,
         CssValue::Delim(_) => Tag::Delim,
         CssValue::Unit(..) => Tag::Unit,
         CssValue::Function(..) => Tag::Function,
@@ -240,7 +248,9 @@ fn exactly_equal(a: &CssValue, b: &CssValue) -> bool {
         (CssValue::Color(a), CssValue::Color(b)) => a.exact_parts() == b.exact_parts(),
         (CssValue::Number(a, ak), CssValue::Number(b, bk)) => a.to_bits() == b.to_bits() && ak == bk,
         (CssValue::Percentage(a), CssValue::Percentage(b)) => a.to_bits() == b.to_bits(),
-        (CssValue::String(a), CssValue::String(b)) | (CssValue::Delim(a), CssValue::Delim(b)) => a == b,
+        (CssValue::String(a), CssValue::String(b))
+        | (CssValue::QuotedString(a), CssValue::QuotedString(b))
+        | (CssValue::Delim(a), CssValue::Delim(b)) => a == b,
         (CssValue::Unit(a, au), CssValue::Unit(b, bu)) => a.to_bits() == b.to_bits() && au == bu,
         (CssValue::Function(an, aa), CssValue::Function(bn, ba)) => {
             an == bn && aa.len() == ba.len() && aa.iter().zip(ba).all(|(a, b)| exactly_equal(a, b))
@@ -266,6 +276,7 @@ fn hash_unit<H: Hasher>(number: f64, unit: &str, state: &mut H) {
 fn hash_value<H: Hasher>(value: &CssValue, state: &mut H) {
     match value {
         CssValue::String(text) => return hash_text(Tag::String, text, state),
+        CssValue::QuotedString(text) => return hash_text(Tag::QuotedString, text, state),
         CssValue::Delim(text) => return hash_text(Tag::Delim, text, state),
         CssValue::Unit(number, unit) => return hash_unit(*number, unit, state),
         _ => {}
@@ -278,6 +289,7 @@ fn hash_value<H: Hasher>(value: &CssValue, state: &mut H) {
         | CssValue::Inherit
         | CssValue::Comma
         | CssValue::String(_)
+        | CssValue::QuotedString(_)
         | CssValue::Delim(_)
         | CssValue::Unit(..) => {}
         CssValue::Color(color) => color.exact_parts().hash(state),
@@ -501,6 +513,30 @@ mod tests {
         let second = pool.intern(CssValue::String("none".into()));
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(pool.len(), 1);
+    }
+
+    /// `"none"` is a string, not the keyword, so a pooled `none` is not handed back for it, and
+    /// neither is the other way round.
+    #[test]
+    fn a_string_is_not_pooled_as_the_identifier_it_spells() {
+        let mut pool = ValuePool::default();
+        let get = |pool: &mut ValuePool, node_type: NodeType| {
+            pool.get_or_build(vec![node(node_type)], None, |nodes| Ok::<_, ()>(build(nodes)))
+                .expect("builds")
+        };
+        let keyword = get(&mut pool, NodeType::Ident { value: "none".into() });
+        let string = get(&mut pool, NodeType::String { value: "none".into() });
+        assert_eq!(*keyword, CssValue::String("none".into()));
+        assert_eq!(*string, CssValue::QuotedString("none".into()));
+        let lists = |pool: &mut ValuePool, first: NodeType| {
+            let nodes = vec![node(first), node(NodeType::Ident { value: "b".into() })];
+            pool.get_or_build(nodes, None, |nodes| Ok::<_, ()>(build(nodes)))
+                .expect("builds")
+        };
+        let idents = lists(&mut pool, NodeType::Ident { value: "a".into() });
+        let mixed = lists(&mut pool, NodeType::String { value: "a".into() });
+        assert!(!Arc::ptr_eq(&idents, &mixed));
+        assert_eq!(mixed.to_string(), "\"a\" b");
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod attributes;
 pub mod byte_stream;
 pub mod config;
 pub mod css_colors;
+pub mod dom_string;
 pub mod errors;
 pub mod font;
 pub mod geo;

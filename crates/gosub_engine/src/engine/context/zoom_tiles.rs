@@ -20,8 +20,8 @@ use gosub_render_pipeline::common::texture::TilePixels;
 use gosub_render_pipeline::common::texture_store::TextureStore;
 use gosub_render_pipeline::layering::layer::LayerId;
 use gosub_render_pipeline::painter::Painter;
-use gosub_render_pipeline::rasterizer::Rasterable;
-use gosub_render_pipeline::render::backend::{anchored_tile_pos, CompositeView, PlacedGpuTile};
+use gosub_render_pipeline::rasterizer::{collect_placed_gpu_tiles, BakedTile, Rasterable};
+use gosub_render_pipeline::render::backend::{anchored_tile_pos, CompositeView, PlacedGpuTile, TileAnchor};
 use gosub_render_pipeline::tiler::{Tile, TileId, TileList, TileState, TiledLayoutElement};
 
 /// The side of a zoom tile, in texture pixels. Small enough that the few around the visual
@@ -41,13 +41,15 @@ enum Cell {
     Failed,
 }
 
-/// The zoom tiles of one scale, for the page content of one pipeline pass.
+/// The zoom tiles of one scale, for the page content of one pipeline pass. A clone shares the
+/// pixels: it is what the tab half places while the document half is on its thread.
+#[derive(Clone)]
 pub(crate) struct ZoomTiles {
     /// Texture pixels per CSS px.
     scale: f64,
     /// The side of a tile, CSS px.
     side: f64,
-    /// The page content these were painted from; see `BrowsingContext::content_generation`.
+    /// The page content these were painted from; see `DocumentState::content_generation`.
     generation: u64,
     /// `None` where nothing paints.
     tiles: HashMap<Key, Option<TilePixels>>,
@@ -88,15 +90,14 @@ impl ZoomTiles {
     }
 
     /// Whether every tile `rect` of `layer` needs is here.
-    pub(crate) fn covers(&self, layer: LayerId, rect: PipelineRect) -> bool {
+    fn covers(&self, layer: LayerId, rect: PipelineRect) -> bool {
         self.cells(layer.as_u64(), rect).all(|k| self.tiles.contains_key(&k))
     }
 
     /// The tiles over `rect` of `layer`, to composite.
-    pub(crate) fn placed(&self, layer: LayerId, rect: PipelineRect, tile_list: &TileList) -> Vec<PlacedGpuTile> {
-        let opacity = tile_list.layer_list.layer_opacity(layer);
-        let anchor = tile_list.layer_list.layer_anchor(layer);
-        self.cells(layer.as_u64(), rect)
+    fn placed(&self, layer: &PageLayer, rect: PipelineRect) -> Vec<PlacedGpuTile> {
+        let (opacity, anchor) = (layer.opacity, layer.anchor);
+        self.cells(layer.id.as_u64(), rect)
             .filter_map(|k| match self.tiles.get(&k) {
                 Some(Some(TilePixels::Gpu(tile))) => {
                     let cell = self.cell_rect(k);
@@ -117,19 +118,26 @@ impl ZoomTiles {
 
     /// Rasterize every tile the view shows that is not here yet, and let go of those well away
     /// from it. Returns whether any tile was added or dropped.
+    ///
+    /// `ahead` rasterizes every tile that would be kept instead, so a pan stays on tiles that
+    /// are here while the next fill is made: for a fill that is answered later than the draw
+    /// that asked for it.
     pub(crate) fn fill(
         &mut self,
         view: &CompositeView,
+        ahead: bool,
         tile_list: &TileList,
         rasterizer: &(dyn Rasterable + Send + Sync),
         media_store: &MediaStore,
         paint_state: &BrowserState,
     ) -> bool {
-        let layer_ids = tile_list.layer_list.layer_ids.read().clone();
+        let layers = page_layers(tile_list);
         let mut painter: Option<Painter> = None;
         let mut changed = false;
-        for &layer in &layer_ids {
-            let rect = layer_rect(view, tile_list, layer);
+        for page_layer in &layers {
+            let layer = page_layer.id;
+            let shown = layer_rect(view, page_layer.anchor);
+            let rect = if ahead { kept_rect(shown) } else { shown };
             let missing: Vec<Key> = self
                 .cells(layer.as_u64(), rect)
                 .filter(|k| !self.tiles.contains_key(k))
@@ -153,13 +161,9 @@ impl ZoomTiles {
 
         // A tile within half a screen of what is shown stays, so panning back and forth does not
         // rasterize the same tiles over and over, and a long pan does not pile them up.
-        let keep: HashMap<u64, PipelineRect> = layer_ids
+        let keep: HashMap<u64, PipelineRect> = layers
             .iter()
-            .map(|&layer| {
-                let r = layer_rect(view, tile_list, layer);
-                let grown = PipelineRect::new(r.x - r.width / 2.0, r.y - r.height / 2.0, r.width * 2.0, r.height * 2.0);
-                (layer.as_u64(), grown)
-            })
+            .map(|layer| (layer.id.as_u64(), kept_rect(layer_rect(view, layer.anchor))))
             .collect();
         let before = self.tiles.len();
         let side = self.side;
@@ -270,10 +274,71 @@ fn overlaps(c: i64, r: i64, side: f64, rect: &PipelineRect) -> bool {
     x < rect.x + rect.width && x + side > rect.x && y < rect.y + rect.height && y + side > rect.y
 }
 
-/// The part of `layer` the view shows, in the layer's own coordinates: the visual viewport, moved
-/// the way the compositor moves that layer's tiles.
-pub(crate) fn layer_rect(view: &CompositeView, tile_list: &TileList, layer: LayerId) -> PipelineRect {
-    let anchor = tile_list.layer_list.layer_anchor(layer);
+/// A layer of the page as the compositor takes it: what placing zoom tiles needs of the layer
+/// list, kept with the frame the tab half composites.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PageLayer {
+    pub id: LayerId,
+    pub opacity: f32,
+    pub anchor: TileAnchor,
+}
+
+/// The layers of `tile_list`, back to front.
+pub(crate) fn page_layers(tile_list: &TileList) -> Vec<PageLayer> {
+    let layer_list = &tile_list.layer_list;
+    let ids = layer_list.layer_ids.read().clone();
+    ids.into_iter()
+        .map(|id| PageLayer {
+            id,
+            opacity: layer_list.layer_opacity(id),
+            anchor: layer_list.layer_anchor(id),
+        })
+        .collect()
+}
+
+/// The tiles to composite for `view`: a layer `zoom` covers on screen comes from it, any other
+/// from the page's own `tiles` (cut at `tile_size`, in layer order). Without zoom tiles, the
+/// page's tiles as they are.
+pub(crate) fn place_tiles(
+    tiles: &[BakedTile],
+    tile_size: f64,
+    layers: &[PageLayer],
+    zoom: Option<&ZoomTiles>,
+    view: &CompositeView,
+) -> Vec<PlacedGpuTile> {
+    let Some(zoom) = zoom else {
+        return collect_placed_gpu_tiles(tiles, tile_size);
+    };
+    // The page's tiles are in layer order already; pick a layer at a time from them.
+    let mut by_layer: HashMap<u64, Vec<&BakedTile>> = HashMap::new();
+    for tile in tiles {
+        by_layer.entry(tile.layer_id).or_default().push(tile);
+    }
+    let mut placed = Vec::with_capacity(tiles.len());
+    for layer in layers {
+        let rect = layer_rect(view, layer.anchor);
+        if zoom.covers(layer.id, rect) {
+            placed.extend(zoom.placed(layer, rect));
+        } else if let Some(tiles) = by_layer.get(&layer.id.as_u64()) {
+            placed.extend(collect_placed_gpu_tiles(tiles.iter().copied(), tile_size));
+        }
+    }
+    placed
+}
+
+/// What is kept around `shown`, the part of a layer on screen: half a screen on every side.
+fn kept_rect(shown: PipelineRect) -> PipelineRect {
+    PipelineRect::new(
+        shown.x - shown.width / 2.0,
+        shown.y - shown.height / 2.0,
+        shown.width * 2.0,
+        shown.height * 2.0,
+    )
+}
+
+/// The part of a layer anchored by `anchor` the view shows, in the layer's own coordinates: the
+/// visual viewport, moved the way the compositor moves that layer's tiles.
+fn layer_rect(view: &CompositeView, anchor: TileAnchor) -> PipelineRect {
     let (dx, dy) = anchored_tile_pos(0.0, 0.0, view.scroll.0, view.scroll.1, anchor);
     PipelineRect::new(view.origin.0 - dx, view.origin.1 - dy, view.size.0, view.size.1)
 }

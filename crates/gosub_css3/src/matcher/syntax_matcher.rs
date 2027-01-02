@@ -149,7 +149,7 @@ pub(crate) fn strip_vendor_prefix(s: &str) -> Option<&str> {
 /// "guaranteed-invalid" to grammar-check until the substitution happens (CSS Variables
 /// L1 §3), so a declaration containing one is valid at parse time for any property,
 /// wherever the function appears (e.g. `1px solid var(--c)`, `rgb(var(--r), 0, 0)`).
-fn contains_substitution(values: &[CssValue]) -> bool {
+pub(crate) fn contains_substitution(values: &[CssValue]) -> bool {
     values.iter().any(|value| match value {
         CssValue::Function(name, args) => registry::is_arbitrary_substitution(name) || contains_substitution(args),
         CssValue::List(items) => contains_substitution(items),
@@ -652,18 +652,15 @@ fn match_component_single<'a>(input: &'a [CssValue], component: &SyntaxComponent
                 // Matching them via the permissive catch-all let `<custom-ident>` swallow
                 // units and numbers, e.g. `transition: 0.2s ease left` had `0.2s` claimed as
                 // the transition-property name. A delimiter (`/`, the brackets of a line-name
-                // list) is a `CssValue::Delim`, so it never reaches this arm, but a quoted `"/"`
-                // still arrives as a String and is no identifier.
-                "custom-ident" | "ident" => match value {
-                    CssValue::String(s) if s != "/" && s != "[" && s != "]" => return first_match(input),
-                    _ => {}
-                },
+                // list) is a `CssValue::Delim` and a quoted string a `CssValue::QuotedString`,
+                // so neither reaches this arm.
+                "custom-ident" | "ident" => {
+                    if let CssValue::String(_) = value {
+                        return first_match(input);
+                    }
+                }
                 "string" => match value {
-                    // An identifier is accepted: a quoted string and a bare identifier both
-                    // arrive as `CssValue::String`, so `<string>` cannot tell `"a"` from `a`
-                    // yet. A delimiter is its own variant, so a quoted `"["` or `"/"` is a
-                    // string like any other.
-                    CssValue::String(_) => return first_match(input),
+                    CssValue::QuotedString(_) => return first_match(input),
                     // A function this engine does not implement (`random-item()`) is accepted
                     // as it always was, so an unsupported feature reads as "cannot tell" rather
                     // than "invalid". A function known to be something else is not a string.
@@ -675,7 +672,7 @@ fn match_component_single<'a>(input: &'a [CssValue], component: &SyntaxComponent
                     {
                         return first_match(input)
                     }
-                    // A number, a length, a colour: not a string.
+                    // An identifier, a number, a length, a colour: not a string.
                     _ => return no_match(input),
                 },
                 "dashed-ident" => match value {
@@ -732,8 +729,8 @@ fn match_component_single<'a>(input: &'a [CssValue], component: &SyntaxComponent
         SyntaxComponent::Literal { literal, .. } => match value {
             // The `/` of `font: 14px/1.5`, the `[` and `]` of a line-name list.
             CssValue::Delim(v) if v == literal => return first_match(input),
-            // Only a word can be spelled by an identifier; a punctuation literal is matched by
-            // a delimiter alone, so a quoted `"/"` is not taken for the separator.
+            // A punctuation literal is matched by a delimiter alone: an escaped `\/` is an
+            // identifier and a quoted `"/"` a string, and neither is the separator.
             CssValue::String(_) if !literal.chars().any(char::is_alphanumeric) => {}
             CssValue::String(v) if v.eq(literal) => return first_match(input),
             CssValue::String(v) if v.eq_ignore_ascii_case(literal) => {

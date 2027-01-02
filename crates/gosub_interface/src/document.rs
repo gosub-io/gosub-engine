@@ -1,8 +1,9 @@
 use crate::config::HasCssSystem;
 use crate::css3::CssSystem;
 use crate::node::{NodeType, QuirksMode, ShadowRootInit};
-use gosub_shared::attributes::Attributes;
+use gosub_shared::attributes::{AttributeName, Attributes};
 use gosub_shared::byte_stream::Location;
+use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
 use std::fmt::{Debug, Display};
 use url::Url;
@@ -35,6 +36,11 @@ pub enum AttachError {
     Cycle,
     /// The node is a shadow root, which hangs off its host and is never anyone's child.
     ShadowRoot,
+    /// The node is a document, which is never anyone's child.
+    Document,
+    /// The node is a DocumentFragment, which is never anyone's child: inserting one inserts its
+    /// children (DOM 4.2.3), which is up to the caller.
+    Fragment,
 }
 
 /// Storage-agnostic document interface.
@@ -59,8 +65,10 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
         location: Location,
     ) -> NodeId;
 
-    fn create_text(&mut self, value: impl Into<String>, location: Location) -> NodeId;
-    fn create_comment(&mut self, value: &str, location: Location) -> NodeId;
+    fn create_text(&mut self, value: impl Into<DomString>, location: Location) -> NodeId;
+    /// An empty `DocumentFragment` (DOM 4.7), not in any tree.
+    fn create_document_fragment(&mut self, location: Location) -> NodeId;
+    fn create_comment(&mut self, value: impl Into<DomString>, location: Location) -> NodeId;
     fn create_doctype(
         &mut self,
         name: &str,
@@ -75,8 +83,30 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// Shallow-copy a node: same type/data/attributes, no children, unattached.
     fn duplicate_node(&mut self, id: NodeId) -> NodeId;
 
+    // Documents
+    //
+    // One store can hold more than one document: [`Self::root`] is the one that is parsed and
+    // rendered, and a template's contents belong to an inert document of their own (HTML
+    // 4.12.3). Every node has a node document, and moving a node into another document's tree
+    // adopts it.
+
+    /// The node document of `id` (DOM 4.4). A document is its own; an id the store does not
+    /// hold gives the main document.
+    fn owner_document(&self, id: NodeId) -> NodeId;
+
+    /// The "appropriate template contents owner document" of `document` (HTML 4.12.3): an
+    /// inert document, made the first time it is asked for and the same one after that. An
+    /// inert document is its own. For any other node it is that of the node's document.
+    fn template_contents_owner(&mut self, document: NodeId) -> NodeId;
+
+    /// "Adopt" (DOM 4.5): take `node` out of its parent, then make `document` the node
+    /// document of `node` and its shadow-including descendants. Does nothing when `node` is a
+    /// document or a shadow root, or `document` is not a document.
+    fn adopt(&mut self, node: NodeId, document: NodeId);
+
     // Tree structure - all navigation returns NodeId, never &Node
 
+    /// The document that is parsed and rendered.
     fn root(&self) -> NodeId;
     fn parent(&self, id: NodeId) -> Option<NodeId>;
     fn children(&self, id: NodeId) -> &[NodeId];
@@ -84,8 +114,8 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// Whether `id` is a node of this document, attached or not. False once it is removed.
     fn contains(&self, id: NodeId) -> bool;
 
-    /// Insert `node` under `parent`, at `position` or last, moving it from where it was. On an
-    /// error nothing changes.
+    /// Insert `node` under `parent`, at `position` or last, moving it from where it was. A node
+    /// of another document is adopted into `parent`'s. On an error nothing changes.
     fn attach(&mut self, node: NodeId, parent: NodeId, position: Option<usize>) -> Result<(), AttachError>;
     fn detach(&mut self, node: NodeId);
     /// Delete `node` itself, and its shadow root if it is a host. Their children are not
@@ -105,10 +135,12 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     fn tag_name(&self, id: NodeId) -> Option<&str>;
     fn namespace(&self, id: NodeId) -> Option<&str>;
 
+    /// The value's text, with a lone surrogate as U+FFFD; `attributes` has the value itself.
     fn attribute(&self, id: NodeId, name: &str) -> Option<&str>;
     fn attributes(&self, id: NodeId) -> Option<&Attributes>;
-    fn set_attribute(&mut self, id: NodeId, name: &str, value: &str);
-    fn remove_attribute(&mut self, id: NodeId, name: &str);
+    /// `name` is text or a `DomString`; one with a lone surrogate is kept as it is.
+    fn set_attribute<N: AttributeName + ?Sized>(&mut self, id: NodeId, name: &N, value: impl Into<DomString>);
+    fn remove_attribute<N: AttributeName + ?Sized>(&mut self, id: NodeId, name: &N);
 
     /// Whether the `<option>` `id` is selected: its selectedness, which starts as its `selected`
     /// attribute and then follows the changes the spec names. False for anything else.
@@ -120,6 +152,14 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
 
     fn add_class(&mut self, id: NodeId, class: &str);
     fn has_class(&self, id: NodeId, name: &str) -> bool;
+
+    /// Whether element `id` is defined, as `:defined` matches (HTML 4.16.3): every element but
+    /// an HTML one with a valid custom element name that was not made or upgraded as a custom
+    /// element yet. False for a node that is not an element.
+    fn is_defined(&self, id: NodeId) -> bool;
+    /// Marks HTML element `id` as a custom element whose constructor ran: it is defined from now
+    /// on. Set by the scripts' custom element registry.
+    fn set_custom_element_defined(&mut self, id: NodeId);
 
     /// The element's presentational hints, as the body of a declaration block.
     ///
@@ -136,8 +176,13 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
         None
     }
 
-    /// Contents of a `<template>` element (points to a fragment root node)
+    /// Contents of a `<template>` element: the DocumentFragment it was made with (HTML
+    /// 4.12.3), owned by its document's inert document, or the shadow root a declarative
+    /// shadow root template stands for. An HTML `template` gets its fragment when it is made.
     fn template_contents(&self, id: NodeId) -> Option<NodeId>;
+    /// Point template `id`'s contents at `fragment`. Contents it was made with that are still
+    /// empty are dropped. A DocumentFragment that holds `id` or is another template's contents
+    /// is refused; one that is taken goes, with its nodes, to the template's inert document.
     fn set_template_contents(&mut self, id: NodeId, fragment: NodeId);
 
     // Shadow trees
@@ -160,13 +205,27 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// The host element of shadow root `id`. `None` when `id` is not a shadow root.
     fn shadow_host(&self, id: NodeId) -> Option<NodeId>;
 
+    /// The host of DocumentFragment `id` (DOM 4.7): a shadow root's host element, or the
+    /// template whose contents `id` is (HTML 4.12.3). Only the host-including ancestor walk
+    /// (DOM 4.2.2) crosses from template contents to the template; nothing makes them connected.
+    fn fragment_host(&self, id: NodeId) -> Option<NodeId>;
+
     /// The flags shadow root `id` was created with. `None` when `id` is not a shadow root.
     fn shadow_root_init(&self, id: NodeId) -> Option<ShadowRootInit>;
 
+    /// Whether shadow root `id` is declarative (DOM 4.8): the parser made it, and no
+    /// `attachShadow()` took it over since. False for any other node.
+    fn is_declarative_shadow_root(&self, id: NodeId) -> bool;
+    /// Sets shadow root `id`'s declarative flag. Does nothing to another node.
+    fn set_declarative_shadow_root(&mut self, id: NodeId, declarative: bool);
+
     // Text / comment / doctype data
 
+    /// A text node's data as text, with a lone surrogate as U+FFFD.
     fn text_value(&self, id: NodeId) -> Option<&str>;
-    fn set_text_value(&mut self, id: NodeId, value: &str);
+    /// A text node's data, lone surrogates kept.
+    fn text_data(&self, id: NodeId) -> Option<&DomString>;
+    fn set_text_value(&mut self, id: NodeId, value: impl Into<DomString>);
 
     /// Appends `value` to a text node's existing content in place, returning `true` if the
     /// node was a text node (and `false` otherwise, leaving it untouched). The parser uses
@@ -174,17 +233,21 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// the whole string so that repeated appends stay amortized O(total length) rather than
     /// quadratic. The default falls back to read-and-replace and should be overridden.
     fn append_text_value(&mut self, id: NodeId, value: &str) -> bool {
-        let Some(existing) = self.text_value(id) else {
+        let Some(existing) = self.text_data(id) else {
             return false;
         };
-        let mut combined = String::with_capacity(existing.len() + value.len());
-        combined.push_str(existing);
+        let mut combined = existing.clone();
         combined.push_str(value);
-        self.set_text_value(id, &combined);
+        self.set_text_value(id, combined);
         true
     }
 
+    /// A comment's data as text, with a lone surrogate as U+FFFD.
     fn comment_value(&self, id: NodeId) -> Option<&str>;
+    /// A comment's data, lone surrogates kept.
+    fn comment_data(&self, id: NodeId) -> Option<&DomString>;
+    /// Replaces a comment's data. Does nothing to a node that is not a comment.
+    fn set_comment_value(&mut self, id: NodeId, value: impl Into<DomString>);
 
     fn doctype_name(&self, id: NodeId) -> Option<&str>;
     fn doctype_public_id(&self, id: NodeId) -> Option<&str>;
@@ -213,6 +276,11 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// `form=`), and `ShadowRoot.getElementById` is this with the shadow root.
     fn node_by_named_id_in(&self, root: NodeId, name_id: &str) -> Option<NodeId>;
 
+    /// [`Self::node_by_named_id_in`], comparing code units: an id with a lone surrogate is found
+    /// by that id only. Use this for an id reference read from the DOM (`for`, `form`), so its
+    /// lone surrogates are not lost on the way.
+    fn node_by_dom_id_in(&self, root: NodeId, id: &DomString) -> Option<NodeId>;
+
     fn node_count(&self) -> usize;
     fn peek_next_id(&self) -> NodeId;
 
@@ -220,10 +288,22 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// this once it is done; a document that keeps no spare capacity leaves it as is.
     fn shrink_to_fit(&mut self) {}
 
+    /// Marks `id` as held by its owner, so a script cannot have it freed while it is (an
+    /// element the parser still has open). Counted: each `pin` is undone by one `unpin`.
+    fn pin(&mut self, id: NodeId);
+    fn unpin(&mut self, id: NodeId);
+
     // CSS stylesheets
 
     fn stylesheets(&self) -> &[<C::CssSystem as CssSystem>::Stylesheet];
     fn add_stylesheet(&mut self, sheet: <C::CssSystem as CssSystem>::Stylesheet);
+
+    /// Adds the sheet of `<style>` element `element`, so that a script that changes or
+    /// removes the element later changes the sheet with it.
+    fn add_style_element_stylesheet(&mut self, element: NodeId, sheet: <C::CssSystem as CssSystem>::Stylesheet) {
+        let _ = element;
+        self.add_stylesheet(sheet);
+    }
 
     /// Note that the document links a stylesheet it does not have the bytes for.
     ///

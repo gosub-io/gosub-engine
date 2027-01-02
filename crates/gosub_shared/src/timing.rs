@@ -330,7 +330,7 @@ lazy_static! {
 ///
 /// Without this the table is one process-global bucket, so a second tab's numbers land
 /// in the first tab's stats and nothing can be attributed to the page that caused it.
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ScopeId(pub uuid::Uuid);
 
 thread_local! {

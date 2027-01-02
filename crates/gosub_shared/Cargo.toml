@@ -21,7 +21,8 @@ parking_lot = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 lazy_static = { workspace = true }
-uuid = { workspace = true, features = ["v4", "js"] }
+uuid = { workspace = true, features = ["v4", "js", "serde"] }
+serde = { workspace = true, features = ["derive"] }
 chardetng = "1.0.0"
 encoding_rs = "0.8.35"
 memchr = "2.8"

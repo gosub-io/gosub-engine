@@ -178,6 +178,9 @@ fn inner_walk(node: &Node, depth: usize, f: &mut dyn Write) -> Result<(), std::i
         NodeType::String { value } => {
             writeln!(f, "{prefix}[String] {value}")?;
         }
+        NodeType::UnicodeRange { value } => {
+            writeln!(f, "{prefix}[UnicodeRange] {value}")?;
+        }
         NodeType::Url { url } => {
             writeln!(f, "{prefix}[Url] {url}")?;
         }

@@ -44,24 +44,28 @@ impl ResourceLoader for DirectBrokeredLoader {
                 content_type,
                 body,
                 final_url,
+                opaque,
             }) => Ok(LoadedResource {
                 status,
                 content_type,
                 body: bytes::Bytes::from(body),
                 // The broker is trusted to name it; one that does not parse is the URL asked for.
                 final_url: final_url.and_then(|url| Url::parse(&url).ok()),
+                opaque,
             }),
             ToForkServer::Resource(ResourceReply::Shared {
                 status,
                 content_type,
                 len,
                 final_url,
+                opaque,
             }) => Ok(LoadedResource {
                 status,
                 content_type,
                 body: bytes::Bytes::from(crate::fork_server::loader::receive_shared_body(&mut link, len)?),
                 // The broker is trusted to name it; one that does not parse is the URL asked for.
                 final_url: final_url.and_then(|url| Url::parse(&url).ok()),
+                opaque,
             }),
             ToForkServer::Resource(ResourceReply::Pending) => Err(LoadError::Pending),
             ToForkServer::Resource(ResourceReply::Failed(reason)) => Err(LoadError::Failed(reason)),
@@ -243,4 +247,59 @@ pub fn serve<C: RenderConfiguration>(link: Endpoint) -> i32 {
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fork_server::client::{drive_render_exchange, RenderResources, TileMemory};
+
+    /// What the broker knows of a response reaches the page, its body in the reply or in shared
+    /// memory.
+    #[test]
+    fn a_load_says_whether_the_response_is_opaque() {
+        struct Scripts;
+        impl RenderResources for Scripts {
+            fn load(&self, url: &Url, _: ResourceKind) -> Result<LoadedResource, LoadError> {
+                let len = if url.path() == "/large" {
+                    gosub_ipc::MAX_FRAME_LEN as usize / 2 + 1
+                } else {
+                    1
+                };
+                Ok(LoadedResource {
+                    status: 200,
+                    content_type: None,
+                    body: vec![b';'; len].into(),
+                    final_url: None,
+                    opaque: url.host_str() == Some("other.test"),
+                })
+            }
+        }
+
+        let (ours, theirs) = gosub_ipc::channel::Channel::pair().expect("link pair");
+        let broker = std::thread::spawn(move || {
+            let mut link = Endpoint::from_channel(ours).expect("endpoint");
+            // ends with an error once the loader hangs up
+            let _ = drive_render_exchange::<FromForkServer>(&mut link, &Scripts, &TileMemory::default());
+        });
+        let loader = DirectBrokeredLoader {
+            link: Arc::new(Mutex::new(Endpoint::from_channel(theirs).expect("endpoint"))),
+        };
+        for (url, opaque) in [
+            ("https://own.test/small", false),
+            ("https://own.test/large", false),
+            ("https://other.test/small", true),
+            ("https://other.test/large", true),
+        ] {
+            let loaded = ResourceLoader::load(
+                &loader,
+                &Url::parse(url).unwrap(),
+                ResourceKind::Script { blocking: true },
+            )
+            .unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(loaded.opaque, opaque, "{url}");
+        }
+        drop(loader);
+        broker.join().expect("broker");
+    }
 }

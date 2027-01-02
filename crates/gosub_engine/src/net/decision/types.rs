@@ -78,6 +78,8 @@ pub enum BlockReason {
     /// The method is one web content may not use (`CONNECT`, `TRACE`, `TRACK`), so nothing
     /// was sent ([Fetch] §2.2.1).
     ForbiddenMethod,
+    /// The resolver's policy refused the host, or an address it resolved to.
+    DnsPolicy,
 }
 
 impl BlockReason {
@@ -91,6 +93,9 @@ impl BlockReason {
             gosub_sonar::net::types::BlockReason::NotCached => BlockReason::NotCached,
             gosub_sonar::net::types::BlockReason::BadPort => BlockReason::BadPort,
             gosub_sonar::net::types::BlockReason::ForbiddenMethod => BlockReason::ForbiddenMethod,
+            gosub_sonar::net::types::BlockReason::DnsPolicy => BlockReason::DnsPolicy,
+            // Sonar's enum is non-exhaustive: a refusal this build has no name for is still one.
+            _ => BlockReason::Policy,
         }
     }
 }
@@ -106,6 +111,7 @@ impl std::fmt::Display for BlockReason {
             BlockReason::NotCached => "not in the cache",
             BlockReason::BadPort => "blocked port",
             BlockReason::ForbiddenMethod => "forbidden method",
+            BlockReason::DnsPolicy => "blocked by DNS policy",
         };
         f.write_str(s)
     }

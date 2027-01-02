@@ -11,6 +11,7 @@ use crate::tokenizer::CHAR_REPLACEMENT;
 use cow_utils::CowUtils;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
+use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
 
 /// Whether `adjusted_attribute_name` renames `name`, without building the new name.
@@ -231,6 +232,12 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             let old_insertion_point = self.insertion_point;
             self.insertion_point = Some(self.tokenizer.get_location().offset);
 
+            // a parser-blocking script waits for the stylesheets before it, whether or not
+            // anything runs it
+            if self.svg_script_blocks(script) {
+                self.settle_stylesheets();
+            }
+
             self.script_nesting_level += 1;
 
             let ran = self.run_script(script);
@@ -298,7 +305,10 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         }
         *attributes = std::mem::take(attributes)
             .into_iter()
-            .map(|(name, value)| (adjusted_attribute_name(table, &name).unwrap_or(name), value))
+            .map(|(name, value)| {
+                let adjusted = adjusted_attribute_name(table, name.lossy()).map(DomString::from);
+                (adjusted.unwrap_or(name), value)
+            })
             .collect();
     }
 }
@@ -349,7 +359,7 @@ mod foreign_content_tests {
 
     /// Names of the attributes of `id`, in document order.
     fn attribute_names(doc: &DocumentImpl<Config>, id: NodeId) -> Vec<String> {
-        doc.attributes(id).unwrap().keys().cloned().collect()
+        doc.attributes(id).unwrap().keys().map(str::to_owned).collect()
     }
 
     /// Renaming keeps the attributes in source order, in every place foreign attributes are

@@ -116,7 +116,7 @@ zone bootstrap.
 |---|---|
 | `Secure` | Enforced both ways: not **stored** from HTTP responses, not **sent** on HTTP requests. |
 | `SameSite` (`Strict`/`Lax`/`None`) | Fully enforced on sending via `SameSiteContext`; a missing attribute defaults to `Lax`; `SameSite=None` requires `Secure`. |
-| `HttpOnly` | Parsed and stored, but currently inert — there is no `document.cookie` JS binding yet to hide the cookie from. |
+| `HttpOnly` | Parsed and stored, but currently inert — `document.cookie` is always empty, so there is nothing to hide the cookie from. |
 | `__Secure-` / `__Host-` prefixes | Enforced at storage time. |
 | `Domain` vs. public suffixes | Enforced via the PSL; supercookies on eTLDs are rejected. |
 

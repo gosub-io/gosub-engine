@@ -973,6 +973,7 @@ fn start_reader(
                         final_url,
                         headers,
                         peer_addr,
+                        opaque,
                         len,
                         certificates,
                     } => {
@@ -985,6 +986,7 @@ fn start_reader(
                                     headers,
                                     body,
                                     peer_addr,
+                                    opaque,
                                     certificates,
                                 },
                                 ring: None,
@@ -1629,7 +1631,7 @@ impl Drop for NetProcess {
 /// Rebuild the engine's own result type from what came back over the wire.
 pub fn outcome_to_result(reply: NetReply) -> Result<crate::net::types::FetchResult, NetError> {
     let stream_end = reply.stream_end;
-    let (status, status_text, final_url, headers, peer_addr, body) = match reply.outcome {
+    let (status, status_text, final_url, headers, peer_addr, opaque, body) = match reply.outcome {
         FetchOutcome::Ok {
             status,
             status_text,
@@ -1637,8 +1639,17 @@ pub fn outcome_to_result(reply: NetReply) -> Result<crate::net::types::FetchResu
             headers,
             body,
             peer_addr,
+            opaque,
             certificates: _,
-        } => (status, status_text, final_url, headers, peer_addr, Body::Whole(body)),
+        } => (
+            status,
+            status_text,
+            final_url,
+            headers,
+            peer_addr,
+            opaque,
+            Body::Whole(body),
+        ),
         FetchOutcome::Streaming {
             status,
             status_text,
@@ -1646,6 +1657,7 @@ pub fn outcome_to_result(reply: NetReply) -> Result<crate::net::types::FetchResu
             headers,
             peek,
             peer_addr,
+            opaque,
         } => {
             let Some(ring) = reply.ring else {
                 return Err(net_error("streamed reply without its ring"));
@@ -1656,6 +1668,7 @@ pub fn outcome_to_result(reply: NetReply) -> Result<crate::net::types::FetchResu
                 final_url,
                 headers,
                 peer_addr,
+                opaque,
                 Body::Ring { peek, ring },
             )
         }
@@ -1708,6 +1721,9 @@ pub fn outcome_to_result(reply: NetReply) -> Result<crate::net::types::FetchResu
         meta.content_type = content_type;
         meta.has_body = has_body;
         meta.peer_addr = peer_addr;
+        if opaque {
+            meta.tainting = gosub_sonar::ResponseTainting::Opaque;
+        }
         meta
     };
     Ok(match body {
@@ -1844,7 +1860,7 @@ mod tests {
     /// the network process's answer must carry it across the link; dropped, every
     /// private page in the isolated tier would count as public.
     #[test]
-    fn the_peer_address_crosses_the_link() {
+    fn the_peer_address_and_the_tainting_cross_the_link() {
         let peer: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
         let wire = serde_json::to_vec(&FetchOutcome::Ok {
             status: 200,
@@ -1853,6 +1869,7 @@ mod tests {
             headers: Vec::new(),
             body: b"hi".to_vec(),
             peer_addr: Some(peer),
+            opaque: true,
             certificates: Vec::new(),
         })
         .unwrap();
@@ -1864,7 +1881,10 @@ mod tests {
             redirects: None,
         })
         .unwrap();
-        assert_eq!(result.meta().unwrap().peer_addr, Some(peer));
+        let meta = result.meta().unwrap();
+        assert_eq!(meta.peer_addr, Some(peer));
+        // the errors of a script from another origin are muted by it
+        assert_eq!(meta.tainting, gosub_sonar::ResponseTainting::Opaque);
     }
 
     /// A body over its limit comes back from the network process as the error the
@@ -1905,6 +1925,7 @@ mod tests {
                 headers,
                 body: Vec::new(),
                 peer_addr: None,
+                opaque: false,
                 certificates: Vec::new(),
             },
             ring: None,
@@ -1971,6 +1992,7 @@ mod tests {
                 headers: Vec::new(),
                 body: Vec::new(),
                 peer_addr: None,
+                opaque: false,
                 certificates: Vec::new(),
             },
             ring: None,
@@ -2265,6 +2287,7 @@ mod tests {
                 headers: Vec::new(),
                 body: Vec::new(),
                 peer_addr: None,
+                opaque: false,
                 certificates,
             },
             ring: None,
@@ -2444,6 +2467,7 @@ mod tests {
             headers: Vec::new(),
             peek: Vec::new(),
             peer_addr: None,
+            opaque: false,
         };
 
         let (_, request) = reported();
@@ -2498,6 +2522,7 @@ mod tests {
             headers: Vec::new(),
             body: vec![1],
             peer_addr: None,
+            opaque: false,
             certificates: Vec::new(),
         });
         assert!(request.is_closed());
@@ -2586,6 +2611,9 @@ mod tests {
                 host: "site.test".into(),
                 elapsed_us: 1,
                 addr_count: 1,
+                addrs: vec!["192.0.2.1:0".parse().unwrap()],
+                source: None,
+                cached: false,
             });
         }
         let seen = seen.0.lock();

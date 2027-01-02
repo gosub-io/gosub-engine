@@ -1324,7 +1324,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1426,15 +1426,6 @@ name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
-dependencies = [
- "unicode-segmentation",
-]
-
-[[package]]
-name = "convert_case"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1af709f1f33454bf52eadfc8c78b3b9ef9cb26fb54d16dc9cd9a7299f899fd1b"
 dependencies = [
  "unicode-segmentation",
 ]
@@ -1790,7 +1781,7 @@ version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb"
 dependencies = [
- "convert_case 0.10.0",
+ "convert_case",
  "proc-macro2",
  "quote",
  "rustc_version",
@@ -2221,7 +2212,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3045,7 +3036,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3123,6 +3114,18 @@ name = "glob"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
+
+[[package]]
+name = "gloo-timers"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "js-sys",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "glow"
@@ -3262,9 +3265,9 @@ dependencies = [
 
 [[package]]
 name = "gosub-sonar"
-version = "0.19.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "144a52db2341fd6b84ec940069bcb6e9eb361af866e78351701f871ef3976dc1"
+checksum = "6592f1b618f859592ca513db6cff173a39f79c9b372a708e8e8231909bb3240a"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -3274,6 +3277,7 @@ dependencies = [
  "dashmap 6.2.1",
  "futures-core",
  "futures-util",
+ "gloo-timers",
  "http",
  "hyper-util",
  "js-sys",
@@ -3295,6 +3299,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "web-time",
 ]
 
 [[package]]
@@ -3304,11 +3309,14 @@ dependencies = [
  "anyhow",
  "clap",
  "cow-utils",
- "gosub_domjs",
+ "gosub_css3",
  "gosub_html5",
  "gosub_interface",
+ "gosub_js",
+ "gosub_js_api",
+ "gosub_js_dom",
+ "gosub_js_v8",
  "gosub_shared",
- "rquickjs",
  "serde",
  "serde_json",
  "walkdir",
@@ -3336,11 +3344,11 @@ dependencies = [
  "gosub_engine",
  "gosub_html5",
  "gosub_interface",
+ "gosub_js_host",
+ "gosub_js_v8",
  "gosub_render_pipeline",
  "gosub_renderer_vello",
  "gosub_shared",
- "gosub_v8",
- "gosub_webexecutor",
  "http",
  "indicatif",
  "js-sys",
@@ -3390,6 +3398,7 @@ dependencies = [
  "compact_str",
  "cow-utils",
  "criterion",
+ "gosub_html5",
  "gosub_interface",
  "gosub_shared",
  "indexmap",
@@ -3428,20 +3437,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gosub_domjs"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cow-utils",
- "gosub_css3",
- "gosub_html5",
- "gosub_interface",
- "gosub_shared",
- "rquickjs",
- "url",
-]
-
-[[package]]
 name = "gosub_engine"
 version = "0.1.0"
 dependencies = [
@@ -3469,14 +3464,15 @@ dependencies = [
  "gosub_html5",
  "gosub_interface",
  "gosub_ipc",
- "gosub_jsapi",
+ "gosub_js_api",
+ "gosub_js_host",
+ "gosub_js_v8",
  "gosub_render_pipeline",
  "gosub_renderer_cairo",
  "gosub_renderer_skia",
  "gosub_sandbox",
+ "gosub_script_thread",
  "gosub_shared",
- "gosub_v8",
- "gosub_webexecutor",
  "http",
  "image",
  "libc",
@@ -3564,6 +3560,7 @@ dependencies = [
  "bytes",
  "gosub_shared",
  "parking_lot",
+ "serde",
  "url",
 ]
 
@@ -3578,15 +3575,88 @@ dependencies = [
 ]
 
 [[package]]
-name = "gosub_jsapi"
+name = "gosub_js"
+version = "0.1.0"
+dependencies = [
+ "gosub_shared",
+]
+
+[[package]]
+name = "gosub_js_api"
 version = "0.1.1"
 dependencies = [
  "cow-utils",
  "encoding_rs",
+ "getrandom 0.4.2",
+ "gosub_js",
+ "gosub_js_macros",
+ "gosub_js_v8",
  "gosub_shared",
+ "parking_lot",
  "regex",
+ "sha1",
+ "sha2 0.11.1",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "gosub_js_dom"
+version = "0.1.0"
+dependencies = [
+ "gosub_css3",
+ "gosub_html5",
+ "gosub_interface",
+ "gosub_js",
+ "gosub_js_api",
+ "gosub_js_macros",
+ "gosub_js_v8",
+ "gosub_shared",
+ "url",
+]
+
+[[package]]
+name = "gosub_js_host"
+version = "0.1.0"
+dependencies = [
+ "gosub_css3",
+ "gosub_html5",
+ "gosub_interface",
+ "gosub_js",
+ "gosub_js_api",
+ "gosub_js_dom",
+ "gosub_js_v8",
+ "gosub_script_thread",
+ "gosub_shared",
+ "log",
+ "parking_lot",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "gosub_js_macros"
+version = "0.1.0"
+dependencies = [
+ "gosub_js",
+ "gosub_js_api",
+ "gosub_js_v8",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
+name = "gosub_js_v8"
+version = "0.1.2"
+dependencies = [
+ "getrandom 0.4.2",
+ "gosub_js",
+ "gosub_js_macros",
+ "gosub_sandbox",
+ "log",
+ "serde_json",
+ "v8",
 ]
 
 [[package]]
@@ -3707,6 +3777,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gosub_script_thread"
+version = "0.1.0"
+dependencies = [
+ "gosub_interface",
+ "log",
+ "parking_lot",
+ "tokio",
+]
+
+[[package]]
 name = "gosub_shared"
 version = "0.1.1"
 dependencies = [
@@ -3723,6 +3803,7 @@ dependencies = [
  "parking_lot",
  "rand 0.10.4",
  "roxmltree 0.21.2",
+ "serde",
  "thiserror 2.0.21",
  "uuid",
  "wasm-bindgen-futures",
@@ -3743,21 +3824,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gosub_v8"
-version = "0.1.2"
-dependencies = [
- "anyhow",
- "getrandom 0.4.2",
- "gosub_sandbox",
- "gosub_shared",
- "gosub_webexecutor",
- "gosub_webinterop",
- "log",
- "serde_json",
- "v8",
-]
-
-[[package]]
 name = "gosub_web_platform"
 version = "0.1.0"
 dependencies = [
@@ -3766,27 +3832,6 @@ dependencies = [
  "pin-project",
  "slotmap",
  "tokio",
-]
-
-[[package]]
-name = "gosub_webexecutor"
-version = "0.1.1"
-dependencies = [
- "gosub_shared",
- "paste",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "gosub_webinterop"
-version = "0.1.1"
-dependencies = [
- "cow-utils",
- "lazy_static",
- "parking_lot",
- "proc-macro2",
- "quote",
- "syn 3.0.6",
 ]
 
 [[package]]
@@ -4068,8 +4113,6 @@ version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
- "allocator-api2",
- "equivalent",
  "foldhash 0.2.0",
 ]
 
@@ -6750,15 +6793,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
-name = "relative-path"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bca40a312222d8ba74837cb474edef44b37f561da5f773981007a10bbaa992b0"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6773,7 +6807,6 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "encoding_rs",
- "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -6879,51 +6912,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rquickjs"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0a22bf72f515cc4189dd7c63d016f6de92a11eee98ddf7dd64794198f6eb34e"
-dependencies = [
- "rquickjs-core",
- "rquickjs-macro",
-]
-
-[[package]]
-name = "rquickjs-core"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6657979a24d543e5fc66f32cef2f47ca82ce8eb55cec5f7d59a12b7b570bbf24"
-dependencies = [
- "hashbrown 0.17.2",
- "relative-path",
- "rquickjs-sys",
-]
-
-[[package]]
-name = "rquickjs-macro"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a2ea9adb03b669c933482ff740b683cd36be7cef23891657a8ccb850401d286"
-dependencies = [
- "convert_case 0.12.0",
- "indexmap",
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "rquickjs-core",
- "syn 3.0.6",
-]
-
-[[package]]
-name = "rquickjs-sys"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "rsqlite-vfs"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7011,7 +6999,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7069,7 +7057,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7837,10 +7825,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8575,9 +8563,9 @@ dependencies = [
 
 [[package]]
 name = "v8"
-version = "152.2.0"
+version = "158.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a10fe1a92da5c32c7c7f838ce36c0ccfcfd5edf0865b58bdde820aa64cea9888"
+checksum = "9d75077d9df3edb43e4826380649c15c228af8f3d4b4fa1f9565341e8bff6d0f"
 dependencies = [
  "bindgen",
  "bitflags 2.13.2",
@@ -9283,7 +9271,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

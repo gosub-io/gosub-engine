@@ -314,9 +314,10 @@ pub enum InputEvent {
         y: f64,
         button: crate::engine::events::MouseButton,
     },
-    /// Only while the renderer holds a pointer capture (see
+    /// To a renderer only while it holds a pointer capture (see
     /// [`Effect::Capture`]); a plain move is hover, which stays
-    /// [`ToRenderer::Hover`].
+    /// [`ToRenderer::Hover`]. A document parsed in the tab's process gets
+    /// every move.
     PointerMove {
         x: f64,
         y: f64,
@@ -412,6 +413,9 @@ pub enum Effect {
     /// dropdown scrollbar, a selection drag) or has let go: while held, send
     /// it pointer moves and wheel and skip hover processing.
     Capture { pointer: bool },
+    /// The page did not take a key press and nothing editable is focused: the key's default
+    /// action, scrolling the page, is the broker's.
+    KeyNotTaken,
 }
 
 /// Effects one pass may carry. A handful answer any one event; past this
@@ -870,6 +874,7 @@ pub enum ResourceReply {
         body: Vec<u8>,
         /// Where the body came from after any redirect, when not the URL asked for.
         final_url: Option<String>,
+        opaque: bool,
     },
     Failed(String),
     /// A deferred request the broker is still fetching; render without it.
@@ -882,6 +887,7 @@ pub enum ResourceReply {
         content_type: Option<String>,
         len: u64,
         final_url: Option<String>,
+        opaque: bool,
     },
 }
 

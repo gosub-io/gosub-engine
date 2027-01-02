@@ -92,10 +92,11 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | `FetchSource { url, token, reload }` | Fetch `url` for a source view, as the user's own navigation to it would be (cookies, cache), without touching the tab's page or history. `token` is minted by you, unique per tab, and echoed back in `SourceFetched`; subscribe to events before sending. `reload` is `None` for a first look, `Some(ignore_cache)` as for `Reload`. http(s), `file:` and `data:` only. |
 | `TextInput { text }` | Committed text for the focused control: IME output, or the clipboard contents in answer to `PasteRequested`. The only text-input path; there is no per-character command. |
 | `PickerChanged { value }` / `PickerClosed` | Answer `PickerRequested`: the platform picker's value as it moves (sanitised to the control's own form on arrival), and its close. |
+| **Scripting** | |
+| `ExecuteScript { source }` | Runs in the global scope of the tab's current document, after the scripts sent before it; answered with `ScriptResult` or `JavaScriptError`. Without the cargo feature `js`, or with JavaScript off, it fails. See [javascript.md](javascript.md). |
 | **Not yet implemented** | |
 | `SetCookie` / `ClearCookies` · gated · | Cookies are reachable through the zone's jar today. |
 | `SetStorageItem` / `RemoveStorageItem` / `ClearStorage` · gated · | |
-| `ExecuteScript` · gated · | Awaiting JS integration, see [javascript.md](javascript.md). |
 | `PlayMedia` / `PauseMedia` · gated · | |
 | `DumpDomTree` · gated · | |
 
@@ -138,6 +139,8 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | `RendererCrashed { tabs, error }` | With process isolation on, a renderer process died or could not start. The engine replaces it on the tabs' next render, so most recover on their own; with one tab and an error naming the fork server, that tab could not be rendered at all. |
 | **Storage** | |
 | `StorageChanged { key, value, scope, origin, ... }` | `value: None` means the key was removed. An empty `key` means the whole area was cleared, not that a key named `""` changed: the underlying `StorageEvent.key: Option<String>` is flattened with `unwrap_or_default()` on the way out. |
+| **Scripting** | |
+| `ScriptResult { result }` / `JavaScriptError { message, line, column }` | Answer `ExecuteScript`: its value as JSON (null for what JSON cannot say), or why it did not run to its end. A page script that fails is a `JavaScriptError` too. Console lines go to the console stream, see [Three streams](#three-streams). |
 | **Not yet implemented** | |
 | `LocationChanged` · gated · | Use `NavigationEvent::Finished` or read `tab.url()`. |
 | `FrameComplete` · gated · | |
@@ -145,7 +148,7 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | `Warning` / `EngineShutdown` / `BackendChanged` · gated · | |
 | `ConnectionEstablished` / `NetworkError` · gated · | Network failures surface as `NavigationEvent::Failed` and `ResourceEvent::Failed`. |
 | `CookieAdded` · gated · | |
-| `MediaStarted` / `MediaPaused` / `ScriptResult` / `JavaScriptError` · gated · | Awaiting media and JS integration. |
+| `MediaStarted` / `MediaPaused` · gated · | Awaiting media integration. |
 
 ### `NavigationEvent`
 
@@ -209,7 +212,7 @@ Failures arrive as a typed [`LoadError`](https://docs.rs/gosub_engine), not an o
 
 | Variant | Means | Retry? |
 |---|---|---|
-| `Blocked { reason }` | Refused before or instead of loading. `reason` is a `BlockReason`: `Policy`, `MixedContent`, `UrlPolicy`, `UnsupportedScheme`, `Cors`, `NotCached`, `BadPort`. | No |
+| `Blocked { reason }` | Refused before or instead of loading. `reason` is a `BlockReason`: `Policy`, `MixedContent`, `UrlPolicy`, `UnsupportedScheme`, `Cors`, `NotCached`, `BadPort`, `DnsPolicy`. | No |
 | `InvalidUrl { message }` | The URL string did not parse. | No |
 | `Connect { message }` | No connection was established: the name did not resolve, or nothing accepted it. The client does not separate the two. | Maybe |
 | `Tls { kind, host, fingerprint, message }` | The TLS handshake with `host` failed. `kind` is a `TlsFailureKind`: `Expired`, `NotYetValid`, `UnknownIssuer`, `HostnameMismatch`, `Revoked`, `InvalidCertificate` (all `is_certificate_error()`), `Handshake`, `Other`. `fingerprint` is set only when the `gemini://` server the page asked for (not one a redirect led to) showed another certificate than the pinned one and proved it holds its key: the SHA-256 of that new certificate. Other failures leave it `None`. | No |

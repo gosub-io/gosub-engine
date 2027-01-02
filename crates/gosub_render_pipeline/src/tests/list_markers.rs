@@ -212,6 +212,24 @@ fn marker_content_replaces_the_counter() {
     assert_eq!(marker_text(&a, "normal").as_deref(), Some("\u{2022} "));
 }
 
+/// A quoted string in `content` is text, whatever keyword it spells.
+#[test]
+fn a_marker_string_that_spells_a_keyword_is_text() {
+    let a = adapter(
+        r#"<style>
+            ul { list-style-image: url(dot.png) }
+            #normal::marker { content: "normal" }
+            #none::marker { content: "none" }
+            #quote::marker { content: "open-quote" }
+        </style>
+        <ul><li id="normal">a</li><li id="none">b</li><li id="quote">c</li></ul>"#,
+    );
+    assert_eq!(marker_text(&a, "normal").as_deref(), Some("normal"));
+    assert_eq!(marker_parts(&a, "normal"), ["text"], "no image: content is not normal");
+    assert_eq!(marker_text(&a, "none").as_deref(), Some("none"));
+    assert_eq!(marker_text(&a, "quote").as_deref(), Some("open-quote"));
+}
+
 #[test]
 fn the_marker_takes_its_own_style_and_stays_inline() {
     let a = adapter(
