@@ -89,13 +89,31 @@ pub struct Scripts<'a> {
     /// Borrowed for each dispatch only: what the task does in between may fire events too
     /// (see [`fire_event`]).
     host: &'a RefCell<Host>,
-    shared: &'a Shared,
+    shared: &'a Arc<Shared>,
 }
 
 impl Scripts<'_> {
     /// Whether the page has scripts: a host was made for them.
     pub fn active(&self) -> bool {
         matches!(self.host.borrow().made, Some(Ok(_)))
+    }
+
+    /// Runs `source`, then the promise jobs it queued; still running `limit` after it started,
+    /// it is ended. A page whose scripts never ran gets its host for it.
+    pub fn run(&mut self, source: &str, origin: &ScriptOrigin, limit: Duration, lent: Lent<'_>) -> ScriptResult {
+        // a page that was not parsed on this thread has no limit to start the watch with
+        self.shared.limit.get_or_init(|| limit);
+        self.host.borrow_mut().start_watch_if_made(self.shared);
+        run_script(
+            self.host,
+            self.shared,
+            self.shared.next_id(),
+            Watched::Within(limit),
+            Source::Classic(source),
+            origin,
+            &|_| {},
+            lent,
+        )
     }
 
     /// [`ScriptHost::dispatch_mouse_with`], timed as a timer is: the watch ends a listener
@@ -124,8 +142,7 @@ impl Scripts<'_> {
         let running = Running {
             id: self.shared.next_id(),
             since: Instant::now(),
-            by_parse: false,
-            by_task: true,
+            watched: Watched::ByPage,
         };
         let fired = self.shared.running(host.as_mut(), running, fire);
         kept.end_if_out_of_memory();
@@ -138,10 +155,19 @@ impl Scripts<'_> {
 struct Running {
     id: u64,
     since: std::time::Instant,
-    /// Run by a parse, and ended by the watch ([`start_watch`]).
-    by_parse: bool,
-    /// Run by the thread on its own (a timer), and ended by the watch ([`start_watch`]).
-    by_task: bool,
+    watched: Watched,
+}
+
+/// What ends a script that runs too long.
+#[derive(Clone, Copy)]
+enum Watched {
+    /// Whoever queued it ([`ScriptThread::watch`]).
+    ByCaller,
+    /// The page's watch ([`start_watch`]), at the limit of the page: a script of the parse, a
+    /// listener, a timer.
+    ByPage,
+    /// The page's watch, at a limit of its own.
+    Within(Duration),
 }
 
 struct Shared {
@@ -156,11 +182,12 @@ struct Shared {
     /// Makes the host, on the thread, for the first script or the parse's first readiness
     /// step (the realm claims the document then). Taken then.
     make: Mutex<Option<HostFactory>>,
-    /// The time limit of the page's scripts, set by its parse. The watch that holds them to it
-    /// starts with the host: a page whose scripts never run has nothing to watch.
+    /// The time limit of the page's scripts, set by its parse, or else by the first script run
+    /// from a task ([`Scripts::run`]). The watch that holds them to it starts with the host: a
+    /// page whose scripts never run has nothing to watch.
     limit: std::sync::OnceLock<Duration>,
-    /// Set when the watch starts: one per page.
-    watching: std::sync::OnceLock<()>,
+    /// The watch, once it has started: one per page.
+    watching: std::sync::OnceLock<std::thread::Thread>,
 }
 
 impl Shared {
@@ -179,14 +206,20 @@ impl Shared {
     }
 
     /// Terminates the running script if `ours` says it is the one watched and it has run
-    /// for `limit`, and returns how long to wait before looking again, at least `MIN_WAIT`.
+    /// for `limit`, or for the limit of its own it has ([`Watched::Within`]). Returns how long to
+    /// wait before looking again: at least `MIN_WAIT`, and no longer than `limit` above that.
     fn check(&self, ours: impl Fn(&Running) -> bool, limit: Duration) -> Duration {
         let running = self.running.lock();
         let wait = match *running {
             Some(running) if ours(&running) => {
+                let own = match running.watched {
+                    Watched::Within(own) => own,
+                    Watched::ByCaller | Watched::ByPage => limit,
+                };
                 let ran = running.since.elapsed();
-                if ran < limit {
-                    limit - ran
+                if ran < own {
+                    // what runs after it may have `limit` only
+                    (own - ran).min(limit)
                 } else {
                     if let Some(terminator) = self.terminator.get() {
                         terminator.terminate();
@@ -195,7 +228,7 @@ impl Shared {
                     // while the script is named, but a `ScriptHost` is not held to. No later
                     // than `limit`, as the next script of a parse may start right after this
                     // one.
-                    TERMINATE_RETRY.min(limit)
+                    TERMINATE_RETRY.min(own).min(limit)
                 }
             }
             // still queued behind other work, or between the scripts of a parse: its time
@@ -389,9 +422,9 @@ impl Host {
         })
     }
 
-    /// Starts the watch for a host made before the parse set the limit (a script sent to the
+    /// Starts the watch for a host made before the page had a limit (a script sent to the
     /// thread first), as [`Host::get`] does for one made after.
-    fn watch_from_the_parse(&mut self, shared: &Arc<Shared>) {
+    fn start_watch_if_made(&mut self, shared: &Arc<Shared>) {
         if let Some(Ok(_)) = &self.made {
             if let Err(e) = watch(shared) {
                 self.made = Some(Err(e));
@@ -412,33 +445,34 @@ impl Host {
     }
 }
 
-/// Starts the page's watch once there are both a host and the limit of its parse, and not
+/// Starts the page's watch once there are both a host and the limit of the page, and not
 /// again.
 fn watch(shared: &Arc<Shared>) -> Result<(), ScriptError> {
     let Some(&limit) = shared.limit.get() else {
         return Ok(());
     };
-    if shared.watching.set(()).is_err() {
-        return Ok(());
+    if shared.watching.get().is_none() {
+        let _ = shared.watching.set(start_watch(shared, limit)?);
     }
-    start_watch(shared, limit)
+    Ok(())
 }
 
 /// Starts the watch: a thread of its own, as the parse is, that ends a script of the parse or
 /// a timer still running `limit` after it started, whether or not anyone waits for it, until
-/// the script thread is gone. Scripts queued with [`ScriptThread::submit`] have a watch each.
-fn start_watch(shared: &Arc<Shared>, limit: Duration) -> Result<(), ScriptError> {
+/// the script thread is gone. A script with a limit of its own ([`Watched::Within`]) wakes it
+/// when it starts. Scripts queued with [`ScriptThread::submit`] have a watch each.
+fn start_watch(shared: &Arc<Shared>, limit: Duration) -> Result<std::thread::Thread, ScriptError> {
     let shared = Arc::downgrade(shared);
     std::thread::Builder::new()
         .name("gosub-script-watch".to_owned())
         .spawn(move || {
             while let Some(watched) = shared.upgrade() {
-                let wait = watched.check(|running| running.by_parse || running.by_task, limit);
+                let wait = watched.check(|running| !matches!(running.watched, Watched::ByCaller), limit);
                 drop(watched);
-                std::thread::sleep(wait);
+                std::thread::park_timeout(wait);
             }
         })
-        .map(drop)
+        .map(|watch| watch.thread().clone())
         .map_err(|e| unavailable(&format!("no script watch: {e}")))
 }
 
@@ -514,7 +548,7 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>, lender: &Lend
                         &host,
                         shared,
                         job.id,
-                        false,
+                        Watched::ByCaller,
                         Source::Classic(&job.source),
                         &job.origin,
                         &|_| {},
@@ -529,7 +563,7 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>, lender: &Lend
                 (job.reply)(result);
             }
             Work::Parse(job) => {
-                host.borrow_mut().watch_from_the_parse(shared);
+                host.borrow_mut().start_watch_if_made(shared);
                 (job.parse)(Box::new(ParseHost {
                     host: Rc::clone(&host),
                     shared: Arc::clone(shared),
@@ -564,8 +598,7 @@ fn run_timers(host: &RefCell<Host>, shared: &Shared, slot: &mut Slot, lender: &L
         let running = Running {
             id: shared.next_id(),
             since: Instant::now(),
-            by_parse: false,
-            by_task: true,
+            watched: Watched::ByPage,
         };
         let mut lent = false;
         shared.running(host.as_mut(), running, |host| {
@@ -593,7 +626,7 @@ fn run_script(
     host: &RefCell<Host>,
     shared: &Arc<Shared>,
     id: u64,
-    by_parse: bool,
+    watched: Watched,
     source: Source<'_>,
     origin: &ScriptOrigin,
     report: &dyn Fn(&ScriptError),
@@ -611,9 +644,12 @@ fn run_script(
     *shared.running.lock() = Some(Running {
         id,
         since: std::time::Instant::now(),
-        by_parse,
-        by_task: false,
+        watched,
     });
+    // it may be asleep for longer than this script has
+    if let (Watched::Within(_), Some(watch)) = (watched, shared.watching.get()) {
+        watch.unpark();
+    }
     let result = match host {
         Ok(host) => run(host.as_mut(), source, origin, report, lent),
         Err(e) => {
@@ -677,7 +713,7 @@ impl ScriptHost for ParseHost {
             &self.host,
             &self.shared,
             id,
-            true,
+            Watched::ByPage,
             Source::Classic(source),
             origin,
             &*self.on_error,
@@ -709,7 +745,7 @@ impl ScriptHost for ParseHost {
             &self.host,
             &self.shared,
             id,
-            true,
+            Watched::ByPage,
             Source::Module(module),
             origin,
             &*self.on_error,
@@ -729,8 +765,7 @@ impl ScriptHost for ParseHost {
             let running = Running {
                 id: self.shared.next_id(),
                 since: Instant::now(),
-                by_parse: true,
-                by_task: false,
+                watched: Watched::ByPage,
             };
             self.shared
                 .running(host.as_mut(), running, |host| host.document_readiness(readiness, lent));
@@ -747,8 +782,7 @@ impl ScriptHost for ParseHost {
         let running = Running {
             id: self.shared.next_id(),
             since: Instant::now(),
-            by_parse: true,
-            by_task: false,
+            watched: Watched::ByPage,
         };
         let result = self
             .shared
@@ -1623,11 +1657,10 @@ mod tests {
             *shared.running.lock() = Some(Running {
                 id: 1,
                 since: std::time::Instant::now() - ago,
-                by_parse: true,
-                by_task: false,
+                watched: Watched::ByPage,
             });
         };
-        let parse = |running: &Running| running.by_parse;
+        let parse = |running: &Running| matches!(running.watched, Watched::ByPage);
 
         // within the limit: looked at again when it is up, not stopped
         started(Duration::from_millis(100));
@@ -1949,5 +1982,83 @@ mod tests {
 
         assert_eq!(done.recv_timeout(LONG), Ok(()));
         assert!(!made.load(Ordering::SeqCst));
+    }
+
+    /// Runs `source` from a task, as the document half does, at a limit of its own.
+    fn run_in_task(thread: &ScriptThread, source: &'static str, limit: Duration) -> ScriptResult {
+        let (answer, answered) = mpsc::channel();
+        thread
+            .run_task_with_scripts(Box::new(move |_, scripts| {
+                let _ = answer.send(scripts.run(source, &ScriptOrigin::default(), limit, Lent::default()));
+            }))
+            .unwrap();
+        answered.recv_timeout(Duration::from_secs(20)).unwrap()
+    }
+
+    /// Without a parse there is no limit of the page, and nobody else watches the script.
+    #[test]
+    fn a_script_run_from_a_task_is_ended_at_its_limit() {
+        let (thread, _) = stub_thread();
+        let ended = run_in_task(&thread, "spin", Duration::from_millis(50));
+        assert!(
+            matches!(&ended, Err(e) if e.kind == ScriptErrorKind::Terminated),
+            "{ended:?}"
+        );
+        assert_eq!(
+            run_in_task(&thread, "four", Duration::from_secs(10)),
+            Ok(ScriptValue::Number(4.0))
+        );
+    }
+
+    /// The watch sleeps for the limit of the page: a script with a shorter one wakes it.
+    #[tokio::test]
+    async fn a_script_run_from_a_task_is_ended_before_the_limit_of_the_page() {
+        let (thread, _) = stub_thread();
+        let parse: DocumentParse = Box::new(|mut host| {
+            let _ = host.execute_with("one", &ScriptOrigin::default(), Lent::default());
+        });
+        thread
+            .parse_on_thread(parse, Duration::from_secs(600), Arc::new(|_| {}))
+            .unwrap()
+            .await;
+        // the watch has gone to sleep
+        std::thread::sleep(Duration::from_millis(100));
+        let ended = run_in_task(&thread, "spin", Duration::from_millis(50));
+        assert!(
+            matches!(&ended, Err(e) if e.kind == ScriptErrorKind::Terminated),
+            "{ended:?}"
+        );
+    }
+
+    /// The watch does not sleep through the page's own limit for a script that had longer.
+    #[tokio::test]
+    async fn a_script_with_a_longer_limit_leaves_the_next_to_the_limit_of_the_page() {
+        let (thread, _) = stub_thread();
+        let parse: DocumentParse = Box::new(|mut host| {
+            let _ = host.execute_with("one", &ScriptOrigin::default(), Lent::default());
+        });
+        thread
+            .parse_on_thread(parse, Duration::from_millis(50), Arc::new(|_| {}))
+            .unwrap()
+            .await;
+        // running when the watch looks
+        let slept = run_in_task(&thread, "sleep 200", Duration::from_secs(600));
+        assert_eq!(slept, Ok(ScriptValue::Null));
+
+        let (answer, answered) = mpsc::channel();
+        thread
+            .run_task_with_scripts(Box::new(move |_, scripts| {
+                let fired = scripts.dispatch(|host| {
+                    host.execute_with("spin", &ScriptOrigin::default(), Lent::default())
+                        .map(|_| true)
+                });
+                let _ = answer.send(fired);
+            }))
+            .unwrap();
+        let ended = answered.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(
+            matches!(&ended, Err(e) if e.kind == ScriptErrorKind::Terminated),
+            "{ended:?}"
+        );
     }
 }

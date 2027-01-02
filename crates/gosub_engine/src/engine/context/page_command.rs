@@ -9,17 +9,18 @@ use super::page_update::{PageUpdate, Repaint};
 use super::{InputProvenance, PageWheel};
 use crate::engine::input::{EventHost as _, InputHost};
 use crate::engine::resource_pipeline::webfonts::DeferredFonts;
-use crate::engine::script::Scripts;
+use crate::engine::script::{to_json, unavailable, Scripts};
 use crate::fork_server::protocol::{Effect, InputEvent};
 use crate::html::RenderConfiguration;
 use gosub_interface::document::Document as _;
-use gosub_interface::script::{DomEvent, EventDetail, EventTarget};
+use gosub_interface::script::{DomEvent, EventDetail, EventTarget, ScriptOrigin};
 use gosub_render_pipeline::rasterizer::{RasterStrategy, Rasterable};
 use gosub_render_pipeline::render::backend::CompositeView;
 use gosub_render_pipeline::render::Viewport;
 use gosub_shared::node::NodeId;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// One command of the tab half to its document half.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +75,13 @@ pub(crate) enum PageCommand {
     },
     FlushAutofocus,
     Diagnostics,
+    /// Run `source` as a script of the page, named after `url`; ended when it runs longer than
+    /// `limit`.
+    ExecuteScript {
+        source: String,
+        url: String,
+        limit: Duration,
+    },
 }
 
 /// What a render builds.
@@ -210,6 +218,17 @@ impl<C: RenderConfiguration> DocumentState<C> {
             } => self.same_document(old_url, new_url, state),
             PageCommand::FlushAutofocus => PageUpdate::Autofocused(self.flush_autofocus()),
             PageCommand::Diagnostics => PageUpdate::Diagnostics(self.page_diagnostics()),
+            PageCommand::ExecuteScript { source, url, limit } => {
+                let origin = ScriptOrigin {
+                    url,
+                    line: 0,
+                    element: None,
+                    muted_errors: false,
+                };
+                let mut result = Err(unavailable("the page did not lend the script its document"));
+                self.lend_to_scripts(&mut |lent| result = scripts.run(&source, &origin, limit, lent));
+                PageUpdate::Script(result.map(to_json))
+            }
         }
     }
 
