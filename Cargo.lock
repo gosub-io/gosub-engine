@@ -3804,6 +3804,7 @@ dependencies = [
  "rand 0.10.4",
  "roxmltree 0.21.2",
  "serde",
+ "system-configuration",
  "thiserror 2.0.21",
  "uuid",
  "wasm-bindgen-futures",

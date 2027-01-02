@@ -4,7 +4,7 @@ use crate::engine::types::IoChannel;
 use crate::engine::EngineContext;
 use crate::net::dns_chains::DnsChains;
 use crate::net::dns_config::{asker, engine_dns_config, prompted_proxies, DnsReload, OneQueued};
-use crate::net::fetcher::{fetcher_config_from, reach_config, EngineNetContext, Fetcher};
+use crate::net::fetcher::{reach_config, zone_settings, EngineNetContext, Fetcher};
 #[cfg(feature = "process-isolation")]
 use crate::net::protocols::identities::ClientIdentity;
 use crate::net::protocols::known_hosts::RequestPins;
@@ -394,14 +394,14 @@ impl IoRouter {
 
         let zone_shutdown = CancellationToken::new();
 
-        // The unit tests use no proxy: see `FetcherSettings::fetcher_config`.
-        if let Some(why) = ProxyVars::from_env().unusable().filter(|_| cfg!(not(test))) {
-            return Err(EngineError::NetworkError(why));
-        }
-
         // Read the settings store now rather than at engine start, so `net.*` overrides made
         // after `start()` apply to every zone that fetches from then on.
-        let cfg = fetcher_config_from(&self.engine_ctx.config_store);
+        let settings = zone_settings(&self.engine_ctx.config_store);
+        // The unit tests use no proxy: see `FetcherSettings::fetcher_config`.
+        if let Some(why) = settings.proxy.unusable().filter(|_| cfg!(not(test))) {
+            return Err(EngineError::NetworkError(why));
+        }
+        let cfg = settings.fetcher_config();
         let dns = self.zone_resolver(zone_id);
         let fetcher = |reach: AddressSpace| {
             let context = Arc::new(EngineNetContext {

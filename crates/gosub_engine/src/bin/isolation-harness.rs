@@ -928,15 +928,22 @@ fn serve_proxy(body: &'static str, dns_port: u16) -> std::io::Result<(u16, Arc<p
 /// - `http`: `HTTP_PROXY` carries http, and gopher goes direct;
 /// - `http-named`: the same for a proxy given by a name that leads to this machine;
 /// - `http-user`: the same for a proxy with a user name and no password;
+/// - `system`: as `http-named`, with the proxy in the system's settings; an address in their
+///   exceptions list is reached directly, a name in it is not;
+/// - `system-set-aside`: as `http`, with another proxy in the system's settings: the variable
+///   counts;
 /// - `unusable`: `ALL_PROXY` names no usable proxy: nothing loads, and nothing connects;
 /// - `unusable-host`: the same for a proxy whose host is no ASCII name;
 /// - `unusable-http`: `HTTP_PROXY` names no usable proxy: http does not load, gopher does;
-/// - `unusable-placeholder`: the same for a value the http client skips without an error.
+/// - `unusable-placeholder`: the same for a value the http client skips without an error;
+/// - `unusable-system`: the same for the HTTP proxy in the system's settings.
 #[cfg(feature = "gopher")]
 fn engine_proxy() -> i32 {
     use gosub_config::settings::Setting;
+    use gosub_engine::net::system_proxy::{stand_in, Value};
     use std::sync::atomic::Ordering;
 
+    const SYSTEM: &str = "the system's HTTP proxy";
     let variant = std::env::args().nth(2).unwrap_or_default();
     let servers = (|| -> std::io::Result<_> {
         let listen = || -> std::io::Result<(u16, TcpListener)> {
@@ -979,6 +986,9 @@ fn engine_proxy() -> i32 {
         "http" => ("HTTP_PROXY", format!("http://127.0.0.1:{proxy}")),
         "http-user" => ("HTTP_PROXY", format!("http://token@127.0.0.1:{proxy}")),
         "http-named" => ("HTTP_PROXY", format!("http://proxy.test:{proxy}")),
+        "system" => (SYSTEM, "proxy.test".to_string()),
+        "system-set-aside" => ("HTTP_PROXY", format!("http://127.0.0.1:{proxy}")),
+        "unusable-system" => (SYSTEM, "${PROXY_HOST}".to_string()),
         "unusable" => ("ALL_PROXY", format!("socks://127.0.0.1:{proxy}")),
         "unusable-host" => ("ALL_PROXY", format!("socks5://b\u{fc}cher.test:{proxy}")),
         "unusable-http" => ("HTTP_PROXY", format!("socks://127.0.0.1:{proxy}")),
@@ -986,13 +996,31 @@ fn engine_proxy() -> i32 {
         other => {
             eprintln!(
                 "unknown variant {other:?}; one of socks, socks-localhost, socks-short-address, \
-                 http, http-named, http-user, unusable, unusable-host, unusable-http, \
-                 unusable-placeholder, each with -in-process or not"
+                 http, http-named, http-user, system, system-set-aside, unusable, unusable-host, \
+                 unusable-http, unusable-placeholder, unusable-system, each with -in-process or not"
             );
             return 2;
         }
     };
-    std::env::set_var(name, value);
+    let system = |host: &str, port: u16| {
+        stand_in(vec![
+            ("HTTPEnable", Value::Number(1)),
+            ("HTTPProxy", Value::Text(host.into())),
+            ("HTTPPort", Value::Number(port.into())),
+            (
+                "ExceptionsList",
+                Value::List(vec!["*.named.test".into(), "127.*".into()]),
+            ),
+        ]);
+    };
+    if name == SYSTEM {
+        system(&value, proxy);
+    } else {
+        std::env::set_var(name, value);
+    }
+    if kind == "system-set-aside" {
+        system("127.0.0.1", 9);
+    }
     if variant.starts_with("socks") {
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
     }
@@ -1009,7 +1037,11 @@ fn engine_proxy() -> i32 {
             ("security.network_process", Setting::Bool(isolated)),
             // The engine loads the page's subresources itself, whatever this was built with.
             ("security.renderer_process", Setting::Bool(false)),
-            ("dns.local.table", Setting::Map(vec!["proxy.test=127.0.0.1".into(), "blocked.test=".into()])),
+            ("dns.local.table", Setting::Map(vec![
+                "proxy.test=127.0.0.1".into(),
+                "blocked.test=".into(),
+                "a.named.test=127.0.0.1".into(),
+            ])),
             ("dns.mode", Setting::String("nameservers".into())),
             (
                 "dns.remote.nameservers",
@@ -1074,17 +1106,27 @@ fn engine_proxy() -> i32 {
                 }
             }
             match kind.as_str() {
-                "http" | "http-named" | "http-user" => {
+                "http" | "http-named" | "http-user" | "system" | "system-set-aside" => {
                     visit(http_at("page.test")).await?;
                     subresources_are_right().await?;
                     visit(gopher_at("127.0.0.1")).await?;
                     if direct() != (0, 1) {
                         return Err(format!("the proxy got {asked:?}, the servers {:?}", direct()));
                     }
+                    if kind == "system" {
+                        visit(http_at("a.named.test")).await?;
+                        if direct() != (0, 1) || !asked.lock().iter().any(|host| host == "a.named.test") {
+                            return Err(format!("a.named.test went past the proxy, which got {asked:?}"));
+                        }
+                        visit(http_at("127.0.0.1")).await?;
+                        if direct().0 == 0 {
+                            return Err(format!("127.0.0.1 went to the proxy, which got {asked:?}"));
+                        }
+                    }
                 }
                 kind if kind.starts_with("unusable") => {
                     let gopher_loads = visit(gopher_at("127.0.0.1")).await.is_ok();
-                    let expected = name == "HTTP_PROXY";
+                    let expected = name != "ALL_PROXY";
                     match visit(http_at("127.0.0.1")).await {
                         Ok(()) => {
                             return Err(format!(
