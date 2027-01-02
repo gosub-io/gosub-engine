@@ -768,7 +768,7 @@ fn editable_state(doc: &dyn DomTree, id: NodeId) -> Option<&'static str> {
 
 /// Whether `id` is a form control with its own `disabled` attribute (a disabled `fieldset`
 /// around it is not looked at).
-fn disabled_control(doc: &dyn DomTree, id: NodeId) -> bool {
+pub(crate) fn disabled_control(doc: &dyn DomTree, id: NodeId) -> bool {
     ["input", "button", "select", "textarea"]
         .iter()
         .any(|name| doc.is_html_named(id, name))

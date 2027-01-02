@@ -9644,6 +9644,46 @@ mod tests {
             );
         }
 
+        /// A click that a disabled button stopped follows no link around the button, whether or not
+        /// the page would have canceled it: nobody was asked.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_click_on_a_button_a_script_disabled_reaches_nobody_and_follows_no_link() {
+            const PAGE: &str = r#"<a href="/no" style="display:block;height:40px"><button id=b style="display:block;height:40px;width:200px;margin:0">x</button></a>"#;
+            let (mut ctx, thread) = on_scripted_thread(PAGE);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            run_script(
+                &mut ctx,
+                &thread,
+                "globalThis.seen = []; globalThis.cancel = false; \
+                 const b = document.getElementById('b'); \
+                 document.addEventListener('click', (e) => { seen.push(e.target.id); if (cancel) e.preventDefault() })",
+            )
+            .await
+            .unwrap();
+
+            for (script, followed, seen) in [
+                ("b.disabled = false; cancel = false", vec!["/no".to_owned()], "b"),
+                ("b.disabled = false; cancel = true", Vec::new(), "b"),
+                ("b.disabled = true; cancel = false", Vec::new(), ""),
+                ("b.disabled = true; cancel = true", Vec::new(), ""),
+            ] {
+                run_script(&mut ctx, &thread, &format!("seen.length = 0; {script}"))
+                    .await
+                    .unwrap();
+                ctx.rebuild_pipeline_cache_if_needed();
+                settle(&mut ctx).await;
+                let effects = press_and_release(&mut ctx, 20.0, 20.0).await;
+                assert_eq!(navigates(&effects), followed, "{script}");
+                assert_eq!(
+                    run_script(&mut ctx, &thread, "seen.join()").await,
+                    Ok(ScriptValue::String(seen.to_owned())),
+                    "{script}"
+                );
+            }
+        }
+
         #[cfg(feature = "js")]
         const FORM: &str = r#"<form id=f action="/go"><input id=q name=q value=x style="display:block;height:30px;margin:0"><button id=b style="display:block;height:30px;margin:0">go</button></form>"#;
 

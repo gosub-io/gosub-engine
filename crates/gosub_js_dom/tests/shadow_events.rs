@@ -454,3 +454,23 @@ fn a_deep_node_dispatches_in_time_linear_in_its_depth() {
         ],
     );
 }
+
+/// A user's click in a disabled button ends before the button, in a shadow tree: its target is
+/// not left for a script to find, as no stop outside that tree retargets it.
+#[test]
+fn a_click_a_disabled_button_in_a_shadow_tree_stopped_keeps_no_target() {
+    run(
+        "<div id=host><template shadowrootmode=open><button disabled><span id=in>x</span></button></template></div>",
+        &[
+            Step::Js(
+                "globalThis.kept = null; globalThis.outside = 0; \
+                 document.addEventListener('click', () => outside++); \
+                 document.getElementById('host').shadowRoot.getElementById('in') \
+                     .addEventListener('click', (e) => { kept = e; seenTarget = e.target.id; }); \
+                 globalThis.seenTarget = ''; true",
+            ),
+            Step::Click("in"),
+            Step::Js("seenTarget === 'in' && kept.target === null && outside === 0"),
+        ],
+    );
+}

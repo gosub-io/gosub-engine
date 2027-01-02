@@ -234,8 +234,7 @@ fn update<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<()> {
 
 pub struct HTMLImageElement;
 
-// interface HTMLImageElement : HTMLElement, without srcset, sizes, crossOrigin, useMap,
-// isMap, referrerPolicy, decoding, loading and fetchPriority
+// interface HTMLImageElement : HTMLElement; what only reflects an attribute is in `reflect`
 #[interface(name = "HTMLImageElement", extends = HTMLElement)]
 impl HTMLImageElement {
     /// The `src` attribute, resolved against the document's URL.

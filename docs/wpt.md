@@ -219,7 +219,7 @@ Measured at the pinned commit; regenerate rather than trust these.
 
 | Run | Tests | Passing | Time |
 |---|---:|---:|---:|
-| `wpt` gate - `dom/events`, `html/dom` | 621 files, 59,909 subtests | 31,576 (53%) | 21s |
+| `wpt` gate - `dom/events`, `html/dom` | 621 files, 60,050 subtests | 37,104 (62%) | 21s |
 | CSS parser component - `css/css-syntax`, `css/css-values` | 309 files, 10,369 subtests | 5,010 (48%), 2,101 without interpolation | 2s |
 | CSS property parsing - `css/*/parsing` | 810 files, 22,880 subtests | 10,407 (45%) | 5s |
 | nightly - every testharness suite | 27,301 files | not measured on V8 (~2% on QuickJS) | - |

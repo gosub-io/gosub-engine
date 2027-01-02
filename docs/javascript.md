@@ -197,7 +197,8 @@ there. Each call is lent the document by the document half on that thread (see
 - The user's input reaches the page's listeners: `mousedown`, `mouseup`, `click`,
   `dblclick`, `keydown`, `keypress`, `keyup`, `focus`, `blur`, `focusin`, `focusout`,
   `input`, `change` and `submit`, and `hashchange` and `popstate`. A link is followed and a
-  form submitted only when no listener canceled the event. `on*` content attributes are
+  form submitted only when no listener canceled the event. A click on a disabled control
+  goes no further than what is in the control. `on*` content attributes are
   handlers. Pointer moves, the wheel, scrolling and a resize fire nothing.
 - What a script changes in the document is shown: the page is laid out and rendered again.
 - A `<script>` a script inserts runs: an inline one at once, one with a `src` once it is
@@ -305,8 +306,13 @@ call that lends the document to change, and claims it.
   (the default on Linux), runs only its parse's scripts, the listeners for the events the
   parse fires and `ExecuteScript` (see
   [In a renderer process](#in-a-renderer-process)).
-- Properties that reflect an attribute, on many elements: `disabled` on a `button`, `select`
-  or `textarea`, `href` on a `link`. Setting one makes a plain JS property, and nothing happens.
+- Some properties of elements. The common ones that reflect an attribute are there
+  (`gosub_js_dom/src/reflect.rs` has the table); setting one that is not makes a plain JS
+  property, and nothing happens. Not there: `form` and `labels` of a control, `autocomplete`
+  but on a form, `relList`, the media elements, table cells, lists and `progress`.
+- `<base>`: a URL is resolved against the document's own.
+- A disabled `fieldset` does not disable the controls in it, and a disabled `link` still
+  applies its sheet.
 - CORS for scripts: `crossorigin` is not looked at, so a module from another origin runs
   without the server's permission.
 - `document.write`, `open` and `close` (see [html5.md](html5.md)); `document.cookie`.

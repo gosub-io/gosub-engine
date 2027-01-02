@@ -1128,3 +1128,148 @@ fn a_parsed_xlink_href_can_be_set() {
         ],
     );
 }
+
+/// Each property in the table of `reflect.rs` that is a plain flag or text: reading follows the
+/// attribute, setting changes it.
+#[test]
+fn a_reflected_property_follows_its_attribute_both_ways() {
+    check(
+        "<body></body>",
+        &[
+            r#"globalThis.wrong = [];
+            const flags = { button: 'disabled', select: 'disabled multiple required', option: 'disabled',
+                textarea: 'disabled readOnly required', fieldset: 'disabled', optgroup: 'disabled', link: 'disabled',
+                input: 'multiple readOnly required', form: 'noValidate', details: 'open', script: 'defer noModule',
+                iframe: 'allowFullscreen', img: 'isMap' };
+            for (const tag in flags) for (const name of flags[tag].split(' ')) {
+                const e = document.createElement(tag), attr = name.toLowerCase();
+                const before = e[name];
+                e[name] = true;
+                const on = e.getAttribute(attr);
+                e[name] = false;
+                const off = e.hasAttribute(attr);
+                e.setAttribute(attr, '');
+                if (before !== false || on !== '' || off || e[name] !== true) wrong.push(`${tag}.${name}`);
+            }
+            wrong.join() === '' || (() => { throw new Error(wrong.join()) })()"#,
+            r#"const texts = { a: 'target download rel hreflang type', area: 'alt coords shape target download rel', base: 'target',
+                button: 'name value', details: 'name', fieldset: 'name', form: 'name target rel',
+                iframe: 'srcdoc name allow width height', img: 'srcset sizes useMap name',
+                input: 'accept alt max min name pattern placeholder step',
+                link: 'rel media integrity hreflang type', meta: 'name content media', optgroup: 'label',
+                script: 'integrity charset', select: 'name', style: 'media type',
+                textarea: 'name placeholder wrap' };
+            for (const tag in texts) for (const name of texts[tag].split(' ')) {
+                const e = document.createElement(tag), attr = name.toLowerCase();
+                const before = e[name];
+                e[name] = 'One';
+                const set = e.getAttribute(attr);
+                e.setAttribute(attr, 'Two');
+                if (before !== '' || set !== 'One' || e[name] !== 'Two') wrong.push(`${tag}.${name}`);
+            }
+            wrong.join() === '' || (() => { throw new Error(wrong.join()) })()"#,
+            r#"const label = document.createElement('label'); label.htmlFor = 'x';
+               const meta = document.createElement('meta'); meta.httpEquiv = 'refresh';
+               const form = document.createElement('form'); form.acceptCharset = 'utf-8'; form.encoding = 'text/plain';
+               label.getAttribute('for') + meta.getAttribute('http-equiv') + form.getAttribute('accept-charset') + form.enctype
+                   === 'xrefreshutf-8text/plain'"#,
+        ],
+    );
+}
+
+#[test]
+fn a_reflected_url_is_resolved() {
+    check(
+        "<body></body>",
+        &[
+            r#"const make = (tag) => document.createElement(tag);
+               ['link', 'area', 'base'].every((tag) => {
+                   const e = make(tag);
+                   e.href = 'a.css';
+                   return e.getAttribute('href') === 'a.css' && e.href === 'https://example.com/dir/a.css';
+               })"#,
+            "make('link').href === '' && make('area').href === ''",
+            "make('base').href === 'https://example.com/dir/page.html'",
+            "const f = make('iframe'); f.src = '/x'; f.src === 'https://example.com/x'",
+            "const i = make('input'); i.src = '/x'; i.src === 'https://example.com/x'",
+            "const form = make('form'); form.action === document.URL",
+            "form.action = ''; form.action === document.URL",
+            "form.action = '../go'; form.action === 'https://example.com/go' && form.getAttribute('action') === '../go'",
+            "const l = make('link'); l.href = 'http://[bad'; l.href === 'http://[bad'",
+        ],
+    );
+}
+
+#[test]
+fn a_reflected_keyword_or_number_has_its_defaults() {
+    check(
+        "<body></body>",
+        &[
+            r#"const e = (tag, name, value) => {
+                   const made = document.createElement(tag);
+                   if (value !== undefined) made.setAttribute(name.toLowerCase(), value);
+                   return made[name];
+               };
+               e('button', 'type') === 'submit' && e('button', 'type', 'x') === 'submit' && e('button', 'type', 'RESET') === 'reset'"#,
+            "e('form', 'method') === 'get' && e('form', 'method', 'POST') === 'post' && e('form', 'method', 'put') === 'get'",
+            "e('form', 'enctype') === 'application/x-www-form-urlencoded'",
+            "e('link', 'as', 'Style') === 'style' && e('link', 'as', 'x') === '' && e('link', 'as', 'wor\u{212a}er') === ''",
+            r#"const b = document.createElement('button'); b.setAttribute('commandfor', 'x');
+               const before = b.type; b.type = 'submit'; before === 'button' && b.type === 'submit'"#,
+            "document.createElement('select').appendChild(document.createElement('button')).type === 'button'",
+            "e('img', 'loading') === 'eager' && e('img', 'loading', 'lazy') === 'lazy'",
+            "e('script', 'crossOrigin') === null && e('script', 'crossOrigin', '') === 'anonymous' && e('script', 'crossOrigin', 'use-credentials') === 'use-credentials'",
+            "const s = document.createElement('script'); s.crossOrigin = 'anonymous'; s.crossOrigin = null; !s.hasAttribute('crossorigin')",
+            "e('select', 'type') === 'select-one' && e('select', 'type') !== undefined && e('textarea', 'type') === 'textarea' && e('fieldset', 'type') === 'fieldset'",
+            "const many = document.createElement('select'); many.multiple = true; many.type === 'select-multiple'",
+            "e('input', 'maxLength') === -1 && e('input', 'maxLength', ' 12px') === 12 && e('input', 'maxLength', '-3') === -1",
+            "e('input', 'size') === 20 && e('input', 'size', '0') === 20 && e('select', 'size') === 0",
+            "e('textarea', 'rows') === 2 && e('textarea', 'cols') === 20 && e('textarea', 'rows', '5') === 5",
+            "const area = document.createElement('textarea'); area.rows = 0; area.getAttribute('rows') === '2'",
+            "area.maxLength = 7; area.getAttribute('maxlength') === '7'",
+            &throws("area.maxLength = -1", "IndexSizeError"),
+            &throws("document.createElement('input').size = 0", "IndexSizeError"),
+        ],
+    );
+}
+
+/// An element is of its own interface, and a property works on that interface's elements only.
+#[test]
+fn a_reflected_property_is_its_interfaces_own() {
+    check(
+        "<body></body>",
+        &[
+            r#"Object.entries({ area: HTMLAreaElement, base: HTMLBaseElement, button: HTMLButtonElement,
+                   details: HTMLDetailsElement, fieldset: HTMLFieldSetElement, label: HTMLLabelElement,
+                   link: HTMLLinkElement, meta: HTMLMetaElement, optgroup: HTMLOptGroupElement, style: HTMLStyleElement,
+               }).every(([tag, made]) => document.createElement(tag) instanceof made && made.prototype instanceof HTMLElement)"#,
+            r#"const { get } = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, 'disabled');
+               (() => { try { get.call(document.createElement('input')); return false; } catch (e) { return e instanceof TypeError; } })()"#,
+            "!('disabled' in document.createElement('div')) && !('href' in document.createElement('button'))",
+            "const d = document.createElement('fieldset'); d.type = 'x'; d.type === 'fieldset'",
+        ],
+    );
+}
+
+/// A page that replaces the built-ins does not change what the properties do.
+#[test]
+fn a_reflected_property_calls_nothing_of_the_pages() {
+    check(
+        "<body></body>",
+        &[
+            r#"globalThis.ran = 0;
+               Function.prototype.call_ = Function.prototype.call;
+               for (const [o, names] of [[Element.prototype, ['getAttribute', 'setAttribute', 'hasAttribute', 'removeAttribute']],
+                   [String.prototype, ['toLowerCase']], [RegExp.prototype, ['exec']], [Object.prototype, ['isPrototypeOf']],
+                   [Function.prototype, ['call']],
+                   [window, ['Number', 'TypeError', 'DOMException']]])
+                   for (const name of names) o[name] = () => { ran++; };
+               const b = document.createElement('button'), i = document.createElement('input');
+               b.disabled = true; b.type = 'RESET'; i.maxLength = 3;
+               b.disabled && b.type === 'reset' && i.maxLength === 3 && ran === 0"#,
+            r#"const own = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, 'disabled').get;
+               for (const wrong of [() => own.call_(i), () => { i.maxLength = -1; }]) { try { wrong(); } catch (e) {} }
+               ran === 0"#,
+        ],
+    );
+}

@@ -111,7 +111,7 @@ impl HTMLFormElement {
 
 pub struct HTMLOptionElement;
 
-// interface HTMLOptionElement : HTMLElement, without form and disabled
+// interface HTMLOptionElement : HTMLElement, without form
 #[interface(name = "HTMLOptionElement", extends = HTMLElement)]
 impl HTMLOptionElement {
     /// Whether the option is its select's selected one: the one the user or a script picked,

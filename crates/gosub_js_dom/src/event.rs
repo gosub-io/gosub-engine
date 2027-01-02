@@ -28,6 +28,7 @@ use gosub_interface::node::{NodeType, ShadowRootMode, SlotAssignmentMode};
 use gosub_shared::node::NodeId;
 
 use crate::activation;
+use crate::element::disabled_control;
 use crate::node::Node;
 use crate::realm::{dom, read, wrap};
 use crate::tree::DomTree;
@@ -319,6 +320,10 @@ pub struct EventData<R: Runtime> {
     dispatching: Cell<bool>,
     /// Fired by the engine for what the user did, not by a script.
     pub(crate) trusted: Cell<bool>,
+    /// A disabled control was in the path of this click of the user's. Such a click is not
+    /// dispatched on the control (HTML 4.10.19.5), nor on what is around it, as browsers agreed
+    /// on (whatwg/html#2368); what is in the control still gets it.
+    stopped: Cell<bool>,
     phase: Cell<u16>,
     target: Pin<Box<Traced<R>>>,
     /// The event's relatedTarget, which a dispatch retargets as it does `target`. Only a
@@ -405,6 +410,7 @@ impl<R: Runtime> EventData<R> {
             in_passive_listener: Cell::new(false),
             dispatching: Cell::new(false),
             trusted: Cell::new(false),
+            stopped: Cell::new(false),
             phase: Cell::new(Event::NONE),
             target: Traced::boxed(),
             related_target: Traced::boxed(),
@@ -808,7 +814,9 @@ impl MouseEvent {
 
 /// Fires a `MouseEvent` of `kind` at `target`. It bubbles and can be canceled, as the
 /// `mousedown`, `mouseup`, `click` and `dblclick` of UI Events 3.5 do. `trusted` when the user
-/// did it rather than a script (`click()`). False when a listener canceled it.
+/// did it rather than a script (`click()`). False when what the event would do is not to be
+/// done: a listener canceled it, or it was a click that a disabled control stopped (see
+/// [`EventData::stopped`]).
 pub fn fire_mouse<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     target: NodeId,
@@ -828,7 +836,9 @@ pub fn fire_mouse<'s, R: Runtime>(
     };
     data.event.trusted.set(trusted);
     let event = s.new_instance::<MouseEvent>(data)?;
-    dispatch::<R>(s, target, event, "fire")
+    let not_canceled = dispatch::<R>(s, target, event, "fire")?;
+    let stopped = s.unwrap::<Event>(event).is_some_and(|data| data.stopped.get());
+    Ok(not_canceled && !stopped)
 }
 
 /// The indices of the event path that `composedPath()` gives when the current target is at
@@ -924,7 +934,7 @@ enum Parent {
 /// whether the dispatch nulls `target` and `relatedTarget` at its end (clearTargets).
 /// `related` is the event's relatedTarget when it is a node; `composed` and `load` are what
 /// the event is.
-fn steps(doc: &dyn DomTree, target: NodeId, related: Option<NodeId>, composed: bool, load: bool) -> (Vec<Step>, bool) {
+fn steps(doc: &dyn DomTree, target: NodeId, related: Option<NodeId>, composed: bool, load: bool) -> Vec<Step> {
     let roots = Roots::new(doc);
     let first_root = roots.of(target);
     // "get the parent": a non-composed event does not leave the shadow tree it starts in
@@ -942,7 +952,7 @@ fn steps(doc: &dyn DomTree, target: NodeId, related: Option<NodeId>, composed: b
     let related_here = related_at(Some(target));
     // step 5: an event whose relatedTarget is retargeted to its target goes nowhere
     if related_here == Some(target) && related != Some(target) {
-        return (Vec::new(), false);
+        return Vec::new();
     }
     let mut steps = vec![Step {
         node: Some(target),
@@ -997,13 +1007,19 @@ fn steps(doc: &dyn DomTree, target: NodeId, related: Option<NodeId>, composed: b
         }
         parent = node.and_then(get_parent);
     }
+    steps
+}
+
+/// DOM 2.9's clearTargets: whether the last target of the path `steps`, or its relatedTarget, is
+/// in a shadow tree.
+fn clears_targets(doc: &dyn DomTree, steps: &[Step]) -> bool {
+    let roots = Roots::new(doc);
     let in_shadow_tree = |node: Option<NodeId>| node.is_some_and(|node| doc.shadow_host(roots.of(node)).is_some());
-    let clear = steps
+    steps
         .iter()
         .rev()
         .find(|step| step.target.is_some())
-        .is_some_and(|step| in_shadow_tree(step.target) || in_shadow_tree(step.related));
-    (steps, clear)
+        .is_some_and(|step| in_shadow_tree(step.target) || in_shadow_tree(step.related))
 }
 
 /// Whether `id` is a shadow root in closed mode.
@@ -1148,7 +1164,19 @@ fn path<'s, R: Runtime>(
     };
     let composed = data.composed.get();
     let load = data.kind.borrow().as_str() == Some("load");
-    let (steps, clear) = read::<R, _>(s, |doc| steps(doc, target_node, related_node, composed, load))?;
+    let users_click = data.trusted.get() && data.kind.borrow().as_str() == Some("click");
+    let (steps, clear) = read::<R, _>(s, |doc| {
+        let mut steps = steps(doc, target_node, related_node, composed, load);
+        if users_click {
+            let disabled = |step: &Step| step.node.is_some_and(|node| disabled_control(doc, node));
+            if let Some(at) = steps.iter().position(disabled) {
+                steps.truncate(at);
+                data.stopped.set(true);
+            }
+        }
+        let clear = clears_targets(doc, &steps);
+        (steps, clear)
+    })?;
     let mut path = Vec::with_capacity(steps.len());
     for step in steps {
         let (object, listeners) = match step.node {
