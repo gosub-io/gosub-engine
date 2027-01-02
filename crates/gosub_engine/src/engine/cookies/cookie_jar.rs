@@ -31,9 +31,9 @@ use url::Url;
 ///
 /// Enforces two RFC 6265 rules:
 /// 1. `domain` must be a registrable-domain suffix of `request_host` (§5.3 step 6).
-/// 2. `domain` must not itself be a known public suffix / eTLD such as `"com"` or
-///    `"co.uk"` (RFC 6265bis §5.4).  Unknown TLDs (e.g. `localhost`, intranet names)
-///    are allowed because the PSL may not list them.
+/// 2. `domain` must be below the public suffix / eTLD of `request_host` (RFC 6265bis §5.7):
+///    not `"co.uk"` for `foo.co.uk`, nor `"np"` for `foo.com.np`. An unlisted TLD (an
+///    intranet name) is a public suffix too, but may name itself when it is the host (`localhost`).
 fn is_valid_cookie_domain(request_host: &str, domain: &str) -> bool {
     // RFC 4343: domain comparisons are case-insensitive.
     let req = request_host.cow_to_ascii_lowercase();
@@ -44,20 +44,13 @@ fn is_valid_cookie_domain(request_host: &str, domain: &str) -> bool {
         return false;
     }
 
-    // Rule 2: reject bare public suffixes (eTLDs) using the compiled Mozilla PSL.
-    //
-    // `psl::List.domain()` returns None when the input has no registrable portion,
-    // i.e. the input itself is a bare eTLD ("com", "co.uk", "github.io").
-    // We combine this with `suffix().is_known()` to distinguish known eTLDs from
-    // labels that are simply absent from the PSL ("localhost", intranet names) -
-    // the latter should be allowed even though domain() also returns None for them.
-    if psl::List.domain(domain.as_bytes()).is_none()
-        && psl::List.suffix(domain.as_bytes()).is_some_and(|s| s.is_known())
-    {
+    // Rule 2: the suffix is that of the host. Looking up `domain` itself misses a name above
+    // a suffix that has no rule of its own: the PSL has `*.np` and `co.za`, but no `np` or `za`.
+    let Some(suffix) = psl::List.suffix(req.as_bytes()) else {
         return false;
-    }
-
-    true
+    };
+    // Both are tails of the host, so the longer one is below the other.
+    dom.len() > suffix.as_bytes().len() || (req == dom && !suffix.is_known())
 }
 
 /// The longest a cookie may live, in seconds: 400 days (RFC 6265bis §5.5). Both `Expires`
@@ -1390,6 +1383,15 @@ mod tests {
         assert_eq!(reg("github.io"), None);
         // Unknown labels - PSL must also return None (not in the list).
         assert_eq!(reg("localhost"), None);
+
+        let suffix = |h: &str| -> Option<(String, bool)> {
+            let s = psl::List.suffix(h.as_bytes())?;
+            Some((std::str::from_utf8(s.as_bytes()).ok()?.to_owned(), s.is_known()))
+        };
+        assert_eq!(suffix("shop.com.np"), Some(("com.np".into(), true))); // wildcard
+        assert_eq!(suffix("www.ck"), Some(("ck".into(), true))); // exception to a wildcard
+        assert_eq!(suffix("nas.lan"), Some(("lan".into(), false))); // unlisted TLD
+        assert_eq!(suffix("shop.com.np."), Some(("com.np.".into(), true))); // the root dot counts
     }
 
     #[test]
@@ -1414,8 +1416,74 @@ mod tests {
     }
 
     #[test]
-    fn localhost_domain_is_allowed() {
-        assert!(is_valid_cookie_domain("localhost", "localhost"));
+    fn domain_above_the_public_suffix_of_the_host_is_rejected() {
+        for (host, domain) in [
+            // Only `*.np` and `*.run.app` are listed, not the parent of the wildcard.
+            ("shop.com.np", "np"),
+            ("svc.a.run.app", "run.app"),
+            ("a.run.app", "run.app"),
+            // `co.za` and its siblings are listed, `za` is not.
+            ("shop.co.za", "za"),
+            ("unlisted.za", "za"),
+            // `s3.amazonaws.com` is a suffix, its parent an ordinary domain.
+            ("bucket.s3.amazonaws.com", "amazonaws.com"),
+            // Exception rules: `!city.kobe.jp` and `!www.ck`.
+            ("www.city.kobe.jp", "kobe.jp"),
+            ("www.ck", "ck"),
+            ("SHOP.COM.NP", "NP"),
+            ("shop.com.np.", "np."),
+            ("shop.com.np.", "com.np."),
+            ("203.0.113.1", "1"),
+        ] {
+            assert!(!is_valid_cookie_domain(host, domain), "{host} set Domain={domain}");
+        }
+    }
+
+    #[test]
+    fn domain_below_the_public_suffix_of_the_host_is_accepted() {
+        for (host, domain) in [
+            ("www.shop.com.np", "shop.com.np"),
+            ("www.svc.a.run.app", "svc.a.run.app"),
+            ("www.amazonaws.com", "amazonaws.com"),
+            ("www.city.kobe.jp", "city.kobe.jp"),
+            ("www.unlisted.za", "unlisted.za"),
+            ("a.nas.lan", "nas.lan"),
+            ("www.shop.com.np.", "shop.com.np."),
+        ] {
+            assert!(is_valid_cookie_domain(host, domain), "{host} set Domain={domain}");
+        }
+    }
+
+    #[test]
+    fn unlisted_tld_is_a_public_suffix() {
+        assert!(!is_valid_cookie_domain("nas.lan", "lan"));
+        assert!(!is_valid_cookie_domain("api.localhost", "localhost"));
+    }
+
+    #[test]
+    fn host_that_is_no_listed_suffix_may_name_itself() {
+        for host in ["localhost", "nas.lan", "127.0.0.1", "[::1]"] {
+            assert!(is_valid_cookie_domain(host, host), "{host}");
+        }
+        assert!(!is_valid_cookie_domain("github.io", "github.io"));
+    }
+
+    #[test]
+    fn cookie_does_not_reach_another_site_above_the_suffix() {
+        for (from, domain, to) in [
+            ("attacker.com.np", "np", "victim.gov.np"),
+            ("shop.co.za", "za", "bank.co.za"),
+            ("one.a.run.app", "run.app", "two.b.run.app"),
+        ] {
+            let mut jar = DefaultCookieJar::new();
+            let set_cookie = format!("id=1; Path=/; Domain={domain}");
+            jar.store_response_cookies(&url(&format!("https://{from}/")), &headers(&[&set_cookie]), None);
+            assert_eq!(
+                jar.get_request_cookies(&url(&format!("https://{to}/")), None, SameSiteContext::SameSite),
+                None,
+                "{from} set Domain={domain}, sent to {to}",
+            );
+        }
     }
 
     #[test]

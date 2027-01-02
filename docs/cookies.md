@@ -50,10 +50,12 @@ When a navigation fetch completes, the tab worker calls
     Values are kept raw (no URL-decoding); UTF-8 values survive. Empty names
     and malformed pairs are rejected per RFC 6265 §5.2.
 2.  **Validate and reject** where the spec requires:
-    -   A `Domain` attribute must cover the request host and must not be a
-        public suffix — validated against the compiled-in Mozilla Public
-        Suffix List (`psl` crate), so a response from `evil.github.io` cannot
-        set a cookie for `github.io`.
+    -   A `Domain` attribute must cover the request host and be below the
+        host's public suffix — validated against the compiled-in Mozilla
+        Public Suffix List (`psl` crate), so a response from `evil.github.io`
+        cannot set a cookie for `github.io`, nor one from `evil.com.np` for
+        `np`. A TLD that is not in the list counts as a public suffix; a host
+        such as `localhost` may still name itself.
     -   A `Secure` cookie arriving over plain HTTP is dropped.
     -   The `__Secure-` and `__Host-` name prefixes are enforced
         (RFC 6265bis §4.1.3): `__Host-` additionally requires `Path=/` and no
@@ -118,7 +120,7 @@ zone bootstrap.
 | `SameSite` (`Strict`/`Lax`/`None`) | Fully enforced on sending via `SameSiteContext`; a missing attribute defaults to `Lax`; `SameSite=None` requires `Secure`. |
 | `HttpOnly` | Parsed and stored, but currently inert — `document.cookie` is always empty, so there is nothing to hide the cookie from. |
 | `__Secure-` / `__Host-` prefixes | Enforced at storage time. |
-| `Domain` vs. public suffixes | Enforced via the PSL; supercookies on eTLDs are rejected. |
+| `Domain` vs. public suffixes | Enforced via the PSL; supercookies on or above the host's eTLD are rejected. |
 
 `SameSiteContext` encodes the request's cross-site situation, and the jar
 applies the RFC 6265bis truth table:
