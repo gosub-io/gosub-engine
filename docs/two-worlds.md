@@ -72,7 +72,7 @@ Everything upstream of that line is world 1; everything downstream is world 2.
 
 | Concept | World 1 | World 2 |
 |---------|---------|---------|
-| Document | `C::Document`, the arena DOM: the only stored tree | `Node`/`NodeType` under `common/document/`, built from the DOM on request |
+| Document | `C::Document`, the arena DOM: the only stored document tree | `Node`/`NodeType` under `common/document/`, built from the DOM on request |
 | Style | `CssSystem` property maps; general | `ComputedStyle`, built from the map; one typed field per property |
 | Node identity | `gosub_shared::node::NodeId` | same `NodeId`, plus synthetic ids for generated boxes |
 | Layout | *(none)* | `layouter/taffy.rs`, `CanLayout`, `PipelineTableTree` |
