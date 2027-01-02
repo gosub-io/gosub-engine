@@ -36,6 +36,10 @@ use crate::html_element::{
 use crate::image::HTMLImageElement;
 use crate::lend::DocSource;
 use crate::node::{Comment, DocumentType, Node, NodeData, Text};
+use crate::reflect::{
+    HTMLAreaElement, HTMLBaseElement, HTMLButtonElement, HTMLDetailsElement, HTMLFieldSetElement, HTMLLabelElement,
+    HTMLLinkElement, HTMLMetaElement, HTMLOptGroupElement, HTMLStyleElement,
+};
 use crate::shadow::ShadowRoot;
 use crate::style::{CSSStyleDeclaration, CSSStyleDeclarationData};
 use crate::token_list::{DOMTokenList, DOMTokenListData};
@@ -450,13 +454,23 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
         doc.has_node(id).then(|| {
             let html = doc.is_html_element(id).then(|| match doc.local_name(id) {
                 Some("a") => Html::Anchor,
+                Some("area") => Html::Area,
+                Some("base") => Html::Base,
+                Some("button") => Html::Button,
+                Some("details") => Html::Details,
+                Some("fieldset") => Html::FieldSet,
                 Some("form") => Html::Form,
                 Some("iframe") => Html::IFrame,
                 Some("img") => Html::Image,
                 Some("input") => Html::Input,
+                Some("label") => Html::Label,
+                Some("link") => Html::Link,
+                Some("meta") => Html::Meta,
+                Some("optgroup") => Html::OptGroup,
                 Some("option") => Html::Option,
                 Some("script") => Html::Script,
                 Some("select") => Html::Select,
+                Some("style") => Html::Style,
                 Some("template") => Html::Template,
                 Some("textarea") => Html::TextArea,
                 _ => Html::Other,
@@ -475,13 +489,23 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
         NodeType::CommentNode => s.new_instance::<Comment>(data),
         NodeType::ElementNode => match html {
             Some(Html::Anchor) => s.new_instance::<HTMLAnchorElement>(data),
+            Some(Html::Area) => s.new_instance::<HTMLAreaElement>(data),
+            Some(Html::Base) => s.new_instance::<HTMLBaseElement>(data),
+            Some(Html::Button) => s.new_instance::<HTMLButtonElement>(data),
+            Some(Html::Details) => s.new_instance::<HTMLDetailsElement>(data),
+            Some(Html::FieldSet) => s.new_instance::<HTMLFieldSetElement>(data),
             Some(Html::Form) => s.new_instance::<HTMLFormElement>(data),
             Some(Html::IFrame) => s.new_instance::<HTMLIFrameElement>(data),
             Some(Html::Image) => s.new_instance::<HTMLImageElement>(data),
             Some(Html::Input) => s.new_instance::<HTMLInputElement>(data),
+            Some(Html::Label) => s.new_instance::<HTMLLabelElement>(data),
+            Some(Html::Link) => s.new_instance::<HTMLLinkElement>(data),
+            Some(Html::Meta) => s.new_instance::<HTMLMetaElement>(data),
+            Some(Html::OptGroup) => s.new_instance::<HTMLOptGroupElement>(data),
             Some(Html::Option) => s.new_instance::<HTMLOptionElement>(data),
             Some(Html::Script) => s.new_instance::<HTMLScriptElement>(data),
             Some(Html::Select) => s.new_instance::<HTMLSelectElement>(data),
+            Some(Html::Style) => s.new_instance::<HTMLStyleElement>(data),
             Some(Html::Template) => s.new_instance::<HTMLTemplateElement>(data),
             Some(Html::TextArea) => s.new_instance::<HTMLTextAreaElement>(data),
             Some(Html::Other) => s.new_instance::<HTMLElement>(data),
@@ -505,13 +529,23 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
 /// The HTML element interfaces a wrapper can have.
 enum Html {
     Anchor,
+    Area,
+    Base,
+    Button,
+    Details,
+    FieldSet,
     Form,
     IFrame,
     Image,
     Input,
+    Label,
+    Link,
+    Meta,
+    OptGroup,
     Option,
     Script,
     Select,
+    Style,
     Template,
     TextArea,
     Other,

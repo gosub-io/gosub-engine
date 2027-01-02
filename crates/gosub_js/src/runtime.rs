@@ -270,6 +270,9 @@ pub trait Scope<'s, R: Runtime> {
     /// ECMAScript ToString, as Rust text. Can run JS (`toString`), so it can throw. A lone
     /// surrogate comes out as U+FFFD.
     fn to_string(&mut self, value: R::Value<'s>) -> JsResult<String>;
+    /// `value` as a console shows one that was thrown ("Uncaught TypeError: ..."), as
+    /// [`Caught::Exception`](crate::Caught::Exception) has it. Never runs JS.
+    fn thrown_text(&mut self, value: R::Value<'s>) -> String;
     /// ECMAScript ToString, with its code units kept: a lone surrogate stays. Can run JS, as
     /// [`Scope::to_string`].
     fn to_dom_string(&mut self, value: R::Value<'s>) -> JsResult<DomString>;

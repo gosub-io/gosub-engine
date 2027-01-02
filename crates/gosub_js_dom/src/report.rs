@@ -266,10 +266,15 @@ pub fn report_uncaught<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<bool> {
                 position,
             } => console::report_exception::<R>(s, value, &message, &position)?,
             // the page is not told of one in a script with muted errors (HTML 8.1.6.4,
-            // HostPromiseRejectionTracker)
+            // HostPromiseRejectionTracker), nor by printing it: a `toString` of the page's would
+            // get the reason as `this`
             Uncaught::Rejection {
                 reason, muted: true, ..
-            } => print_rejection::<R>(s, reason)?,
+            } => {
+                let message = s.thrown_text(reason);
+                let text = message.strip_prefix("Uncaught ").unwrap_or(&message);
+                console::report::<R>(s, &format!("Uncaught (in promise) {text}"));
+            }
             Uncaught::Rejection { promise, reason, .. } => {
                 let init = Init {
                     cancelable: true,

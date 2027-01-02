@@ -355,6 +355,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
         })
     }
 
+    fn thrown_text(&mut self, _: Val) -> String {
+        String::new()
+    }
+
     fn to_dom_string(&mut self, value: Val) -> JsResult<DomString> {
         self.to_string(value).map(DomString::from)
     }

@@ -31,6 +31,7 @@ mod node;
 mod node_list;
 mod parent_node;
 mod realm;
+mod reflect;
 mod report;
 mod script;
 mod selection;
@@ -66,6 +67,10 @@ pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
 pub use realm::{
     enter_script, leave_script, lend_interaction, set_readiness, DocHandle, DomData, DomRealm, InteractionHandle,
+};
+pub use reflect::{
+    HTMLAreaElement, HTMLBaseElement, HTMLButtonElement, HTMLDetailsElement, HTMLFieldSetElement, HTMLLabelElement,
+    HTMLLinkElement, HTMLMetaElement, HTMLOptGroupElement, HTMLStyleElement,
 };
 pub use report::{report_uncaught, ErrorEvent, ErrorEventData, PromiseRejectionEvent, PromiseRejectionEventData};
 pub use script::{run_loaded_script, set_script_loader, Loader};
@@ -159,6 +164,16 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, HTMLSelectElement>(s, global)?;
     interface::<R, HTMLTextAreaElement>(s, global)?;
     interface::<R, HTMLScriptElement>(s, global)?;
+    interface::<R, HTMLAreaElement>(s, global)?;
+    interface::<R, HTMLBaseElement>(s, global)?;
+    interface::<R, HTMLButtonElement>(s, global)?;
+    interface::<R, HTMLDetailsElement>(s, global)?;
+    interface::<R, HTMLFieldSetElement>(s, global)?;
+    interface::<R, HTMLLabelElement>(s, global)?;
+    interface::<R, HTMLLinkElement>(s, global)?;
+    interface::<R, HTMLMetaElement>(s, global)?;
+    interface::<R, HTMLOptGroupElement>(s, global)?;
+    interface::<R, HTMLStyleElement>(s, global)?;
     interface::<R, Document>(s, global)?;
     interface::<R, DocumentFragment>(s, global)?;
     interface::<R, ShadowRoot>(s, global)?;
@@ -184,6 +199,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     s.define(global, "document", document.into(), UNFORGEABLE)?;
     s.define(global, "window", global.into(), UNFORGEABLE)?;
     image::install::<R>(s, global)?;
+    reflect::install::<R>(s, global)?;
     attr::install::<R>(s, global)?;
     inner_text::install::<R>(s, global)?;
     form::install::<R>(s, global)?;
